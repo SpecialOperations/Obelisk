@@ -8,6 +8,9 @@ struct VRView: View {
     @Bindable var model: AppModel
     @State private var showAllInstalled = false
     @State private var showLogs = false
+    @State private var showBannerReleaseNotes = false
+    @State private var showingReleaseNotesSheet = false
+    @State private var showingInstallWizard = false
 
     private static let contentWidth: CGFloat = 900
 
@@ -22,6 +25,9 @@ struct VRView: View {
             VStack(alignment: .leading, spacing: 30) {
                 header
                 statusSection
+                if vr.shouldShowVRminUpdateBanner {
+                    vrminUpdateBanner
+                }
                 if let code = vr.pairCode {
                     pairingCard(code: code, device: vr.pairDevice)
                 }
@@ -37,7 +43,33 @@ struct VRView: View {
         }
         .onAppear {
             vr.refreshRuntimeInfo()
+            vr.refreshVRminStatus()
             model.syncVRGames()
+        }
+        .task {
+            // Gently poll USB headset & installed VRmin version while VR hub is open.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { break }
+                vr.refreshVRminStatus()
+            }
+        }
+        .sheet(isPresented: $showingReleaseNotesSheet) {
+            if let release = vr.latestVRminRelease {
+                VRminReleaseNotesSheet(
+                    release: release,
+                    device: vr.detectedQuestDevice,
+                    canUpdate: vr.isVRminUpdateAvailable && vr.canUpdateDetectedQuest,
+                    isUpdating: vr.isUpdatingVRmin,
+                    onUpdate: {
+                        showingReleaseNotesSheet = false
+                        vr.installLatestVRmin()
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showingInstallWizard) {
+            VRminInstallWizardSheet(vr: vr)
         }
     }
 
@@ -164,6 +196,186 @@ struct VRView: View {
                     .background(ObeliskStyle.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
                     .textSelection(.enabled)
             }
+        }
+    }
+
+    // MARK: Non-Intrusive VRmin USB Update Banner
+
+    @ViewBuilder
+    private var vrminUpdateBanner: some View {
+        if let release = vr.latestVRminRelease {
+            ObeliskCard {
+                ObeliskRow(title: vrminBannerTitle(release: release)) {
+                    vrminBannerTile
+                } detail: {
+                    Text(vrminBannerDetail(release: release))
+                } accessory: {
+                    HStack(spacing: 8) {
+                        switch vr.vrminUpdatePhase {
+                        case .downloading(let progress):
+                            ProgressView(value: progress)
+                                .progressViewStyle(.linear)
+                                .frame(width: 110)
+                        case .installing:
+                            ProgressView()
+                                .controlSize(.small)
+                        case .awaitingHeadsetConfirm:
+                            Button {
+                                vr.dismissVRminUpdateBanner()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.string("ui.vr.companion.dismiss"))
+                            .help(L10n.string("ui.vr.companion.dismiss"))
+                        case .succeeded:
+                            Button {
+                                vr.dismissVRminUpdateBanner()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.string("ui.vr.companion.dismiss"))
+                            .help(L10n.string("ui.vr.companion.dismiss"))
+                        case .idle, .checking, .failed:
+                            if !release.releaseNotes.isEmpty {
+                                GlassCapsuleButton(
+                                    title: showBannerReleaseNotes
+                                        ? L10n.string("ui.vr.companion.hide_notes")
+                                        : L10n.string("ui.vr.companion.whats_new"),
+                                    systemImage: showBannerReleaseNotes ? "chevron.up" : "sparkles",
+                                    identifier: "vr-companion-whats-new"
+                                ) {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        showBannerReleaseNotes.toggle()
+                                    }
+                                }
+                            }
+                            if vr.canUpdateDetectedQuest {
+                                let installed = vr.detectedQuestDevice?.isInstalled == true
+                                AccentCapsuleButton(
+                                    title: installed
+                                        ? L10n.string("ui.vr.companion.update_action")
+                                        : L10n.string("ui.vr.wizard.open_action"),
+                                    identifier: "vr-companion-update"
+                                ) {
+                                    if installed {
+                                        vr.installLatestVRmin()
+                                    } else {
+                                        showingInstallWizard = true
+                                    }
+                                }
+                            }
+                            Button {
+                                showBannerReleaseNotes = false
+                                vr.dismissVRminUpdateBanner()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 24)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.string("ui.vr.companion.dismiss"))
+                            .help(L10n.string("ui.vr.companion.dismiss"))
+                        }
+                    }
+                }
+
+                if showBannerReleaseNotes && !release.releaseNotes.isEmpty {
+                    ObeliskCardDivider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(release.title)
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer(minLength: 8)
+                            Button {
+                                NSWorkspace.shared.open(release.htmlURL)
+                            } label: {
+                                Label(L10n.string("ui.vr.companion.view_github"), systemImage: "arrow.up.right")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(.link)
+                        }
+                        ScrollView {
+                            VRminReleaseNotesView(markdown: release.releaseNotes)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 220)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(Color.primary.opacity(0.03))
+                }
+            }
+        }
+    }
+
+    private var vrminBannerTile: some View {
+        switch vr.vrminUpdatePhase {
+        case .succeeded:
+            return SymbolTile(name: "checkmark.circle.fill", colors: TileColors.green)
+        case .failed:
+            return SymbolTile(name: "exclamationmark.triangle.fill", colors: TileColors.gold)
+        case .awaitingHeadsetConfirm:
+            return SymbolTile(name: "visionpro.fill", colors: TileColors.violet)
+        default:
+            return SymbolTile(name: "arrow.down.circle.fill", colors: TileColors.blue)
+        }
+    }
+
+    private func vrminBannerTitle(release: VRminReleaseInfo) -> String {
+        switch vr.vrminUpdatePhase {
+        case .downloading, .installing:
+            return L10n.string("ui.vr.companion.updating_title", release.versionName)
+        case .awaitingHeadsetConfirm(let version, _):
+            return L10n.string("ui.vr.companion.confirm_headset_title", version.isEmpty ? release.versionName : version)
+        case .succeeded(let version):
+            return L10n.string("ui.vr.companion.updated_title", version)
+        case .failed:
+            return L10n.string("ui.vr.companion.failed_title")
+        case .idle, .checking:
+            if vr.detectedQuestDevice?.isInstalled == true {
+                return L10n.string("ui.vr.companion.update_available_title", release.versionName)
+            }
+            return L10n.string("ui.vr.companion.install_available_title", release.versionName)
+        }
+    }
+
+    private func vrminBannerDetail(release: VRminReleaseInfo) -> String {
+        let modelName = vr.detectedQuestDevice?.modelName ?? "Meta Quest"
+        let isWiFi = vr.detectedQuestDevice?.transport.isWiFi == true
+        switch vr.vrminUpdatePhase {
+        case .downloading(let progress):
+            return L10n.string("ui.vr.companion.downloading_detail", Int((progress * 100.0).rounded()))
+        case .installing:
+            return isWiFi
+                ? L10n.string("ui.vr.companion.installing_wifi_detail", modelName)
+                : L10n.string("ui.vr.companion.installing_detail", modelName)
+        case .awaitingHeadsetConfirm(_, let note):
+            if let note, !note.isEmpty { return note }
+            return L10n.string("ui.vr.companion.confirm_headset_detail", modelName)
+        case .succeeded:
+            return isWiFi
+                ? L10n.string("ui.vr.companion.updated_wifi_detail", modelName)
+                : L10n.string("ui.vr.companion.updated_detail", modelName)
+        case .failed(let message):
+            return message
+        case .idle, .checking:
+            if let installed = vr.detectedQuestDevice?.installedVersionName {
+                return isWiFi
+                    ? L10n.string("ui.vr.companion.update_available_wifi_detail", modelName, installed)
+                    : L10n.string("ui.vr.companion.update_available_detail", modelName, installed)
+            }
+            return isWiFi
+                ? L10n.string("ui.vr.companion.install_available_wifi_detail", modelName)
+                : L10n.string("ui.vr.companion.install_available_detail", modelName)
         }
     }
 
@@ -342,27 +554,6 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: L10n.string("ui.vr.streaming.bitrate")) {
-                    SymbolTile(name: "speedometer", colors: TileColors.blue)
-                } detail: {
-                    Text(L10n.string("ui.vr.streaming.bitrate_detail", vr.mbps))
-                } accessory: {
-                    HStack(spacing: 10) {
-                        Slider(
-                            value: Binding(get: { Double(vr.mbps) }, set: { vr.mbps = Int($0.rounded()) }),
-                            in: 20...200,
-                            step: 5
-                        )
-                        .frame(width: 150)
-                        Text(L10n.string("ui.vr.format.mbps", vr.mbps))
-                            .font(.system(size: 12, weight: .medium).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(width: 64, alignment: .trailing)
-                    }
-                }
-
-                ObeliskCardDivider()
-
                 ObeliskRow(title: L10n.string("ui.vr.streaming.codec")) {
                     SymbolTile(name: "film", colors: TileColors.graphite)
                 } detail: {
@@ -377,6 +568,27 @@ struct VRView: View {
                         ForEach(VRCodec.allCases) { codec in
                             Text(codec.title).tag(codec)
                         }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: L10n.string("ui.vr.streaming.bitrate")) {
+                    SymbolTile(name: "speedometer", colors: TileColors.blue)
+                } detail: {
+                    Text(L10n.string("ui.vr.streaming.bitrate_detail", vr.mbps))
+                } accessory: {
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: Binding(get: { Double(vr.mbps) }, set: { vr.mbps = Int($0.rounded()) }),
+                            in: 20...Double(vr.maxBitrateMbps),
+                            step: 5
+                        )
+                        .frame(width: 150)
+                        Text(L10n.string("ui.vr.format.mbps", vr.mbps))
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 70, alignment: .trailing)
                     }
                 }
 
@@ -510,6 +722,58 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: L10n.string("ui.vr.companion.row_title")) {
+                    SymbolTile(
+                        name: vrminRuntimeIconName,
+                        colors: vrminRuntimeTileColors
+                    )
+                } detail: {
+                    Text(vrminRuntimeDetail)
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if vr.latestVRminRelease != nil {
+                            GlassCapsuleButton(
+                                title: L10n.string("ui.vr.companion.whats_new"),
+                                systemImage: "doc.text",
+                                identifier: "vr-companion-notes-sheet"
+                            ) {
+                                showingReleaseNotesSheet = true
+                            }
+                        }
+                        if vr.isVRminUpdateAvailable && vr.canUpdateDetectedQuest && !vr.isUpdatingVRmin {
+                            let installed = vr.detectedQuestDevice?.isInstalled == true
+                            AccentCapsuleButton(
+                                title: installed
+                                    ? L10n.string("ui.vr.companion.update_action")
+                                    : L10n.string("ui.vr.wizard.open_action"),
+                                identifier: "vr-companion-row-update"
+                            ) {
+                                if installed {
+                                    vr.installLatestVRmin()
+                                } else {
+                                    showingInstallWizard = true
+                                }
+                            }
+                        } else if vr.detectedQuestDevice?.isInstalled != true {
+                            AccentCapsuleButton(
+                                title: L10n.string("ui.vr.wizard.open_action"),
+                                identifier: "vr-companion-setup-wizard"
+                            ) {
+                                showingInstallWizard = true
+                            }
+                        }
+                        GlassCapsuleButton(
+                            title: L10n.string("ui.vr.companion.check"),
+                            systemImage: "arrow.clockwise",
+                            identifier: "vr-companion-check"
+                        ) {
+                            vr.refreshVRminStatus(forceReleaseFetch: true)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.runtime.steamvr")) {
                     SymbolTile(
                         name: vr.runtimeInfo.steamvrPath != nil ? "checkmark.circle.fill" : "shippingbox",
@@ -564,6 +828,50 @@ struct VRView: View {
         }
     }
 
+    private var vrminRuntimeIconName: String {
+        if vr.isVRminUpdateAvailable { return "arrow.down.circle.fill" }
+        if vr.detectedQuestDevice?.isInstalled == true { return "checkmark.circle.fill" }
+        return vr.questConnected ? "wifi" : "cable.connector"
+    }
+
+    private var vrminRuntimeTileColors: [Color] {
+        if vr.isVRminUpdateAvailable { return TileColors.blue }
+        if vr.detectedQuestDevice?.isInstalled == true { return TileColors.green }
+        return TileColors.graphite
+    }
+
+    private var vrminRuntimeDetail: String {
+        if let device = vr.detectedQuestDevice {
+            let isWiFi = device.transport.isWiFi
+            guard let installed = device.installedVersionName else {
+                if let latest = vr.latestVRminRelease {
+                    return isWiFi
+                        ? L10n.string("ui.vr.companion.row_not_installed_wifi_with_latest", device.modelName, latest.versionName)
+                        : L10n.string("ui.vr.companion.row_not_installed_with_latest", device.modelName, latest.versionName)
+                }
+                return L10n.string("ui.vr.companion.row_not_installed", device.modelName)
+            }
+            if vr.isVRminUpdateAvailable, let latest = vr.latestVRminRelease {
+                return isWiFi
+                    ? L10n.string("ui.vr.companion.row_update_available_wifi", device.modelName, installed, latest.versionName)
+                    : L10n.string("ui.vr.companion.row_update_available", device.modelName, installed, latest.versionName)
+            }
+            return isWiFi
+                ? L10n.string("ui.vr.companion.row_up_to_date_wifi", device.modelName, installed)
+                : L10n.string("ui.vr.companion.row_up_to_date", device.modelName, installed)
+        }
+        if !vr.adbAvailable {
+            if let latest = vr.latestVRminRelease {
+                return L10n.string("ui.vr.companion.row_no_adb_with_latest", latest.versionName)
+            }
+            return L10n.string("ui.vr.companion.row_no_adb")
+        }
+        if let latest = vr.latestVRminRelease {
+            return L10n.string("ui.vr.companion.row_no_usb_with_latest", latest.versionName)
+        }
+        return L10n.string("ui.vr.companion.row_no_usb")
+    }
+
     private var bundledReady: Bool {
         vr.runtimeInfo.rendererBundled
             && vr.runtimeInfo.openxrBundled
@@ -588,6 +896,437 @@ struct VRView: View {
                     NSWorkspace.shared.open(VRModel.vrminRepository)
                 }
             }
+        }
+    }
+}
+
+/// Renders GitHub-flavored Markdown release notes cleanly with headings, bullet points, and inline formatting.
+private struct VRminReleaseNotesView: View {
+    let markdown: String
+
+    private struct Block: Identifiable {
+        enum Kind {
+            case heading(Int)
+            case bullet
+            case paragraph
+            case divider
+        }
+        let id: Int
+        let kind: Kind
+        let text: String
+    }
+
+    private var blocks: [Block] {
+        var result: [Block] = []
+        var idx = 0
+        for raw in markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed == "---" || trimmed == "***" {
+                result.append(Block(id: idx, kind: .divider, text: ""))
+            } else if trimmed.hasPrefix("### ") {
+                result.append(Block(id: idx, kind: .heading(3), text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                result.append(Block(id: idx, kind: .heading(2), text: String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                result.append(Block(id: idx, kind: .heading(1), text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                result.append(Block(id: idx, kind: .bullet, text: String(trimmed.dropFirst(2))))
+            } else {
+                result.append(Block(id: idx, kind: .paragraph, text: trimmed))
+            }
+            idx += 1
+        }
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(blocks) { block in
+                switch block.kind {
+                case .divider:
+                    Divider().padding(.vertical, 4)
+                case .heading(let level):
+                    inlineText(block.text)
+                        .font(.system(size: level <= 2 ? 13 : 12, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .padding(.top, block.id == 0 ? 0 : 6)
+                case .bullet:
+                    HStack(alignment: .top, spacing: 7) {
+                        Text(verbatim: "•")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.secondary)
+                        inlineText(block.text)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, 4)
+                case .paragraph:
+                    inlineText(block.text)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func inlineText(_ text: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: text,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(text)
+    }
+}
+
+/// Modal sheet displaying full VRmin Quest companion release notes ("What's New").
+private struct VRminReleaseNotesSheet: View {
+    let release: VRminReleaseInfo
+    let device: VRminHeadsetDevice?
+    let canUpdate: Bool
+    let isUpdating: Bool
+    let onUpdate: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 12) {
+                SymbolTile(name: "sparkles", colors: TileColors.blue)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(release.title)
+                        .font(.system(size: 17, weight: .bold))
+                    Text(versionSummary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("ui.vr.companion.close"))
+            }
+
+            Divider()
+
+            ScrollView {
+                if release.releaseNotes.isEmpty {
+                    Text(L10n.string("ui.vr.companion.no_notes"))
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VRminReleaseNotesView(markdown: release.releaseNotes)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(minHeight: 220, maxHeight: 380)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                GlassCapsuleButton(
+                    title: L10n.string("ui.vr.companion.view_github"),
+                    systemImage: "arrow.up.right",
+                    identifier: "vr-companion-sheet-github"
+                ) {
+                    NSWorkspace.shared.open(release.htmlURL)
+                }
+                Spacer(minLength: 8)
+                GlassCapsuleButton(
+                    title: L10n.string("ui.vr.companion.close"),
+                    systemImage: "xmark",
+                    identifier: "vr-companion-sheet-close"
+                ) {
+                    dismiss()
+                }
+                if canUpdate && !isUpdating {
+                    let installed = device?.isInstalled == true
+                    AccentCapsuleButton(
+                        title: installed
+                            ? L10n.string("ui.vr.companion.update_action")
+                            : L10n.string("ui.vr.companion.install_action"),
+                        identifier: "vr-companion-sheet-update"
+                    ) {
+                        onUpdate()
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+    }
+
+    private var versionSummary: String {
+        if let device, let installed = device.installedVersionName {
+            return L10n.string("ui.vr.companion.sheet_installed_detail", device.modelName, installed, release.versionName)
+        }
+        if let device {
+            return L10n.string("ui.vr.companion.sheet_not_installed_detail", device.modelName, release.versionName)
+        }
+        return L10n.string("ui.vr.companion.sheet_latest_detail", release.versionName)
+    }
+}
+
+/// Guided 3-step setup wizard for installing VRmin on a Meta Quest headset directly from Obelisk FX.
+private struct VRminInstallWizardSheet: View {
+    @Bindable var vr: VRModel
+    @State private var showNotes = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var step1Done: Bool { vr.adbAvailable }
+    private var step2Done: Bool { vr.adbQuestDevice != nil }
+    private var step3Done: Bool { vr.adbQuestDevice?.isInstalled == true && !vr.isVRminUpdateAvailable }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 12) {
+                SymbolTile(name: "wand.and.stars", colors: TileColors.violet)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(L10n.string("ui.vr.wizard.title"))
+                        .font(.system(size: 17, weight: .bold))
+                    Text(L10n.string("ui.vr.wizard.subtitle"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.string("ui.vr.companion.close"))
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 12) {
+                wizardStep(
+                    number: 1,
+                    done: step1Done,
+                    active: !step1Done,
+                    title: L10n.string("ui.vr.wizard.step1_title"),
+                    detail: step1Detail
+                ) {
+                    if !step1Done {
+                        if vr.isInstallingPlatformTools {
+                            HStack(spacing: 8) {
+                                ProgressView(value: vr.platformToolsProgress)
+                                    .progressViewStyle(.linear)
+                                    .frame(width: 90)
+                                Text(L10n.string("ui.vr.format.percent", Int((vr.platformToolsProgress * 100.0).rounded())))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            AccentCapsuleButton(
+                                title: L10n.string("ui.vr.wizard.install_adb"),
+                                identifier: "vr-wizard-install-adb"
+                            ) {
+                                vr.installPlatformTools()
+                            }
+                        }
+                    }
+                }
+
+                wizardStep(
+                    number: 2,
+                    done: step2Done,
+                    active: step1Done && !step2Done,
+                    title: L10n.string("ui.vr.wizard.step2_title"),
+                    detail: step2Detail
+                ) {
+                    if step1Done && !step2Done {
+                        GlassCapsuleButton(
+                            title: L10n.string("ui.vr.companion.check"),
+                            systemImage: "arrow.clockwise",
+                            identifier: "vr-wizard-recheck"
+                        ) {
+                            vr.refreshVRminStatus(forceReleaseFetch: false)
+                        }
+                    }
+                }
+
+                wizardStep(
+                    number: 3,
+                    done: step3Done,
+                    active: step1Done && step2Done && !step3Done,
+                    title: step3Title,
+                    detail: step3Detail
+                ) {
+                    if step1Done && step2Done && !step3Done {
+                        switch vr.vrminUpdatePhase {
+                        case .downloading(let progress):
+                            ProgressView(value: progress)
+                                .progressViewStyle(.linear)
+                                .frame(width: 100)
+                        case .installing:
+                            ProgressView()
+                                .controlSize(.small)
+                        default:
+                            AccentCapsuleButton(
+                                title: L10n.string("ui.vr.wizard.install_vrmin"),
+                                identifier: "vr-wizard-install-vrmin"
+                            ) {
+                                vr.installLatestVRmin()
+                            }
+                            .disabled(vr.latestVRminRelease == nil)
+                        }
+                    }
+                }
+            }
+
+            if let release = vr.latestVRminRelease, !release.releaseNotes.isEmpty {
+                DisclosureGroup(L10n.string("ui.vr.companion.whats_new"), isExpanded: $showNotes) {
+                    ScrollView {
+                        VRminReleaseNotesView(markdown: release.releaseNotes)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 150)
+                    .padding(.top, 6)
+                }
+                .font(.system(size: 12, weight: .medium))
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                if let release = vr.latestVRminRelease {
+                    GlassCapsuleButton(
+                        title: L10n.string("ui.vr.companion.view_github"),
+                        systemImage: "arrow.up.right",
+                        identifier: "vr-wizard-github"
+                    ) {
+                        NSWorkspace.shared.open(release.htmlURL)
+                    }
+                }
+                Spacer(minLength: 8)
+                if step3Done {
+                    AccentCapsuleButton(
+                        title: L10n.string("ui.vr.wizard.done"),
+                        identifier: "vr-wizard-done"
+                    ) {
+                        dismiss()
+                    }
+                } else {
+                    GlassCapsuleButton(
+                        title: L10n.string("ui.vr.companion.close"),
+                        systemImage: "xmark",
+                        identifier: "vr-wizard-close"
+                    ) {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+        .task {
+            vr.refreshVRminStatus(forceReleaseFetch: vr.latestVRminRelease == nil)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { break }
+                vr.refreshVRminStatus(forceReleaseFetch: false)
+            }
+        }
+    }
+
+    private func wizardStep<Accessory: View>(
+        number: Int,
+        done: Bool,
+        active: Bool,
+        title: String,
+        detail: String,
+        @ViewBuilder accessory: () -> Accessory
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(done ? Color.green.opacity(0.18) : (active ? ObeliskStyle.accent.opacity(0.18) : Color.secondary.opacity(0.12)))
+                    .frame(width: 28, height: 28)
+                if done {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.green)
+                } else {
+                    Text(String(number))
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
+                        .foregroundStyle(active ? ObeliskStyle.accent : .secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            accessory()
+        }
+        .padding(12)
+        .background(Color.primary.opacity(active ? 0.05 : 0.025), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var step1Detail: String {
+        if step1Done {
+            return L10n.string("ui.vr.wizard.step1_done")
+        }
+        if let err = vr.platformToolsError, !err.isEmpty {
+            return err
+        }
+        if vr.isInstallingPlatformTools {
+            return L10n.string("ui.vr.wizard.step1_installing")
+        }
+        return L10n.string("ui.vr.wizard.step1_detail")
+    }
+
+    private var step2Detail: String {
+        if let device = vr.adbQuestDevice {
+            return L10n.string("ui.vr.wizard.step2_done", device.modelName)
+        }
+        if vr.usbQuestUnauthorized {
+            return L10n.string("ui.vr.wizard.step2_unauthorized")
+        }
+        return L10n.string("ui.vr.wizard.step2_detail")
+    }
+
+    private var step3Title: String {
+        if let release = vr.latestVRminRelease {
+            return L10n.string("ui.vr.wizard.step3_title_version", release.versionName)
+        }
+        return L10n.string("ui.vr.wizard.step3_title")
+    }
+
+    private var step3Detail: String {
+        if step3Done, let ver = vr.adbQuestDevice?.installedVersionName {
+            return L10n.string("ui.vr.wizard.step3_done", ver)
+        }
+        switch vr.vrminUpdatePhase {
+        case .downloading(let progress):
+            return L10n.string("ui.vr.companion.downloading_detail", Int((progress * 100.0).rounded()))
+        case .installing:
+            return L10n.string("ui.vr.companion.installing_detail", vr.adbQuestDevice?.modelName ?? "Meta Quest")
+        case .failed(let message):
+            return message
+        default:
+            return L10n.string("ui.vr.wizard.step3_detail")
         }
     }
 }

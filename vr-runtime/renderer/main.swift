@@ -3217,9 +3217,24 @@ final class Lobby {
                 remoteFrameGenRev = rev
             }
         }
+        var remoteUpdateVer: Any = NSNull()
+        var remoteUpdateUrl: Any = NSNull()
+        var remoteUpdateRev = 0
+        var remoteUpdateRoot = false
+        if let updTxt = try? String(contentsOfFile: "update-request.txt", encoding: .utf8) {
+            let parts = updTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+            if parts.count >= 3, let rev = Int(parts[2]), rev > 0, !parts[1].isEmpty {
+                remoteUpdateVer = parts[0]
+                remoteUpdateUrl = parts[1]
+                remoteUpdateRev = rev
+                remoteUpdateRoot = parts.count >= 4 && parts[3] == "1"
+            }
+        }
         let obj: [String: Any] = ["type": "lobby2d", "obelisk": env["OBELISK_VR_HOST"] == "1",
                                   "remoteHud": remoteHud, "remoteHudRev": remoteHudRev,
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
+                                  "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
+                                  "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
                                   "launching": launchingInfo(gameActive) ?? NSNull(), "game": gameActive, "gameName": gameName, "macModel": macModel, "macChip": macChip, "busy": b, "status": st, "desk": desktopOn, "deskErr": err,
                                   "depth3d": depth3D.enabled, "depthStatus": depth3D.statusText,
                                   "cfg": ["eye": GEN_EYE, "fps": GEN_FPS, "mbps": GEN_MBPS, "audioMac": env["VR_AUDIO_MAC"] == "1", "fov": GEN_FOV,   // (los generales)
@@ -4383,7 +4398,9 @@ final class NativeLink {
                     if n > 0, n < 4096, let body = readExact(c, n),
                        let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any], (o["type"] as? String) == "auth" {
                         switch pairing.check(o, ip: ip) {
-                        case .ok(let t): authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
+                        case .ok(let t):
+                            authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
+                            toHost(["qvb": "quest_peer", "ip": ip, "device": QuestModel.name, "usb": ip.hasPrefix("fe80")])
                         case .needCode(let wrong):
                             var m = Data([3]); m.append(Data("{\"type\":\"auth\",\"ok\":false,\"need\":\"code\",\"wrong\":\(wrong)}".utf8))
                             var len = UInt32(m.count).bigEndian
@@ -4630,6 +4647,9 @@ struct InMsg: Decodable {
     let text: String?; let k: String?; let mods: [String]?
     /// Cambiar de monitor: a qué pantalla (id con el bit de pantalla, o sin él)
     let to: UInt32?
+    // Companion app version & Wi-Fi self-update status
+    let appVer: String?; let appCode: Int?; let model: String?
+    let state: String?; let pct: Int?; let ver: String?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -5773,8 +5793,13 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
             renderer.lobby?.uiInHeadset = isRoom
             if is2D || isRoom { renderer.lobby?.handle2D(InMsg.desk(false)) }   // el escritorio arranca oculto
         }
+        if let appVer = m.appVer, !appVer.isEmpty {
+            toHost(["qvb": "quest_hello", "ver": appVer, "code": m.appCode ?? 0, "model": m.model ?? QuestModel.name])
+        }
         print(is2D ? "[quest] Ventana del Quest (2D): lista de juegos y escritorio" : isRoom ? "[quest] Sala VR con menú y ventanas" : "[quest] Modo VR")
         game.sendSteamVR()
+    } else if m.type == "updstatus" {
+        toHost(["qvb": "quest_update", "state": m.state ?? "", "pct": m.pct ?? 0, "ver": m.ver ?? "", "msg": m.msg ?? ""])
     } else if m.type == "rejoin" {
         // «Volver al juego»: el runtime del juego rearma su conexión de imágenes y se pide un cuadro completo
         game.sendLine(Data("{\"resetimg\":1}".utf8))

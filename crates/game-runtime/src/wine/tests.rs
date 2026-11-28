@@ -1746,3 +1746,122 @@ fn a_program_that_imports_direct3d_12_without_11_renders_through_d3dmetal_where_
     );
     assert_eq!(Graphics::default_for(Engine::Linux, None), Graphics::Dxmt);
 }
+
+#[test]
+fn vrchat_sdk_bridge_symlinks_macos_dirs_into_prefix_and_migrates_existing_files() {
+    let (_directory, root) = installation();
+    let mac_root = root.join("mac_vrc");
+    let prefix_root = root.join("prefix_vrc");
+
+    // Pre-existing compiled avatar in macOS folder before bridging.
+    fs::create_dir_all(mac_root.join("Avatars")).unwrap();
+    fs::write(mac_root.join("Avatars/avtr_test.vrca"), b"avatar-bundle").unwrap();
+
+    bridge_vrchat_sdk_dirs(&mac_root, &prefix_root).unwrap();
+
+    for sub in ["Avatars", "Worlds"] {
+        let mac_link = mac_root.join(sub);
+        let prefix_dir = prefix_root.join(sub);
+        assert!(prefix_dir.is_dir(), "{} should exist in prefix", sub);
+        assert!(
+            fs::symlink_metadata(&mac_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{} on macOS should be a symlink into the prefix",
+            sub
+        );
+        assert_eq!(fs::read_link(&mac_link).unwrap(), prefix_dir);
+    }
+
+    // Existing file was migrated into the prefix and remains readable via the macOS path.
+    assert_eq!(
+        fs::read(prefix_root.join("Avatars/avtr_test.vrca")).unwrap(),
+        b"avatar-bundle"
+    );
+    assert_eq!(
+        fs::read(mac_root.join("Avatars/avtr_test.vrca")).unwrap(),
+        b"avatar-bundle"
+    );
+
+    // Calling again is idempotent and preserves files.
+    bridge_vrchat_sdk_dirs(&mac_root, &prefix_root).unwrap();
+    assert_eq!(
+        fs::read(prefix_root.join("Avatars/avtr_test.vrca")).unwrap(),
+        b"avatar-bundle"
+    );
+}
+
+#[test]
+fn vrchat_sdk_world_build_and_test_rewrites_macos_file_url_and_stages_bundle() {
+    let (_directory, root) = installation();
+    let prefix = root.join("prefix");
+    let external_dir = root.join("unity_tmp");
+    fs::create_dir_all(&external_dir).unwrap();
+    let external_bundle = external_dir.join("scene-standalonewindows64-my world-abc.vrcw");
+    fs::write(&external_bundle, b"world-bundle-bytes").unwrap();
+
+    let encoded_mac = percent_encode_unity_url(external_bundle.to_str().unwrap());
+    let pending = root.join("pending-launch.json");
+    let payload = serde_json::json!({
+        "created_at_unix": 1_000_000u64,
+        "arguments": [
+            format!("--url=create?roomId=9876543210&hidden=true&name=BuildAndRun&url=file:///{encoded_mac}"),
+            "--no-vr",
+            "--watch-worlds",
+            "--enable-debug-gui",
+            "--enable-sdk-log-levels",
+            "--enable-udon-debug-logging"
+        ]
+    });
+    fs::write(&pending, payload.to_string()).unwrap();
+
+    let mut args = vec!["--no-vr".to_owned()];
+    apply_vrchat_sdk_launch_args_from_file(&pending, &prefix, &mut args, 1_000_010);
+
+    // One-shot file is consumed.
+    assert!(!pending.exists());
+
+    // Bundle was staged into the Wine prefix Worlds folder.
+    let staged = profile(&prefix)
+        .join("AppData/LocalLow/VRChat/VRChat/Worlds/scene-standalonewindows64-my world-abc.vrcw");
+    assert_eq!(fs::read(&staged).unwrap(), b"world-bundle-bytes");
+
+    // URL was rewritten to a Windows C: URI inside the Wine prefix, and --no-vr was not duplicated.
+    assert_eq!(
+        args,
+        vec![
+            "--no-vr",
+            "--url=create?roomId=9876543210&hidden=true&name=BuildAndRun&url=file:///C%3A%2Fusers%2Fcrossover%2FAppData%2FLocalLow%2FVRChat%2FVRChat%2FWorlds%2Fscene-standalonewindows64-my%20world-abc.vrcw",
+            "--watch-worlds",
+            "--enable-debug-gui",
+            "--enable-sdk-log-levels",
+            "--enable-udon-debug-logging",
+        ]
+    );
+}
+
+#[test]
+fn vrchat_sdk_world_launch_ignores_expired_request_and_preserves_remote_urls() {
+    let (_directory, root) = installation();
+    let prefix = root.join("prefix");
+    let pending = root.join("pending-launch.json");
+
+    // Expired request (> 120s old) is discarded without modifying args.
+    fs::write(
+        &pending,
+        r#"{"created_at_unix": 100, "arguments": ["--url=create?roomId=1"]}"#,
+    )
+    .unwrap();
+    let mut args = Vec::new();
+    apply_vrchat_sdk_launch_args_from_file(&pending, &prefix, &mut args, 500);
+    assert!(!pending.exists());
+    assert!(args.is_empty());
+
+    // Non-file vrchat:// launch URL passes through unchanged.
+    let worlds_dir = profile(&prefix).join("AppData/LocalLow/VRChat/VRChat/Worlds");
+    assert_eq!(
+        rewrite_vrchat_world_url_arg("--url=launch?id=wrld_12345", &worlds_dir),
+        "--url=launch?id=wrld_12345"
+    );
+}

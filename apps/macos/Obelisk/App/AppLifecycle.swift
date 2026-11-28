@@ -22,6 +22,17 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     var updates: AppUpdates?
     /// Stops the bundled VR streaming renderer when Obelisk quits.
     var stopVR: (@MainActor () -> Void)?
+    /// Handles incoming `obelisk://` and `vrchat://` URLs.
+    var handleURLs: (@MainActor ([URL]) -> Void)? {
+        didSet {
+            guard let handleURLs, !pendingURLs.isEmpty else { return }
+            let queued = pendingURLs
+            pendingURLs.removeAll()
+            handleURLs(queued)
+        }
+    }
+    /// URLs received on cold launch before `AppModel` attached its handler.
+    private var pendingURLs: [URL] = []
     /// Games are being stopped before Obelisk ends.
     private var stopping = false
     /// Obelisk is ending: its termination is let through.
@@ -43,6 +54,8 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
             // A release build reads the game notes and profiles from Obelisk's
             // main, else the copies it kept last.
             Task.detached(priority: .utility) { await refreshNotesAndProfiles(locations: locations) }
+            // Keep the macOS Unity VRChat SDK World Build & Test launcher shim ready.
+            Task.detached(priority: .utility) { VRChatSDKBridge.ensureInstalled() }
         }
         // Closing the last library window hides Obelisk like quitting does.
         windowClosing = NotificationCenter.default.addObserver(
@@ -81,6 +94,15 @@ final class AppLifecycle: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         show()
         return false
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let handleURLs {
+            handleURLs(urls)
+        } else {
+            pendingURLs.append(contentsOf: urls)
+        }
     }
 
     /// Shows the library window and Obelisk's Dock icon.
@@ -195,6 +217,7 @@ struct AppMenuBarLabel: View {
                 lifecycle.libraryCache = model.libraryCache
                 lifecycle.updates = model.updates
                 lifecycle.stopVR = { [weak app = model] in app?.vr.shutdown() }
+                lifecycle.handleURLs = { [weak app = model] urls in app?.handleIncomingURLs(urls) }
                 model.overlay.showLibrary = { lifecycle.show() }
                 model.restart = { lifecycle.restart() }
                 model.updates.quitToInstall = { install in lifecycle.update(install) }

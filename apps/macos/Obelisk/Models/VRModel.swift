@@ -42,6 +42,15 @@ enum VRCodec: String, CaseIterable, Identifiable, Sendable {
         case .h264: L10n.string("ui.vr.codec.h264")
         }
     }
+
+    /// Maximum streaming bitrate supported reliably by Quest hardware decoders.
+    /// HEVC tops out at ~200 Mbps on Quest XR2/XR2+, while H.264 decodes up to 500 Mbps cleanly.
+    var maxBitrateMbps: Int {
+        switch self {
+        case .hevc: 200
+        case .h264: 500
+        }
+    }
 }
 
 enum VRAudioRouting: String, CaseIterable, Identifiable, Sendable {
@@ -136,6 +145,56 @@ struct VRGameItem: Identifiable, Sendable {
     }
 }
 
+/// Latest VRmin Quest companion APK release fetched from GitHub.
+struct VRminReleaseInfo: Sendable, Equatable {
+    let tagName: String
+    let versionName: String
+    let title: String
+    let releaseNotes: String
+    let htmlURL: URL
+    let apkName: String
+    let apkURL: URL
+    let apkSizeBytes: Int64
+    let publishedAt: Date?
+}
+
+/// How Obelisk is communicating with a Meta Quest headset for VRmin version checks and updates.
+enum VRminTransport: Sendable, Equatable {
+    /// Connected via USB cable (`adb` serial transport).
+    case usb
+    /// Connected via Wireless ADB (`adb` TCP/IP or TLS transport).
+    case wifiADB
+    /// Connected directly to Obelisk VR over Wi-Fi (VRmin in-app self-updater, no `adb` required).
+    case wifiApp
+
+    var isWiFi: Bool { self != .usb }
+    var usesADB: Bool { self == .usb || self == .wifiADB }
+}
+
+/// Detected Meta Quest headset (via USB ADB, Wireless ADB, or live VRmin Wi-Fi link).
+struct VRminHeadsetDevice: Sendable, Equatable {
+    let serial: String
+    let modelName: String
+    let transport: VRminTransport
+    let installedVersionCode: Int?
+    let installedVersionName: String?
+
+    var isInstalled: Bool {
+        installedVersionName != nil || installedVersionCode != nil
+    }
+}
+
+/// Progress state for checking or updating the VRmin Quest APK over USB or Wi-Fi.
+enum VRminUpdatePhase: Sendable, Equatable {
+    case idle
+    case checking
+    case downloading(progress: Double)
+    case installing
+    case awaitingHeadsetConfirm(version: String, note: String?)
+    case succeeded(version: String)
+    case failed(message: String)
+}
+
 /// Background UDP sockets that keep Obelisk FX discoverable to the VRmin Quest APK
 /// over Wi-Fi (UDP 9101) and USB-C (IPv6 UDP 9103), and receive local control
 /// commands from ObeliskVRRenderer on UDP 9102.
@@ -147,6 +206,9 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onPlayGameWithQuality: @Sendable (String?, Int, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
         let onQuitGame: @Sendable () -> Void
+        let onQuestPeer: @Sendable (String, String, Bool) -> Void
+        let onQuestHello: @Sendable (String, Int, String) -> Void
+        let onQuestUpdateStatus: @Sendable (String, Int, String, String) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -333,6 +395,21 @@ private final class VRNetworkBridge: @unchecked Sendable {
                         }
                     case "obelisk_quit":
                         self.handlers.onQuitGame()
+                    case "quest_peer":
+                        if let ip = obj["ip"] as? String {
+                            self.handlers.onQuestPeer(ip, (obj["device"] as? String) ?? "", (obj["usb"] as? Bool) ?? false)
+                        }
+                    case "quest_hello":
+                        if let ver = obj["ver"] as? String, !ver.isEmpty {
+                            self.handlers.onQuestHello(ver, (obj["code"] as? Int) ?? 0, (obj["model"] as? String) ?? "")
+                        }
+                    case "quest_update":
+                        self.handlers.onQuestUpdateStatus(
+                            (obj["state"] as? String) ?? "",
+                            (obj["pct"] as? Int) ?? 0,
+                            (obj["ver"] as? String) ?? "",
+                            (obj["msg"] as? String) ?? ""
+                        )
                     default:
                         break
                     }
@@ -352,6 +429,8 @@ private final class VRNetworkBridge: @unchecked Sendable {
 @Observable
 final class VRModel {
     static let vrminRepository = URL(string: "https://github.com/thevermin/vrmin")!
+    nonisolated static let vrminObeliskRepository = URL(string: "https://github.com/SpecialOperations/VRmin")!
+    nonisolated static let vrminLatestReleaseAPI = URL(string: "https://api.github.com/repos/SpecialOperations/VRmin/releases/latest")!
     static let eyeOptions = [1024, 1280, 1440, 1536, 1832, 2048, 2304, 2560]
     static let fpsOptions = [72, 80, 90, 120]
 
@@ -368,6 +447,44 @@ final class VRModel {
     private(set) var runtimeInfo: VrRuntimeInfo
     private(set) var games: [VRGameItem] = []
     private(set) var isScanningGames = false
+    private(set) var adbAvailable = false
+    private(set) var adbQuestDevice: VRminHeadsetDevice?
+    private(set) var usbQuestUnauthorized = false
+    private(set) var isInstallingPlatformTools = false
+    private(set) var platformToolsProgress: Double = 0
+    private(set) var platformToolsError: String?
+    private(set) var liveWiFiQuestDevice: VRminHeadsetDevice?
+    private(set) var latestVRminRelease: VRminReleaseInfo?
+    private(set) var vrminUpdatePhase: VRminUpdatePhase = .idle
+    private(set) var dismissedVRminTag: String = ""
+
+    /// Automatically update VRmin on connected Quest headsets when not actively streaming a VR game.
+    var autoUpdateVRmin: Bool {
+        didSet {
+            defaults.set(autoUpdateVRmin, forKey: Keys.autoUpdateVRmin)
+            if autoUpdateVRmin {
+                maybeTriggerAutoUpdateVRmin()
+            }
+        }
+    }
+
+    /// Optional rooted-headset silent Wi-Fi install via `su -c pm install` (default OFF).
+    var rootedWiFiSilentInstall: Bool {
+        didSet {
+            defaults.set(rootedWiFiSilentInstall, forKey: Keys.rootedWiFiSilentInstall)
+        }
+    }
+
+    /// Active Quest headset detected over USB ADB, Wireless ADB, or a live VRmin Wi-Fi link.
+    var detectedQuestDevice: VRminHeadsetDevice? {
+        adbQuestDevice ?? liveWiFiQuestDevice
+    }
+
+    /// True when the active headset can be updated right now (via USB ADB, Wireless ADB, or Wi-Fi self-update).
+    var canUpdateDetectedQuest: Bool {
+        guard let device = detectedQuestDevice else { return false }
+        return device.transport.usesADB ? adbAvailable : questConnected
+    }
 
     var preset: VRQualityPreset {
         didSet {
@@ -397,15 +514,24 @@ final class VRModel {
         }
     }
 
+    var maxBitrateMbps: Int { codec.maxBitrateMbps }
+
     var mbps: Int {
         didSet {
-            defaults.set(mbps, forKey: Keys.mbps)
+            let clamped = min(codec.maxBitrateMbps, max(20, mbps))
+            if clamped != mbps { mbps = clamped; return }
+            defaults.set(clamped, forKey: Keys.mbps)
             if !applyingPreset { preset = .custom }
         }
     }
 
     var codec: VRCodec {
-        didSet { defaults.set(codec.rawValue, forKey: Keys.codec) }
+        didSet {
+            defaults.set(codec.rawValue, forKey: Keys.codec)
+            if mbps > codec.maxBitrateMbps {
+                mbps = codec.maxBitrateMbps
+            }
+        }
     }
 
     var foveation: VRFoveation {
@@ -477,6 +603,36 @@ final class VRModel {
         isRunning && runningSignature != currentSignature
     }
 
+    /// True while downloading or installing a VRmin APK over USB or Wi-Fi.
+    var isUpdatingVRmin: Bool {
+        switch vrminUpdatePhase {
+        case .downloading, .installing: true
+        default: false
+        }
+    }
+
+    /// True when a Quest is connected over USB or Wi-Fi and a newer (or initial) VRmin release is available.
+    var isVRminUpdateAvailable: Bool {
+        guard let device = detectedQuestDevice, let release = latestVRminRelease else { return false }
+        guard device.isInstalled else { return true }
+        return Self.isNewerVRminVersion(
+            release.versionName,
+            thanInstalledName: device.installedVersionName,
+            installedCode: device.installedVersionCode
+        )
+    }
+
+    /// True when the non-intrusive inline VRmin update card should be visible in `VRView`.
+    var shouldShowVRminUpdateBanner: Bool {
+        switch vrminUpdatePhase {
+        case .downloading, .installing, .awaitingHeadsetConfirm, .succeeded, .failed:
+            return true
+        case .idle, .checking:
+            guard isVRminUpdateAvailable, canUpdateDetectedQuest, let tag = latestVRminRelease?.tagName else { return false }
+            return dismissedVRminTag != tag
+        }
+    }
+
     @ObservationIgnored var onRequestLaunch: (@MainActor (String) -> Void)?
     @ObservationIgnored var onRequestQuit: (@MainActor () -> Void)?
 
@@ -490,6 +646,9 @@ final class VRModel {
     @ObservationIgnored private var pendingLaunchAfterRestart: String?
     @ObservationIgnored private var runningSignature = ""
     @ObservationIgnored private var applyingPreset = false
+    @ObservationIgnored private var lastReleaseFetchAt: Date = .distantPast
+    @ObservationIgnored private var isCheckingVRminStatus = false
+    @ObservationIgnored private var autoUpdatedTags: Set<String> = []
     /// Preserves the Quest headset's exact canted optical lens center & foveation center size
     /// (`"size,cxL,cxR,cy"`, e.g. `"2,0.6213,0.3787,0.3955"`) reported by the Quest APK.
     @ObservationIgnored private var foveationCenterSuffix: String?
@@ -512,6 +671,11 @@ final class VRModel {
         static let frameGenRev = "obelisk.vr.frameGenRev"
         static let useQuestMic = "obelisk.vr.useQuestMic"
         static let steamVRPath = "obelisk.vr.steamVRPath"
+        static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
+        static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
+        static let remoteUpdateRev = "obelisk.vr.remoteUpdateRev"
+        static let autoUpdateVRmin = "obelisk.vr.autoUpdateVRmin"
+        static let rootedWiFiSilentInstall = "obelisk.vr.rootedWiFiSilentInstall"
     }
 
     private var currentSignature: String {
@@ -547,6 +711,9 @@ final class VRModel {
         useQuestMic = defaults.bool(forKey: Keys.useQuestMic)
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
+        dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
+        autoUpdateVRmin = defaults.bool(forKey: Keys.autoUpdateVRmin)
+        rootedWiFiSilentInstall = defaults.bool(forKey: Keys.rootedWiFiSilentInstall)
 
         if AppIdentity.isTestHost {
             runtimeInfo = VrRuntimeInfo(
@@ -686,6 +853,7 @@ final class VRModel {
                 self.isRunning = false
                 self.clearRendererPidFile()
                 self.questConnected = false
+                self.liveWiFiQuestDevice = nil
                 self.gameStreaming = false
                 self.faceTrackingActive = false
                 self.statsLine = ""
@@ -775,6 +943,577 @@ final class VRModel {
 
     func clearCustomSteamVRPath() {
         customSteamVRPath = ""
+    }
+
+    // MARK: VRmin Quest Companion Version Check & USB / Wi-Fi Updater
+
+    /// Non-intrusively inspects USB or Wireless ADB Quest headsets for the installed
+    /// `com.vrmin.app` version, combines with live Wi-Fi VRmin version reports, and checks
+    /// GitHub for the latest `SpecialOperations/VRmin` release.
+    func refreshVRminStatus(forceReleaseFetch: Bool = false) {
+        guard !AppIdentity.isTestHost, !isUpdatingVRmin, !isCheckingVRminStatus else { return }
+        isCheckingVRminStatus = true
+        if forceReleaseFetch {
+            vrminUpdatePhase = .checking
+        }
+        let dataDir = dataDirectory
+        let shouldFetchRelease = forceReleaseFetch
+            || latestVRminRelease == nil
+            || Date().timeIntervalSince(lastReleaseFetchAt) > 15 * 60
+        let existingRelease = latestVRminRelease
+        let knownWiFiIP = defaults.string(forKey: Keys.lastQuestWiFiIP)
+
+        Task {
+            let result = await Task.detached(priority: .utility) { () -> (adbFound: Bool, device: VRminHeadsetDevice?, unauthorized: Bool, detectedWiFiIP: String?, release: VRminReleaseInfo?, fetched: Bool) in
+                let adbPath = Self.findADB(dataDir: dataDir)
+                let adbScan = adbPath.map { Self.detectADBQuest(adbPath: $0, knownWiFiIP: knownWiFiIP) }
+                var release = existingRelease
+                var fetched = false
+                if shouldFetchRelease {
+                    if let latest = await Self.fetchLatestVRminRelease() {
+                        release = latest
+                        fetched = true
+                    }
+                }
+                return (adbPath != nil, adbScan?.device, adbScan?.unauthorized ?? false, adbScan?.wifiIP, release, fetched)
+            }.value
+
+            adbAvailable = result.adbFound
+            adbQuestDevice = result.device
+            usbQuestUnauthorized = result.unauthorized
+            if let ip = result.detectedWiFiIP, !ip.isEmpty {
+                defaults.set(ip, forKey: Keys.lastQuestWiFiIP)
+            }
+            if let release = result.release {
+                latestVRminRelease = release
+                if result.fetched {
+                    lastReleaseFetchAt = Date()
+                }
+            }
+            if vrminUpdatePhase == .checking {
+                vrminUpdatePhase = .idle
+            }
+            isCheckingVRminStatus = false
+            maybeTriggerAutoUpdateVRmin()
+        }
+    }
+
+    /// Downloads Google's official Android Platform-Tools (`adb`) into Obelisk's VR tools folder
+    /// so users can install or update VRmin from inside Obelisk without touching Terminal.
+    func installPlatformTools() {
+        guard !AppIdentity.isTestHost, !isInstallingPlatformTools else { return }
+        isInstallingPlatformTools = true
+        platformToolsProgress = 0
+        platformToolsError = nil
+        let toolsRoot = dataDirectory.appendingPathComponent("herramientas", isDirectory: true)
+
+        Task {
+            let zipURL = URL(string: "https://dl.google.com/android/repository/platform-tools-latest-darwin.zip")!
+            let tempZip = FileManager.default.temporaryDirectory
+                .appendingPathComponent("platform-tools-\(UUID().uuidString.prefix(8)).zip")
+            defer { try? FileManager.default.removeItem(at: tempZip) }
+
+            do {
+                var request = URLRequest(url: zipURL)
+                request.setValue("Obelisk-FX", forHTTPHeaderField: "User-Agent")
+                let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(
+                        domain: "PlatformTools",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.string("ui.vr.companion.error.download_http", http.statusCode)]
+                    )
+                }
+
+                let expected = response.expectedContentLength
+                FileManager.default.createFile(atPath: tempZip.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: tempZip)
+                defer { try? handle.close() }
+
+                var buffer = Data()
+                buffer.reserveCapacity(65536)
+                var received: Int64 = 0
+                var lastPct = -1
+
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count >= 65536 {
+                        try handle.write(contentsOf: buffer)
+                        received += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        if expected > 0 {
+                            let pct = min(99, Int((Double(received) / Double(expected)) * 100.0))
+                            if pct != lastPct {
+                                lastPct = pct
+                                platformToolsProgress = Double(pct) / 100.0
+                            }
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                }
+
+                let extractResult = await Task.detached(priority: .userInitiated) { () -> (ok: Bool, error: String) in
+                    do {
+                        try FileManager.default.createDirectory(at: toolsRoot, withIntermediateDirectories: true)
+                        let p = Process()
+                        p.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+                        p.arguments = ["-qo", tempZip.path, "-d", toolsRoot.path]
+                        let pipe = Pipe()
+                        p.standardOutput = pipe
+                        p.standardError = pipe
+                        try p.run()
+                        p.waitUntilExit()
+                        guard p.terminationStatus == 0 else {
+                            let msg = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                            return (false, msg.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        let adbFile = toolsRoot.appendingPathComponent("platform-tools/adb")
+                        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: adbFile.path)
+                        return (FileManager.default.isExecutableFile(atPath: adbFile.path), "")
+                    } catch {
+                        return (false, error.localizedDescription)
+                    }
+                }.value
+
+                if extractResult.ok {
+                    platformToolsProgress = 1.0
+                    isInstallingPlatformTools = false
+                    appendLog("[vrmin] Installed Android platform-tools (adb)")
+                    refreshVRminStatus(forceReleaseFetch: false)
+                } else {
+                    isInstallingPlatformTools = false
+                    platformToolsError = extractResult.error.isEmpty
+                        ? L10n.string("ui.vr.wizard.adb_install_failed")
+                        : extractResult.error
+                }
+            } catch {
+                isInstallingPlatformTools = false
+                platformToolsError = error.localizedDescription
+            }
+        }
+    }
+
+    private func maybeTriggerAutoUpdateVRmin() {
+        guard autoUpdateVRmin, !gameStreaming, !isUpdatingVRmin else { return }
+        guard let device = detectedQuestDevice, device.isInstalled else { return }
+        guard isVRminUpdateAvailable, canUpdateDetectedQuest, let release = latestVRminRelease else { return }
+        guard !autoUpdatedTags.contains(release.tagName) else { return }
+        autoUpdatedTags.insert(release.tagName)
+        appendLog("[vrmin] Auto-updating VRmin to \(release.versionName) on \(device.modelName)…")
+        installLatestVRmin()
+    }
+
+    func dismissVRminUpdateBanner() {
+        if let tag = latestVRminRelease?.tagName {
+            dismissedVRminTag = tag
+            defaults.set(tag, forKey: Keys.dismissedVRminTag)
+        }
+        switch vrminUpdatePhase {
+        case .succeeded, .failed, .awaitingHeadsetConfirm:
+            vrminUpdatePhase = .idle
+        default:
+            break
+        }
+    }
+
+    /// Updates VRmin on the detected Quest headset using the best available transport:
+    /// USB ADB (silent), Wireless ADB (silent), or live Wi-Fi VRmin self-updater (no ADB required).
+    func installLatestVRmin() {
+        guard !AppIdentity.isTestHost, !isUpdatingVRmin else { return }
+        guard let device = detectedQuestDevice, let release = latestVRminRelease else { return }
+
+        // Wi-Fi self-update directly through the live VRmin connection (no ADB needed)
+        if device.transport == .wifiApp {
+            triggerWiFiSelfUpdate(release: release, device: device)
+            return
+        }
+
+        let dataDir = dataDirectory
+        guard let adbPath = Self.findADB(dataDir: dataDir) else {
+            vrminUpdatePhase = .failed(message: L10n.string("ui.vr.companion.error.no_adb"))
+            return
+        }
+
+        let transportLabel = device.transport == .usb ? "USB" : "Wi-Fi ADB"
+        vrminUpdatePhase = .downloading(progress: 0)
+        appendLog("[vrmin] Downloading \(release.apkName) for \(device.modelName) (\(transportLabel))…")
+
+        Task {
+            let tempAPK = FileManager.default.temporaryDirectory
+                .appendingPathComponent("VRmin-\(release.versionName)-\(UUID().uuidString.prefix(8)).apk")
+            defer { try? FileManager.default.removeItem(at: tempAPK) }
+
+            do {
+                var request = URLRequest(url: release.apkURL)
+                request.setValue("Obelisk-FX", forHTTPHeaderField: "User-Agent")
+                let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw NSError(
+                        domain: "VRminUpdater",
+                        code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.string("ui.vr.companion.error.download_http", http.statusCode)]
+                    )
+                }
+
+                let expected = max(release.apkSizeBytes, response.expectedContentLength)
+                FileManager.default.createFile(atPath: tempAPK.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: tempAPK)
+                defer { try? handle.close() }
+
+                var buffer = Data()
+                buffer.reserveCapacity(65536)
+                var received: Int64 = 0
+                var lastReported = -1
+
+                for try await byte in bytes {
+                    buffer.append(byte)
+                    if buffer.count >= 65536 {
+                        try handle.write(contentsOf: buffer)
+                        received += Int64(buffer.count)
+                        buffer.removeAll(keepingCapacity: true)
+                        if expected > 0 {
+                            let pct = min(100, Int((Double(received) / Double(expected)) * 100.0))
+                            if pct != lastReported {
+                                lastReported = pct
+                                vrminUpdatePhase = .downloading(progress: Double(pct) / 100.0)
+                            }
+                        }
+                    }
+                }
+                if !buffer.isEmpty {
+                    try handle.write(contentsOf: buffer)
+                    received += Int64(buffer.count)
+                }
+                guard received > 100_000 else {
+                    throw NSError(
+                        domain: "VRminUpdater",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: L10n.string("ui.vr.companion.error.download_corrupt")]
+                    )
+                }
+
+                vrminUpdatePhase = .installing
+                appendLog("[vrmin] Installing \(release.versionName) onto \(device.modelName) (\(device.serial))…")
+
+                let knownIP = defaults.string(forKey: Keys.lastQuestWiFiIP)
+                let installResult = await Task.detached(priority: .userInitiated) {
+                    Self.sideloadAPK(adbPath: adbPath, serial: device.serial, apkPath: tempAPK.path)
+                }.value
+
+                if installResult.ok {
+                    let updatedScan = await Task.detached(priority: .utility) {
+                        Self.detectADBQuest(adbPath: adbPath, knownWiFiIP: knownIP)
+                    }.value
+                    if let updatedDevice = updatedScan.device {
+                        adbQuestDevice = updatedDevice
+                    }
+                    dismissedVRminTag = ""
+                    defaults.removeObject(forKey: Keys.dismissedVRminTag)
+                    vrminUpdatePhase = .succeeded(version: release.versionName)
+                    appendLog("[vrmin] Updated Quest companion app to \(release.versionName) over \(transportLabel)")
+                } else {
+                    let msg = installResult.error.isEmpty
+                        ? L10n.string("ui.vr.companion.error.install_failed")
+                        : installResult.error
+                    vrminUpdatePhase = .failed(message: msg)
+                    appendLog("[vrmin] Update failed: \(msg)")
+                }
+            } catch {
+                vrminUpdatePhase = .failed(message: error.localizedDescription)
+                appendLog("[vrmin] Update failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func triggerWiFiSelfUpdate(release: VRminReleaseInfo, device: VRminHeadsetDevice) {
+        let rev = defaults.integer(forKey: Keys.remoteUpdateRev) + 1
+        defaults.set(rev, forKey: Keys.remoteUpdateRev)
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("update-request.txt")
+        let allowRoot = rootedWiFiSilentInstall ? "1" : "0"
+        let payload = "\(release.versionName)\t\(release.apkURL.absoluteString)\t\(rev)\t\(allowRoot)\n"
+        do {
+            try payload.write(to: file, atomically: true, encoding: .utf8)
+            vrminUpdatePhase = .downloading(progress: 0)
+            appendLog("[vrmin] Requested Wi-Fi self-update to \(release.versionName) on \(device.modelName)")
+        } catch {
+            vrminUpdatePhase = .failed(message: error.localizedDescription)
+        }
+    }
+
+    private func handleWiFiUpdateStatus(state: String, pct: Int, ver: String, msg: String) {
+        switch state {
+        case "downloading":
+            vrminUpdatePhase = .downloading(progress: Double(min(100, max(0, pct))) / 100.0)
+        case "installing":
+            vrminUpdatePhase = .installing
+        case "prompted":
+            vrminUpdatePhase = .awaitingHeadsetConfirm(version: ver.isEmpty ? (latestVRminRelease?.versionName ?? "") : ver, note: msg.isEmpty ? nil : msg)
+        case "error":
+            vrminUpdatePhase = .failed(message: msg.isEmpty ? L10n.string("ui.vr.companion.error.install_failed") : msg)
+        default:
+            break
+        }
+    }
+
+    nonisolated static func parseVRminVersion(_ raw: String) -> (major: Int, minor: Int, isObelisk: Bool)? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            trimmed.removeFirst()
+        }
+        guard !trimmed.isEmpty else { return nil }
+        let isObelisk = trimmed.localizedCaseInsensitiveContains("obelisk")
+        let numericPart = trimmed.split(separator: "-", maxSplits: 1).first.map(String.init) ?? trimmed
+        let parts = numericPart.split(separator: ".")
+        guard let major = parts.first.flatMap({ Int($0) }) else { return nil }
+        let minor = parts.count > 1 ? (Int(parts[1]) ?? 0) : 0
+        return (major, minor, isObelisk)
+    }
+
+    nonisolated static func isNewerVRminVersion(
+        _ latestName: String,
+        thanInstalledName installedName: String?,
+        installedCode: Int?
+    ) -> Bool {
+        guard let latest = parseVRminVersion(latestName) else { return false }
+        if let installedName, let current = parseVRminVersion(installedName) {
+            if latest.major != current.major { return latest.major > current.major }
+            if latest.minor != current.minor { return latest.minor > current.minor }
+            return latest.isObelisk && !current.isObelisk
+        }
+        if let code = installedCode {
+            let latestCode = latest.major * 100 + latest.minor
+            return latestCode > code
+        }
+        return true
+    }
+
+    nonisolated private static func findADB(dataDir: URL) -> String? {
+        let candidates = [
+            dataDir.appendingPathComponent("herramientas/platform-tools/adb").path,
+            "/opt/homebrew/bin/adb",
+            "/usr/local/bin/adb",
+            NSHomeDirectory() + "/Library/Android/sdk/platform-tools/adb",
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    nonisolated private static func runADB(_ adbPath: String, args: [String], timeoutSeconds: Double = 6.0) -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: adbPath)
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        do {
+            try process.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in sem.signal() }
+        if sem.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            process.terminate()
+            return (-2, "Timed out waiting for adb")
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let out = String(decoding: data, as: UTF8.self)
+        return (process.terminationStatus, out)
+    }
+
+    /// Fast non-blocking TCP reachability check (~500ms) so probing `<questIP>:5555` never stalls polling.
+    nonisolated private static func isTCPPortOpen(host: String, port: UInt16, timeoutMs: Int32 = 500) -> Bool {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return false }
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, timeoutMs) > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len)
+        return soErr == 0
+    }
+
+    nonisolated private static func prettyModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "Meta Quest" }
+        let cleaned = trimmed.replacingOccurrences(of: "_", with: " ")
+        return cleaned.localizedCaseInsensitiveContains("meta") ? cleaned : "Meta \(cleaned)"
+    }
+
+    nonisolated private static func parseADBDevices(_ output: String) -> [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] {
+        var out: [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("List of devices"), !line.hasPrefix("*") else { continue }
+            let tokens = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard tokens.count >= 2, tokens[1] == "device" else { continue }
+            let serial = tokens[0]
+            let isWiFi = serial.contains(":") || serial.contains("_adb-tls-")
+            let rawModel = tokens.first(where: { $0.hasPrefix("model:") })
+                .map { String($0.dropFirst("model:".count)) } ?? ""
+            let lower = line.lowercased()
+            let isQuest = lower.contains("quest") || lower.contains("oculus") || lower.contains("seacliff")
+                || lower.contains("eureka") || lower.contains("hollywood") || lower.contains("panther")
+            out.append((serial, prettyModelName(rawModel), isWiFi ? .wifiADB : .usb, isQuest))
+        }
+        return out
+    }
+
+    nonisolated private static func detectADBQuest(adbPath: String, knownWiFiIP: String?) -> (device: VRminHeadsetDevice?, unauthorized: Bool, wifiIP: String?) {
+        var list = runADB(adbPath, args: ["devices", "-l"], timeoutSeconds: 4.0)
+        guard list.status == 0 else { return (nil, false, nil) }
+
+        let hasUnauthorized = list.output.components(separatedBy: .newlines).contains { raw in
+            let tokens = raw.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace)
+            return tokens.count >= 2 && tokens[1] == "unauthorized"
+        }
+
+        var candidates = parseADBDevices(list.output)
+
+        // If no ADB device is attached yet, opportunistically connect over Wireless ADB if the Quest's Wi-Fi IP has port 5555 open.
+        if candidates.isEmpty, !hasUnauthorized, let ip = knownWiFiIP, !ip.isEmpty, !ip.hasPrefix("fe80"),
+           isTCPPortOpen(host: ip, port: 5555, timeoutMs: 450) {
+            _ = runADB(adbPath, args: ["connect", "\(ip):5555"], timeoutSeconds: 3.0)
+            list = runADB(adbPath, args: ["devices", "-l"], timeoutSeconds: 3.0)
+            if list.status == 0 {
+                candidates = parseADBDevices(list.output)
+            }
+        }
+
+        // Prefer USB over Wireless ADB, and Quest hardware over generic Android devices.
+        let sorted = candidates.sorted { lhs, rhs in
+            if lhs.isQuest != rhs.isQuest { return lhs.isQuest && !rhs.isQuest }
+            if lhs.transport != rhs.transport { return lhs.transport == .usb && rhs.transport != .usb }
+            return false
+        }
+        guard let chosen = sorted.first else { return (nil, hasUnauthorized, nil) }
+
+        let dump = runADB(adbPath, args: ["-s", chosen.serial, "shell", "dumpsys", "package", "com.vrmin.app"], timeoutSeconds: 5.0)
+        var versionCode: Int?
+        var versionName: String?
+        if dump.status == 0 && !dump.output.contains("Unable to find package") {
+            for line in dump.output.components(separatedBy: .newlines) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if versionCode == nil, let range = t.range(of: "versionCode=") {
+                    let rest = t[range.upperBound...].prefix(while: { $0.isNumber })
+                    if let c = Int(rest) { versionCode = c }
+                }
+                if versionName == nil, let range = t.range(of: "versionName=") {
+                    let val = String(t[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+                    if !val.isEmpty { versionName = val }
+                }
+                if versionCode != nil && versionName != nil { break }
+            }
+        }
+
+        // When attached via USB, quietly record the headset's wlan0 IPv4 for future Wi-Fi ADB detection.
+        var detectedWiFiIP: String?
+        if chosen.transport == .usb {
+            let ipRes = runADB(adbPath, args: ["-s", chosen.serial, "shell", "ip", "-4", "addr", "show", "wlan0"], timeoutSeconds: 2.0)
+            if ipRes.status == 0, let range = ipRes.output.range(of: "inet ") {
+                let candidate = ipRes.output[range.upperBound...].prefix(while: { $0.isNumber || $0 == "." })
+                if candidate.split(separator: ".").count == 4 {
+                    detectedWiFiIP = String(candidate)
+                }
+            }
+        }
+
+        return (
+            VRminHeadsetDevice(
+                serial: chosen.serial,
+                modelName: chosen.model,
+                transport: chosen.transport,
+                installedVersionCode: versionCode,
+                installedVersionName: versionName
+            ),
+            false,
+            detectedWiFiIP
+        )
+    }
+
+    nonisolated private static func sideloadAPK(adbPath: String, serial: String, apkPath: String) -> (ok: Bool, error: String) {
+        _ = runADB(adbPath, args: ["-s", serial, "shell", "am", "force-stop", "com.vrmin.app"], timeoutSeconds: 5.0)
+        var res = runADB(adbPath, args: ["-s", serial, "install", "-r", "-g", "--no-streaming", apkPath], timeoutSeconds: 90.0)
+        if res.status != 0 && res.output.localizedCaseInsensitiveContains("unknown option") {
+            res = runADB(adbPath, args: ["-s", serial, "install", "-r", "-g", apkPath], timeoutSeconds: 90.0)
+        }
+        if res.status == 0 && res.output.contains("Success") {
+            return (true, "")
+        }
+        let cleaned = res.output
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .last ?? "adb exited with code \(res.status)"
+        return (false, cleaned)
+    }
+
+    nonisolated private static func fetchLatestVRminRelease() async -> VRminReleaseInfo? {
+        var request = URLRequest(url: vrminLatestReleaseAPI)
+        request.timeoutInterval = 12
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Obelisk-FX", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tagName = root["tag_name"] as? String,
+              let htmlURLString = root["html_url"] as? String,
+              let htmlURL = URL(string: htmlURLString),
+              let assets = root["assets"] as? [[String: Any]],
+              let apkAsset = assets.first(where: { ($0["name"] as? String)?.lowercased().hasSuffix(".apk") == true }),
+              let apkName = apkAsset["name"] as? String,
+              let apkURLString = apkAsset["browser_download_url"] as? String,
+              let apkURL = URL(string: apkURLString) else {
+            return nil
+        }
+
+        let versionName = tagName.hasPrefix("v") || tagName.hasPrefix("V")
+            ? String(tagName.dropFirst())
+            : tagName
+        let title = (root["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (root["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let size = (apkAsset["size"] as? NSNumber)?.int64Value ?? 0
+        let publishedDate: Date? = (root["published_at"] as? String).flatMap {
+            ISO8601DateFormatter().date(from: $0)
+        }
+
+        return VRminReleaseInfo(
+            tagName: tagName,
+            versionName: versionName,
+            title: (title?.isEmpty == false) ? title! : "VRmin \(versionName)",
+            releaseNotes: body,
+            htmlURL: htmlURL,
+            apkName: apkName,
+            apkURL: apkURL,
+            apkSizeBytes: size,
+            publishedAt: publishedDate
+        )
     }
 
     private func writeRendererPidFile(_ pid: Int32) {
@@ -874,10 +1613,10 @@ final class VRModel {
             onSettingsUpdate: { [weak self] eye, fps, mbps, codec, audio, fov in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if let codec, let c = VRCodec(rawValue: codec) { self.codec = c }
                     if let eye, (512...2560).contains(eye) { self.eye = eye }
                     if let fps, Self.fpsOptions.contains(fps) { self.fps = fps }
-                    if let mbps, (10...300).contains(mbps) { self.mbps = mbps }
-                    if let codec, let c = VRCodec(rawValue: codec) { self.codec = c }
+                    if let mbps, (10...500).contains(mbps) { self.mbps = mbps }
                     if let audio, let a = VRAudioRouting(rawValue: audio) { self.audioRouting = a }
                     if let fov { self.updateFoveation(from: fov) }
                     if self.isRunning { self.restartServer() }
@@ -910,6 +1649,49 @@ final class VRModel {
             onQuitGame: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.onRequestQuit?()
+                }
+            },
+            onQuestPeer: { [weak self] ip, deviceName, isUsb in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if !isUsb && !ip.isEmpty && !ip.hasPrefix("fe80") {
+                        self.defaults.set(ip, forKey: Keys.lastQuestWiFiIP)
+                    }
+                    if self.adbQuestDevice == nil {
+                        self.refreshVRminStatus()
+                    }
+                    _ = deviceName
+                }
+            },
+            onQuestHello: { [weak self] ver, code, model in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let pretty = Self.prettyModelName(model)
+                    self.liveWiFiQuestDevice = VRminHeadsetDevice(
+                        serial: "wifi-app",
+                        modelName: pretty,
+                        transport: .wifiApp,
+                        installedVersionCode: code > 0 ? code : nil,
+                        installedVersionName: ver
+                    )
+                    // If a Wi-Fi self-update was in progress and the headset just reconnected on the new version, mark succeeded!
+                    if let latest = self.latestVRminRelease,
+                       !Self.isNewerVRminVersion(latest.versionName, thanInstalledName: ver, installedCode: code > 0 ? code : nil) {
+                        switch self.vrminUpdatePhase {
+                        case .downloading, .installing, .awaitingHeadsetConfirm:
+                            self.dismissedVRminTag = ""
+                            self.defaults.removeObject(forKey: Keys.dismissedVRminTag)
+                            self.vrminUpdatePhase = .succeeded(version: ver)
+                        default:
+                            break
+                        }
+                    }
+                    self.refreshVRminStatus()
+                }
+            },
+            onQuestUpdateStatus: { [weak self] state, pct, ver, msg in
+                Task { @MainActor [weak self] in
+                    self?.handleWiFiUpdateStatus(state: state, pct: pct, ver: ver, msg: msg)
                 }
             }
         )
@@ -945,6 +1727,7 @@ final class VRModel {
             questConnected = true
         } else if line.contains("[-] Quest desconectado") || line.contains("[quest] App del Quest desconectada") {
             questConnected = false
+            liveWiFiQuestDevice = nil
             gameStreaming = false
             faceTrackingActive = false
         } else if line.contains("[vrcft] Quest Pro Eye & Face Tracking active") {

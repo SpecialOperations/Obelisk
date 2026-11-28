@@ -57,6 +57,7 @@
 		5A51754B0A8B4EB911FF3879 /* SteamPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9208A23D3DCEDF9EE840680 /* SteamPresentationTests.swift */; };
 		5A9502F3490C939C15850F17 /* AccountSlot.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA69507A544E570B4E8A3620 /* AccountSlot.swift */; };
 		5ABAD13D6634706AC072D391 /* StableScroller.swift in Sources */ = {isa = PBXBuildFile; fileRef = F17790D9EF310DDE4575244C /* StableScroller.swift */; };
+		5C07690BFA59D8106812E471 /* VRChatSDKBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A58C29B030C08704730F7354 /* VRChatSDKBridge.swift */; };
 		5D721DE96425D4812689BD9E /* CloudModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0972C37E6066B1BD402A0C44 /* CloudModel.swift */; };
 		5E02A862E8D008C61BC981AC /* GameAchievementsModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8A3FCBBC5DDDA185687F82E /* GameAchievementsModel.swift */; };
 		5F2E8F2E2B818270111A0714 /* EpicIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B0FDD9052AEAC88BF8E1B11 /* EpicIntegrationTests.swift */; };
@@ -301,6 +302,7 @@
 		A129A43C5EAD3C0C5B2EC53B /* LibraryCoverCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCoverCard.swift; sourceTree = "<group>"; };
 		A2BDFA2490ABA91B4434ABC9 /* AppModelStorefrontsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModelStorefrontsTests.swift; sourceTree = "<group>"; };
 		A3409EA5B4C27A6B25FE802E /* SteamCloudSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamCloudSheets.swift; sourceTree = "<group>"; };
+		A58C29B030C08704730F7354 /* VRChatSDKBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VRChatSDKBridge.swift; sourceTree = "<group>"; };
 		A723841678981CE2F86D0E9A /* EpicKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EpicKeychain.swift; sourceTree = "<group>"; };
 		A725C09D79F7AAE15FF19636 /* FriendsPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FriendsPresentation.swift; sourceTree = "<group>"; };
 		A78DB72BD2F22CF34D9C04AB /* WebAuthentication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebAuthentication.swift; sourceTree = "<group>"; };
@@ -567,6 +569,7 @@
 				6DDA40BCB74AB6466C8480A8 /* SteamModel.swift */,
 				2182A659693F0D9BE3426E5A /* SupportModel.swift */,
 				9EB612BA8C395689CF8A5500 /* ThermalLog.swift */,
+				A58C29B030C08704730F7354 /* VRChatSDKBridge.swift */,
 				9D2FCFC3F61E3AE62F094584 /* VRModel.swift */,
 				5448960DE75EF416844F946E /* WebAccountModel.swift */,
 			);
@@ -1121,6 +1124,7 @@
 				8438FCE1DB21CB76FE81BA19 /* SupportModel.swift in Sources */,
 				E5331EB8D6D8B5E980F31475 /* SupportSheet.swift in Sources */,
 				BCF05CDCADAD6DCCFFB89EEA /* ThermalLog.swift in Sources */,
+				5C07690BFA59D8106812E471 /* VRChatSDKBridge.swift in Sources */,
 				CFB6CEBD7B3396B6DBAB2A8F /* VRModel.swift in Sources */,
 				E8EDA4C4EEE9FC086C8E61A6 /* VRView.swift in Sources */,
 				600D1C7F7CD21FC2F76DFE22 /* VoileUpdateSheet.swift in Sources */,

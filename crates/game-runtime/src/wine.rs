@@ -477,7 +477,243 @@ fn prepare<S: Storefront>(
     storefront: &S,
 ) -> Result<(), Error> {
     program(install, target)?;
-    config.adapter().ready(config, locations, install, storefront)
+    config.adapter().ready(config, locations, install, storefront)?;
+    if install.join("VRChat.exe").is_file() {
+        bridge_vrchat_sdk_data(&config.prefix);
+    }
+    Ok(())
+}
+
+/// Bridges macOS Unity VRChat SDK "Build & Test" directories
+/// (`~/Library/Application Support/VRChat/VRChat/{Avatars,Worlds}`) into the active
+/// VRChat Wine prefix so compiled `.vrca` / `.vrcw` test bundles are immediately
+/// detected by VRChat inside both Rosetta Wine and Voile's Linux Engine (`voile-lkd`).
+///
+/// The real directories live inside the Wine prefix (visible in the Linux Engine's
+/// virtualized rootfs) while macOS points to them via symlinks. Any pre-existing files
+/// in the macOS folder are copied into the prefix before symlinking.
+fn bridge_vrchat_sdk_data(prefix: &Path) {
+    let Ok(home_dir) = std::env::var("HOME") else {
+        return;
+    };
+    let mac_root = PathBuf::from(home_dir).join("Library/Application Support/VRChat/VRChat");
+    let prefix_root = profile(prefix).join("AppData/LocalLow/VRChat/VRChat");
+    let _ = bridge_vrchat_sdk_dirs(&mac_root, &prefix_root);
+}
+
+fn bridge_vrchat_sdk_dirs(mac_root: &Path, prefix_root: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(mac_root)?;
+    for sub in ["Avatars", "Worlds"] {
+        let prefix_dir = prefix_root.join(sub);
+        let mac_link = mac_root.join(sub);
+        fs::create_dir_all(&prefix_dir)?;
+
+        match fs::symlink_metadata(&mac_link) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&mac_link).ok().as_deref() == Some(prefix_dir.as_path()) {
+                    continue;
+                }
+                let _ = fs::remove_file(&mac_link);
+            }
+            Ok(meta) if meta.is_dir() => {
+                if let Ok(entries) = fs::read_dir(&mac_link) {
+                    for entry in entries.flatten() {
+                        let dest = prefix_dir.join(entry.file_name());
+                        if !dest.exists() {
+                            let src = entry.path();
+                            if src.is_file() {
+                                let _ = fs::copy(&src, &dest);
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_dir_all(&mac_link);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(&mac_link);
+            }
+            Err(_) => {}
+        }
+        #[cfg(unix)]
+        let _ = std::os::unix::fs::symlink(&prefix_dir, &mac_link);
+    }
+    Ok(())
+}
+
+/// Maximum age (in seconds) of a one-shot VRChat SDK World Build & Test launch
+/// request written by Obelisk's macOS Unity client shim.
+const VRCHAT_SDK_PENDING_MAX_AGE_SECS: u64 = 120;
+
+#[derive(Debug, Deserialize)]
+struct VrchatSdkPendingLaunch {
+    created_at_unix: u64,
+    arguments: Vec<String>,
+}
+
+/// Consumes a fresh one-shot VRChat SDK World Build & Test launch request (if
+/// present), translates any macOS `url=file:///...` `.vrcw` path into the
+/// corresponding Wine prefix `C:/users/.../VRChat/VRChat/Worlds/...` URI so
+/// `VRChat.exe` can load it inside both Voile's Linux Engine and Rosetta Wine,
+/// and appends the SDK arguments to `arguments`.
+fn apply_vrchat_sdk_launch_args(prefix: &Path, arguments: &mut Vec<String>) {
+    let Ok(home_dir) = std::env::var("HOME") else {
+        return;
+    };
+    let pending_path = PathBuf::from(home_dir)
+        .join("Library/Application Support/com.zagrios.obelisk/vrchat-sdk/pending-launch.json");
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    apply_vrchat_sdk_launch_args_from_file(&pending_path, prefix, arguments, now_unix);
+}
+
+fn apply_vrchat_sdk_launch_args_from_file(
+    pending_path: &Path,
+    prefix: &Path,
+    arguments: &mut Vec<String>,
+    now_unix: u64,
+) {
+    let Ok(raw) = fs::read_to_string(pending_path) else {
+        return;
+    };
+    // Always consume the one-shot file so future normal launches never replay it.
+    let _ = fs::remove_file(pending_path);
+
+    let Ok(pending) = serde_json::from_str::<VrchatSdkPendingLaunch>(&raw) else {
+        return;
+    };
+    if now_unix.saturating_sub(pending.created_at_unix) > VRCHAT_SDK_PENDING_MAX_AGE_SECS {
+        return;
+    }
+
+    let worlds_dir = profile(prefix).join("AppData/LocalLow/VRChat/VRChat/Worlds");
+    let _ = fs::create_dir_all(&worlds_dir);
+
+    for arg in pending.arguments {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rewritten = rewrite_vrchat_world_url_arg(trimmed, &worlds_dir);
+        if rewritten.eq_ignore_ascii_case("--no-vr")
+            && arguments
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case("--no-vr"))
+        {
+            continue;
+        }
+        arguments.push(rewritten);
+    }
+}
+
+/// Translates a `--url=create?...&url=file:///...` argument generated by Unity
+/// on macOS so `VRChat.exe` inside Wine / Voile's Linux Engine reads the `.vrcw`
+/// from `C:/users/crossover/AppData/LocalLow/VRChat/VRChat/Worlds/<file>`.
+fn rewrite_vrchat_world_url_arg(arg: &str, worlds_dir: &Path) -> String {
+    let lower = arg.to_ascii_lowercase();
+    if !lower.starts_with("--url=") {
+        return arg.to_owned();
+    }
+    let Some(marker_pos) = lower.find("url=file:///") else {
+        return arg.to_owned();
+    };
+    let value_start = marker_pos + "url=file:///".len();
+    let value_end = arg[value_start..]
+        .find('&')
+        .map(|offset| value_start + offset)
+        .unwrap_or(arg.len());
+    let encoded_path = &arg[value_start..value_end];
+    if encoded_path.is_empty() {
+        return arg.to_owned();
+    }
+
+    let mut decoded = percent_decode(encoded_path);
+    // Already a Windows drive path (e.g. C:/... or C:\...): keep as-is.
+    if decoded.len() >= 2 && decoded.as_bytes()[0].is_ascii_alphabetic() && decoded.as_bytes()[1] == b':' {
+        return arg.to_owned();
+    }
+    if !decoded.starts_with('/') {
+        let with_slash = format!("/{decoded}");
+        if Path::new(&with_slash).exists() {
+            decoded = with_slash;
+        }
+    }
+
+    let source = PathBuf::from(&decoded);
+    let filename = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("BuildAndTest.vrcw")
+        .to_owned();
+
+    let dest = worlds_dir.join(&filename);
+    if source.is_file() {
+        let same_file = match (fs::canonicalize(&source), fs::canonicalize(&dest)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+        if !same_file {
+            let _ = fs::create_dir_all(worlds_dir);
+            let _ = fs::copy(&source, &dest);
+        }
+    }
+
+    let windows_path = format!(
+        "C:/users/{USER}/AppData/LocalLow/VRChat/VRChat/Worlds/{filename}"
+    );
+    let encoded_windows = percent_encode_unity_url(&windows_path);
+    let mut result = String::with_capacity(arg.len() + encoded_windows.len());
+    result.push_str(&arg[..value_start]);
+    result.push_str(&encoded_windows);
+    result.push_str(&arg[value_end..]);
+    result
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Encodes a Windows path identically to Unity's
+/// `UnityWebRequest.EscapeURL(path).Replace("+", "%20")`.
+fn percent_encode_unity_url(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The game `target` names, or the program its launch settings start
@@ -489,7 +725,10 @@ pub(crate) fn target<S: Storefront>(
     target: &LaunchTarget,
     environment: HashMap<String, String>,
 ) -> Result<Target, Error> {
-    let launched = config.settings.started(game.install, target);
+    let mut launched = config.settings.started(game.install, target);
+    if game.install.join("VRChat.exe").is_file() {
+        apply_vrchat_sdk_launch_args(&config.prefix, &mut launched.arguments);
+    }
     let program = program(game.install, &launched)?;
     config.adapter().target(
         config,

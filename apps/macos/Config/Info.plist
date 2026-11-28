@@ -15,5 +15,24 @@
 	<true/>
 	<key>SUAutomaticallyUpdate</key>
 	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.zagrios.obelisk.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>obelisk</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.vrchat.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>vrchat</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

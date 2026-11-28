@@ -83,6 +83,10 @@ struct SettingsView: View {
                         ObeliskCard {
                             installUpdates
                             ObeliskCardDivider()
+                            autoUpdateVRmin
+                            ObeliskCardDivider()
+                            rootedVRminWiFiInstall
+                            ObeliskCardDivider()
                             betaReleases
                             switch model.updates.returnStanding {
                             case .ready(let release):
@@ -410,6 +414,36 @@ struct SettingsView: View {
                 .labelsHidden()
                 .pointerCursor()
                 .accessibilityIdentifier("settings-install-updates")
+        }
+    }
+
+    private var autoUpdateVRmin: some View {
+        ObeliskRow(title: L10n.string("ui.settings.auto_update_vrmin")) {
+            SymbolTile(name: "visionpro", colors: TileColors.blue)
+        } detail: {
+            Text(L10n.string("ui.settings.auto_update_vrmin_description"))
+        } accessory: {
+            Toggle(L10n.string("ui.settings.auto_update_vrmin"),
+                   isOn: Bindable(model.vr).autoUpdateVRmin)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("settings-auto-update-vrmin")
+        }
+    }
+
+    private var rootedVRminWiFiInstall: some View {
+        ObeliskRow(title: L10n.string("ui.settings.vrmin_rooted_wifi")) {
+            SymbolTile(name: "terminal.fill", colors: TileColors.graphite)
+        } detail: {
+            Text(L10n.string("ui.settings.vrmin_rooted_wifi_description"))
+        } accessory: {
+            Toggle(L10n.string("ui.settings.vrmin_rooted_wifi"),
+                   isOn: Bindable(model.vr).rootedWiFiSilentInstall)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("settings-vrmin-rooted-wifi")
         }
     }
 

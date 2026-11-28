@@ -510,6 +510,13 @@ final class AppModel {
 
     // MARK: Restoring and refreshing
 
+    /// Deferred VRChat SDK World Build & Test launch waiting for storefront restore.
+    @ObservationIgnored private var pendingVRChatSDKLaunch = false
+    /// Prevents Unity's multi-client Build & Test loop from terminating the same test room mid-boot.
+    @ObservationIgnored private var lastVRChatSDKRoom: (id: String, at: Date)?
+    /// In-flight VRChat SDK relaunch task.
+    @ObservationIgnored private var vrchatSDKLaunchTask: Task<Void, Never>?
+
     /// Restores every account's saved session, so Home shows each library
     /// from launch. A signed-out store offers its sign-in on its own tab,
     /// and a slot left with nothing to restore goes.
@@ -522,6 +529,87 @@ final class AppModel {
         }
         for restoration in restorations { await restoration.value }
         removeVacantAccounts()
+        if pendingVRChatSDKLaunch {
+            pendingVRChatSDKLaunch = false
+            triggerVRChatSDKLaunch()
+        }
+    }
+
+    /// Handles `obelisk://vrchat-sdk-launch` (from Unity's Build & Test shim) and
+    /// direct `vrchat://...` deep links.
+    func handleIncomingURLs(_ urls: [URL]) {
+        var shouldLaunchVRChat = false
+        for url in urls {
+            let scheme = url.scheme?.lowercased()
+            if scheme == "obelisk" {
+                let target = (url.host() ?? "") + url.path()
+                if target.lowercased().contains("vrchat-sdk-launch") {
+                    shouldLaunchVRChat = true
+                }
+            } else if scheme == "vrchat" {
+                if VRChatSDKBridge.writePendingLaunch(fromVRChatURL: url) != nil {
+                    shouldLaunchVRChat = true
+                }
+            }
+        }
+        if shouldLaunchVRChat {
+            triggerVRChatSDKLaunch()
+        }
+    }
+
+    /// Launches VRChat (`steam:438100`) to consume the queued VRChat SDK Build & Test
+    /// payload. If VRChat is already running from a previous build, stops it cleanly
+    /// before launching the new test world.
+    func triggerVRChatSDKLaunch() {
+        guard let pending = VRChatSDKBridge.peekPendingLaunch() else { return }
+
+        if let roomId = pending.roomId,
+           let last = lastVRChatSDKRoom,
+           last.id == roomId,
+           Date().timeIntervalSince(last.at) < 15 {
+            return
+        }
+
+        let vrchatReceipt: (account: SteamModel, receipt: InstallationReceipt<UInt32>)? = {
+            for account in steam.accounts {
+                if let receipt = account.installations.receipts.first(where: {
+                    $0.gameID == VRChatSDKBridge.vrchatAppID && $0.platform == .windows
+                }) {
+                    return (account, receipt)
+                }
+            }
+            return nil
+        }()
+
+        guard let (account, receipt) = vrchatReceipt else {
+            if !restoringAccounts.isEmpty {
+                pendingVRChatSDKLaunch = true
+            }
+            return
+        }
+
+        if let roomId = pending.roomId {
+            lastVRChatSDKRoom = (roomId, Date())
+        }
+
+        vrchatSDKLaunchTask?.cancel()
+        vrchatSDKLaunchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            // If Steam already has an active game session (e.g. a prior VRChat test build),
+            // stop it cleanly so the newly built world can launch right away.
+            if steam.gameSessions.active != nil {
+                await steam.gameSessions.stop()
+                let deadline = ContinuousClock.now + .seconds(15)
+                while steam.gameSessions.active != nil && ContinuousClock.now < deadline {
+                    if Task.isCancelled { return }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+
+            if Task.isCancelled { return }
+            account.installations.launch(receipt)
+        }
     }
 
     /// Reloads the open account's library; Home's, every account's.
