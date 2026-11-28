@@ -4,11 +4,13 @@
   <img src="assets/readme/icon.png" alt="Obelisk FX icon" width="200" height="200">
   <h1>Obelisk FX</h1>
   <p>
-    Play Windows PC games on your Mac without a SteamOS virtual machine! <b>VRChat-focused community fork</b> of <a href="https://github.com/Zagrios/Obelisk"><b>Zagrios/Obelisk</b></a> by <a href="https://github.com/SpecialOperations">@SpecialOperations</a>.<br>
-    Adds VRChat-specific optimizations to fix crashes, <b>MetalFX Spatial</b> upscaling, <b>2× MetalFX Frame Generation</b>, <b>Mic Voice Isolation</b>, <b>Proton-RTSP 11.0</b> livestream/video playback, optional <b>Proton-GE</b> &amp; <b>Proton Experimental</b> engines, Linux Wine Mono support, native macOS Full Screen, native clipboard sync, custom games, memory/stability fixes, and automatic runtime &amp; app updates.
+    Play Windows PC &amp; PCVR games on your Mac without a virtual machine! <b>VRChat-focused community fork</b> of <a href="https://github.com/Zagrios/Obelisk"><b>Zagrios/Obelisk</b></a> by <a href="https://github.com/SpecialOperations">@SpecialOperations</a>.<br>
+    Adds <b>Meta Quest PCVR streaming</b> (zero-copy Metal + H.264 up to 500 Mbps, <b>26-joint Hand Tracking</b>, <b>Quest Pro Eye/Face/Tongue Tracking</b>, and built-in <b>VRmin USB &amp; Wi-Fi Updater</b>), <b>Unity VRChat SDK Avatar &amp; World Build &amp; Test</b>, <b>MetalFX Spatial</b> upscaling, <b>2× MetalFX Frame Generation</b>, <b>Mic Voice Isolation</b>, <b>Proton-RTSP 11.0</b> livestream/video playback, optional <b>Proton-GE</b> &amp; <b>Proton Experimental</b> engines, native macOS Full Screen, native clipboard sync, custom games, memory/stability fixes, and automatic runtime &amp; app updates.
   </p>
   <p>
     <a href="https://github.com/SpecialOperations/Obelisk/releases/latest"><b>Download Obelisk FX</b></a>
+    ·
+    <a href="https://github.com/SpecialOperations/VRmin/releases/latest"><b>VRmin Quest App</b></a>
     ·
     <a href="https://github.com/SpecialOperations/voile-lkd/releases/latest"><b>MetalFX Window Server (voile-lkd)</b></a>
     ·
@@ -47,7 +49,14 @@
 - **Apple Signed & Notarized + Automatic Runtime Overlay & Sparkle Auto-Updates**: Signed with an Apple Developer ID certificate and notarized for macOS Gatekeeper (no `xattr` workaround needed, and macOS Keychain remembers your saved storefront logins across updates). Automatically downloads, verifies, and applies the Obelisk FX Linux-engine overlay (runtime binaries, Neptune DLLs, Proton-RTSP media stack, and GStreamer plugins) with zero terminal commands, plus in-app **Check for Updates…** via Sparkle.
 - **Wine Mono 10.4.1 on Linux Engines & Steam `"config"` Launcher Support**: Automatically shares Voile's bundled Wine Mono into `Wine (Linux)`, `Proton Experimental`, and `Proton-GE` prefixes so `.NET` game launchers work out of the box, and supports Steam titles whose only Windows launch entry is tagged `"type": "config"` (such as *Danganronpa 1 & 2*).
 - **Optional Proton-GE & Proton Experimental Engines (Opt-In)** (Linux engine): Independent opt-in toggles under **Settings → Games** (off by default, with live disk-usage readouts and **Offload** buttons to reclaim disk space anytime). When enabled, unlocks **Proton-GE** (`GE-Proton11-14` with Wine-Staging 11.0, GE game patches, and native FFmpeg `winedmo`) and/or **Proton Experimental** (Valve's `experimental_11.0` Wine tree) in Storefront Launch Settings and Custom Games — each built with WoW64, `wineobelisk.drv`, `wineobeliskaudio.drv`, `nptunix`, and `winebus.sys`, stored in isolated `-proton-ge` / `-proton-experimental` prefixes.
-- **SteamVR, OpenXR & Meta Quest Streaming (Preview)** (**Based on VRmin by thevermin** — [github.com/thevermin/vrmin](https://github.com/thevermin/vrmin), GNU GPL v3.0): Dedicated **VR** sidebar hub and per-game **Virtual Reality** mode in Launch Settings (`Auto`, `OpenXR`, `OpenVR (OpenComposite)`, and real `SteamVR (Valve)` via `driver_vrmin`). Works on both Rosetta Wine and Obelisk's Linux Engine (`voile-lkd`, enabling Easy Anti-Cheat titles like VRChat in VR without a VM!), with an embedded Apple Silicon Metal + VideoToolbox + MetalFX streaming renderer compatible with the Meta Quest VRmin app over Wi-Fi and USB-C, Quest pairing, and Quest mic/audio support. *(Preview feature — resolution and performance optimizations are ongoing.)*
+- **PCVR, OpenXR, OpenComposite & Meta Quest Streaming** (**Based on VRmin by thevermin** — [github.com/thevermin/vrmin](https://github.com/thevermin/vrmin), GNU GPL v3.0): Dedicated **VR** sidebar hub and per-game **Virtual Reality** mode in Launch Settings (`Auto`, `OpenXR`, `OpenVR (OpenComposite)`, and `SteamVR (Valve)` via `driver_vrmin`). Works on both Rosetta Wine and Voile's Linux Engine (`voile-lkd`, enabling Easy Anti-Cheat titles like VRChat in VR without a VM!):
+  - **Zero-Copy Stereo Pipeline & High-Bitrate H.264 (up to 500 Mbps):** Embedded Apple Silicon Metal + VideoToolbox + MetalFX streaming renderer with zero-copy IOSurface frame handoff, HEVC (up to 200 Mbps) and H.264 (up to 500 Mbps) encoding, SpaceWarp / Auto-Fill VR frame generation, Quest pairing, and bidirectional Quest audio/mic routing over Wi-Fi and USB-C.
+  - **Native 26-Joint Skeletal Hand Tracking (`XR_EXT_hand_tracking`):** Streams all 26 hand joints directly from Meta Quest into VRChat (via `XR_EXT_hand_tracking` → OpenComposite's 31-bone skeleton) with per-hand controller arbitration — set down your controllers and your bare hands take over seamlessly.
+  - **Quest Pro Eye, Face & Tongue Tracking (`VRCFaceTracking` OSC):** Native Meta Quest Pro eye and facial expression tracking forwarded directly to VRChat OSC (including CoreML-assisted tongue tracking).
+  - **Built-In VRmin Companion Updater & Setup Wizard:** Automatically detects the VRmin version on your Meta Quest over **USB**, **Wireless ADB**, or directly over **Wi-Fi** during an active VR session, offers non-intrusive updates with expandable Markdown **What's New** release notes, walks first-time users through a 3-step install wizard (including 1-click Google Android Platform Tools setup), and provides **Update VRmin automatically** plus opt-in **Silent Wi-Fi installs on rooted headsets** toggles in **Settings → Updates**.
+- **Unity VRChat SDK Avatar & World Build & Test on macOS:** Develop and test VRChat avatars and worlds natively in macOS Unity (`2022.3.22f1` with Windows Build Support) directly against your Obelisk FX VRChat installation:
+  - **Avatar Build & Test:** Automatically bridges `~/Library/Application Support/VRChat/VRChat/{Avatars,Worlds}` into the active VRChat Wine prefix (working on both Voile's Linux Engine and Rosetta Wine) so compiled `.vrca` test avatars immediately appear in VRChat under **Avatars → Other → Test Avatars**.
+  - **One-Click World Build & Test:** Installs an automatic macOS Unity client shim (`VRChat.exe`), configures Unity's `VRC_installedClientPath`, registers `obelisk://` and `vrchat://` URL handlers, stages `.vrcw` bundles into the prefix, and rewrites macOS `file:///` paths to `C:` prefix URIs so clicking **Build & Test Your World** in Unity launches VRChat directly into your local test world with SDK/Udon debug logging enabled.
 
 
 
@@ -254,7 +263,7 @@ Obelisk has no account of its own and does not track what you do in it. It talks
 
 ## Known limitations
 
-- SteamVR mode is not implemented
+- PCVR streaming (OpenXR, OpenComposite, and SteamVR via `driver_vrmin`) currently targets Meta Quest headsets via [VRmin](https://github.com/SpecialOperations/VRmin); non-Quest tethered headsets (e.g., Valve Index, DisplayPort PCVR HMDs) are not supported.
 - Adding custom Windows and Linux games (`.exe` or ELF binaries) and Mac apps (`.app`) is supported via the **Custom** section.
 - Games install in Obelisk's library folder, shown in **Settings → Storage**. Another location cannot be chosen yet.
 - Steam: Workshop content and beta branches are not available yet.
@@ -347,6 +356,7 @@ It builds on the work of many open-source projects, without which Windows games 
 - [Proton](https://github.com/ValveSoftware/Proton) by Valve and [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom) by GloriousEggroll, powering Proton compatibility and Steam bridge support.
 - Apple's [Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/) and its D3DMetal, and [DXMT](https://github.com/3Shain/dxmt), which draw Direct3D with Metal.
 - [FEX](https://github.com/FEX-Emu/FEX), and [UTM](https://github.com/utmapp/UTM)'s Neptune and virglrenderer, which power parts of the Linux engine.
+- [VRmin](https://github.com/thevermin/vrmin) by [thevermin](https://github.com/thevermin) (GNU GPL v3.0), which Obelisk FX's Meta Quest PCVR streaming runtime and companion app ([SpecialOperations/VRmin](https://github.com/SpecialOperations/VRmin)) are based on.
 - [SDL](https://github.com/libsdl-org/SDL), for gamepads, and [Wine Mono](https://gitlab.winehq.org/mono/wine-mono), for .NET games.
 
 Obelisk is not affiliated with or endorsed by Valve, Epic Games, GOG or Apple. Steam, Epic Games, GOG and the games shown are trademarks of their respective owners.
