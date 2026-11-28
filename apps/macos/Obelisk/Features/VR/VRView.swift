@@ -33,6 +33,8 @@ struct VRView: View {
                 }
                 gamesSection
                 streamingSection
+                trackingSection
+                headsetSection
                 runtimeSection
                 attributionSection
             }
@@ -613,6 +615,25 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
+                    SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
+                } detail: {
+                    Text(L10n.string("ui.vr.streaming.framegen_detail"))
+                } accessory: {
+                    GlassMenuPicker(
+                        title: L10n.string("ui.vr.streaming.framegen"),
+                        value: vr.frameGenMode.title,
+                        selection: Binding(get: { vr.frameGenMode }, set: { vr.frameGenMode = $0 }),
+                        identifier: "vr-framegen"
+                    ) {
+                        ForEach(VRFrameGenMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.streaming.audio")) {
                     SymbolTile(name: "speaker.wave.2.fill", colors: TileColors.green)
                 } detail: {
@@ -629,23 +650,15 @@ struct VRView: View {
                         }
                     }
                 }
+            }
+        }
+    }
 
-                ObeliskCardDivider()
+    // MARK: Tracking & OSC
 
-                ObeliskRow(title: L10n.string("ui.vr.streaming.headset_hud")) {
-                    SymbolTile(name: "chart.bar.xaxis", colors: TileColors.blue)
-                } detail: {
-                    Text(L10n.string("ui.vr.streaming.headset_hud_detail"))
-                } accessory: {
-                    Toggle(L10n.string("ui.vr.streaming.headset_hud"),
-                           isOn: Binding(get: { vr.showHeadsetHud }, set: { vr.showHeadsetHud = $0 }))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .pointerCursor()
-                }
-
-                ObeliskCardDivider()
-
+    private var trackingSection: some View {
+        GamePageSection(title: L10n.string("ui.vr.tracking.section")) {
+            ObeliskCard {
                 ObeliskRow(title: L10n.string("ui.vr.streaming.face_tracking")) {
                     SymbolTile(name: "face.smiling", colors: vr.faceTrackingActive ? TileColors.green : TileColors.violet)
                 } detail: {
@@ -662,21 +675,36 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: L10n.string("ui.vr.streaming.framegen")) {
-                    SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
+                ObeliskRow(title: L10n.string("ui.vr.streaming.slimevr")) {
+                    SymbolTile(name: "figure.stand", colors: TileColors.green)
                 } detail: {
-                    Text(L10n.string("ui.vr.streaming.framegen_detail"))
+                    Text(L10n.string("ui.vr.streaming.slimevr_detail"))
                 } accessory: {
-                    GlassMenuPicker(
-                        title: L10n.string("ui.vr.streaming.framegen"),
-                        value: vr.frameGenMode.title,
-                        selection: Binding(get: { vr.frameGenMode }, set: { vr.frameGenMode = $0 }),
-                        identifier: "vr-framegen"
-                    ) {
-                        ForEach(VRFrameGenMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
-                    }
+                    Toggle(L10n.string("ui.vr.streaming.slimevr"),
+                           isOn: Binding(get: { vr.slimeVRFeeder }, set: { vr.slimeVRFeeder = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+            }
+        }
+    }
+
+    // MARK: Headset & Connection
+
+    private var headsetSection: some View {
+        GamePageSection(title: L10n.string("ui.vr.headset.section")) {
+            ObeliskCard {
+                ObeliskRow(title: L10n.string("ui.vr.streaming.headset_hud")) {
+                    SymbolTile(name: "chart.bar.xaxis", colors: TileColors.blue)
+                } detail: {
+                    Text(L10n.string("ui.vr.streaming.headset_hud_detail"))
+                } accessory: {
+                    Toggle(L10n.string("ui.vr.streaming.headset_hud"),
+                           isOn: Binding(get: { vr.showHeadsetHud }, set: { vr.showHeadsetHud = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
                 }
 
                 ObeliskCardDivider()

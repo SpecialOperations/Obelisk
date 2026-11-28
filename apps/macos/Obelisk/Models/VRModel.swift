@@ -579,6 +579,14 @@ final class VRModel {
         }
     }
 
+    /// Streams Quest HMD & controller 6DoF poses into SlimeVR Server via VMC (UDP 39540).
+    var slimeVRFeeder: Bool {
+        didSet {
+            defaults.set(slimeVRFeeder, forKey: Keys.slimeVRFeeder)
+            persistSlimeVRToggle(slimeVRFeeder)
+        }
+    }
+
     var frameGenMode: VRFrameGenMode {
         didSet {
             defaults.set(frameGenMode.rawValue, forKey: Keys.frameGenMode)
@@ -667,6 +675,7 @@ final class VRModel {
         static let showHeadsetHud = "obelisk.vr.showHeadsetHud"
         static let hudToggleRev = "obelisk.vr.hudToggleRev"
         static let faceTrackingOSC = "obelisk.vr.faceTrackingOSC"
+        static let slimeVRFeeder = "obelisk.vr.slimeVRFeeder"
         static let frameGenMode = "obelisk.vr.frameGenMode"
         static let frameGenRev = "obelisk.vr.frameGenRev"
         static let useQuestMic = "obelisk.vr.useQuestMic"
@@ -707,6 +716,8 @@ final class VRModel {
         cableOnly = defaults.bool(forKey: Keys.cableOnly)
         showHeadsetHud = defaults.bool(forKey: Keys.showHeadsetHud)
         faceTrackingOSC = defaults.object(forKey: Keys.faceTrackingOSC) as? Bool ?? true
+        slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
+            ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
         frameGenMode = VRFrameGenMode(rawValue: defaults.integer(forKey: Keys.frameGenMode)) ?? .off
         useQuestMic = defaults.bool(forKey: Keys.useQuestMic)
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
@@ -823,10 +834,12 @@ final class VRModel {
         env["VR_AUDIO_MAC"] = audioRouting == .quest ? "0" : "1"
         env["VR_CABLE_ONLY"] = cableOnly ? "1" : "0"
         env["VR_FACE_TRACKING"] = faceTrackingOSC ? "1" : "0"
+        env["VR_SLIMEVR_VMC"] = slimeVRFeeder ? "1" : "0"
         env["VR_MIC"] = useQuestMic ? "quest" : ""
         env["VRMIN_LANG"] = L10n.languageCode == "es" ? "es" : "en"
         process.environment = env
         persistFaceTrackingToggle(faceTrackingOSC)
+        persistSlimeVRToggle(slimeVRFeeder)
         if frameGenMode != .off { persistFrameGenMode(frameGenMode) }
 
         let pipe = Pipe()
@@ -1577,6 +1590,13 @@ final class VRModel {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("ft-toggle.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistSlimeVRToggle(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("slimevr-toggle.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 

@@ -5194,6 +5194,7 @@ final class VRCFaceTrackingOSC {
             defer { close(s) }
             var one: Int32 = 1
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, socklen_t(MemoryLayout<Int32>.size))
             var addr = sockaddr_in()
             addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             addr.sin_family = sa_family_t(AF_INET)
@@ -5769,6 +5770,157 @@ final class VRCFaceTrackingOSC {
     }
 }
 
+// MARK: - Quest HMD & Controller 6DoF Pose Feeder → SlimeVR Server (VMC OSC, 127.0.0.1:39540)
+/// Streams the Quest headset's 6DoF HMD pose and Left/Right Controller poses into SlimeVR Server's
+/// built-in VMC receiver (`/VMC/Ext/Hmd/Pos` and `/VMC/Ext/Con/Pos`) so SlimeVR Full-Body Tracking
+/// anchors to the user's real-time headset position on macOS without a Windows SteamVR feeder.
+///
+/// Coordinate conversion matches SlimeVR's `VMCHandler.handleReceivedMessage` (OpenXR right-handed
+/// `+X right, +Y up, -Z forward` → Unity/VMC left-handed `+X right, +Y up, +Z forward`):
+///   pos = (x, y, -z),  quat = (qx, qy, -qz, -qw)
+final class SlimeVRPoseFeeder {
+    static let shared = SlimeVRPoseFeeder()
+
+    private let lock = NSLock()
+    private var sock: Int32 = -1
+    private var dest = sockaddr_in()
+    private var enabled: Bool = env["VR_SLIMEVR_VMC"] == "1"
+    private var lastToggleCheck: UInt64 = 0
+    private var lastSentAt: UInt64 = 0
+    private var loggedActive = false
+
+    private init() {
+        let port = UInt16(env["VR_SLIMEVR_PORT"] ?? "") ?? 39540
+        dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_port = port.bigEndian
+        dest.sin_addr.s_addr = inet_addr("127.0.0.1")
+    }
+
+    private func ensureSocket() -> Int32 {
+        if sock >= 0 { return sock }
+        sock = socket(AF_INET, SOCK_DGRAM, 0)
+        return sock
+    }
+
+    private func isEnabled(now: UInt64) -> Bool {
+        if now - lastToggleCheck > 500_000_000 {
+            lastToggleCheck = now
+            if let s = try? String(contentsOfFile: "slimevr-toggle.txt", encoding: .utf8) {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { enabled = t != "0" }
+            }
+        }
+        return enabled
+    }
+
+    func ingest(_ xr: [Float]) {
+        guard xr.count >= 77, xr[0] > 0.5 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+
+        lock.lock()
+        guard isEnabled(now: now) else { lock.unlock(); return }
+        // Cap at ~100 Hz (10 ms) so bursts never flood SlimeVR's OSC thread.
+        guard now - lastSentAt >= 10_000_000 else { lock.unlock(); return }
+        lastSentAt = now
+        let fd = ensureSocket()
+        let firstLog = !loggedActive
+        if firstLog { loggedActive = true }
+        let addrCopy = dest
+        lock.unlock()
+
+        guard fd >= 0 else { return }
+        if firstLog {
+            print("[slimevr] Streaming Quest HMD & controller poses → SlimeVR VMC 127.0.0.1:\(UInt16(bigEndian: addrCopy.sin_port))")
+        }
+
+        // HMD center pose = midpoint of left eye (xr[1..7]) and right eye (xr[12..18])
+        let hx = 0.5 * (xr[1] + xr[12])
+        let hy = 0.5 * (xr[2] + xr[13])
+        let hz = 0.5 * (xr[3] + xr[14])
+        let (hqx, hqy, hqz, hqw) = Self.normalizeQuat(xr[4], xr[5], xr[6], xr[7])
+
+        var msgs: [Data] = []
+        msgs.reserveCapacity(3)
+        msgs.append(Self.encodeVMCPose(
+            address: "/VMC/Ext/Hmd/Pos",
+            name: "Obelisk HMD",
+            px: hx, py: hy, pz: -hz,
+            qx: hqx, qy: hqy, qz: -hqz, qw: -hqw
+        ))
+
+        // Left Controller (base = 23) and Right Controller (base = 50) grip poses
+        let controllers: [(base: Int, name: String)] = [
+            (23, "Obelisk Left Controller"),
+            (50, "Obelisk Right Controller"),
+        ]
+        for c in controllers {
+            guard xr[c.base] > 0.5 else { continue }
+            let px = xr[c.base + 1], py = xr[c.base + 2], pz = xr[c.base + 3]
+            let (qx, qy, qz, qw) = Self.normalizeQuat(
+                xr[c.base + 4], xr[c.base + 5], xr[c.base + 6], xr[c.base + 7]
+            )
+            msgs.append(Self.encodeVMCPose(
+                address: "/VMC/Ext/Con/Pos",
+                name: c.name,
+                px: px, py: py, pz: -pz,
+                qx: qx, qy: qy, qz: -qz, qw: -qw
+            ))
+        }
+
+        Self.sendBundle(msgs, fd: fd, dest: addrCopy)
+    }
+
+    private static func normalizeQuat(_ x: Float, _ y: Float, _ z: Float, _ w: Float) -> (Float, Float, Float, Float) {
+        let len = sqrtf(x * x + y * y + z * z + w * w)
+        if !len.isFinite || len < 1e-4 { return (0, 0, 0, 1) }
+        return (x / len, y / len, z / len, w / len)
+    }
+
+    private static func appendPaddedString(_ s: String, to data: inout Data) {
+        data.append(contentsOf: s.utf8)
+        data.append(0)
+        while (data.count & 3) != 0 { data.append(0) }
+    }
+
+    private static func encodeVMCPose(
+        address: String, name: String,
+        px: Float, py: Float, pz: Float,
+        qx: Float, qy: Float, qz: Float, qw: Float
+    ) -> Data {
+        var d = Data()
+        d.reserveCapacity(80)
+        appendPaddedString(address, to: &d)
+        appendPaddedString(",sfffffff", to: &d)
+        appendPaddedString(name, to: &d)
+        for v in [px, py, pz, qx, qy, qz, qw] {
+            var bits = (v.isFinite ? v : 0).bitPattern.bigEndian
+            withUnsafeBytes(of: &bits) { d.append(contentsOf: $0) }
+        }
+        return d
+    }
+
+    private static func sendBundle(_ msgs: [Data], fd: Int32, dest: sockaddr_in) {
+        guard !msgs.isEmpty else { return }
+        var packet = Data([0x23, 0x62, 0x75, 0x6E, 0x64, 0x6C, 0x65, 0x00, 0, 0, 0, 0, 0, 0, 0, 1])
+        packet.reserveCapacity(16 + msgs.count * 84)
+        for m in msgs {
+            var lenBe = Int32(m.count).bigEndian
+            withUnsafeBytes(of: &lenBe) { packet.append(contentsOf: $0) }
+            packet.append(m)
+        }
+        var addr = dest
+        packet.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            _ = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(fd, base, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+}
+
 let questLock = NSLock()
 /// fromWeb: llegó por server.py (la página web del navegador del Quest, sin emparejar): de ahí solo se aceptan poses y
 /// pedidos de cuadro completo (lo único que server.py manda)
@@ -5833,7 +5985,10 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
         if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
         game.sendLine(line)
-        if let x = m.xr { shared.setXR(x) }
+        if let x = m.xr {
+            shared.setXR(x)
+            if !fromWeb { SlimeVRPoseFeeder.shared.ingest(x) }
+        }
         let eyes = vs.compactMap { v -> EyeView? in
             guard let p = mat4(v.P), let w = mat4(v.V) else { return nil }
             return EyeView(proj: p, view: w)
