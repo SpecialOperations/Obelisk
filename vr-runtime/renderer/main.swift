@@ -4725,6 +4725,74 @@ final class QuestProTongueTracker {
     private var smoothAt: Double = 0
     private var loggedActive = false
 
+    // Optional per-wearer center/range calibration hot-reloaded from $QVB_DATA/tongue-cal.json
+    private struct TongueCalibration {
+        var horizCenter: Float = 0.0
+        var horizLeft: Float = -1.0
+        var horizRight: Float = 1.0
+        var vertCenter: Float = 0.0
+        var vertDown: Float = -1.0
+        var vertUp: Float = 1.0
+        var invertX: Bool = false
+        var invertY: Bool = false
+        var deadzone: Float = 0.0
+    }
+    private var cal = TongueCalibration()
+    private var calCheckedAt: Double = 0
+
+    private func refreshCalibrationIfNeeded(now: Double) {
+        guard now - calCheckedAt > 2.0 else { return }
+        calCheckedAt = now
+        let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
+        let path = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal.json")
+        guard let raw = try? Data(contentsOf: path),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+            cal = TongueCalibration()
+            return
+        }
+        func f(_ key: String, _ def: Float) -> Float {
+            if let v = obj[key] as? NSNumber { return v.floatValue }
+            return def
+        }
+        func b(_ key: String, _ def: Bool) -> Bool {
+            if let v = obj[key] as? Bool { return v }
+            return def
+        }
+        cal = TongueCalibration(
+            horizCenter: f("horizCenter", 0.0),
+            horizLeft: f("horizLeft", -1.0),
+            horizRight: f("horizRight", 1.0),
+            vertCenter: f("vertCenter", 0.0),
+            vertDown: f("vertDown", -1.0),
+            vertUp: f("vertUp", 1.0),
+            invertX: b("invertX", false),
+            invertY: b("invertY", false),
+            deadzone: max(0.0, min(0.4, f("deadzone", 0.0)))
+        )
+    }
+
+    private func remapAxis(_ raw: Float, center: Float, neg: Float, pos: Float, deadzone: Float, invert: Bool) -> Float {
+        var mapped: Float
+        if raw >= center {
+            let span = max(0.05, pos - center)
+            mapped = min(1.0, (raw - center) / span)
+        } else {
+            let span = max(0.05, center - neg)
+            mapped = -min(1.0, (center - raw) / span)
+        }
+        if deadzone > 0 {
+            let mag = abs(mapped)
+            if mag <= deadzone {
+                mapped = 0
+            } else {
+                let scaled = (mag - deadzone) / (1.0 - deadzone)
+                mapped = mapped >= 0 ? scaled : -scaled
+            }
+        }
+        if invert { mapped = -mapped }
+        return max(-1.0, min(1.0, mapped))
+    }
+
     private init() {}
 
     func setQuestIP(_ ip: String) {
@@ -5027,17 +5095,22 @@ final class QuestProTongueTracker {
         }
         emaUpdatedAt = now
 
-        // 2. Visibility fusion (0.60 * camera + 0.40 * native OpenXR TongueOut, threshold 0.50, hysteresis 0.42, 0.22s hold)
+        // 2. Visibility fusion (0.60 * camera + 0.40 * native OpenXR TongueOut, threshold 0.50, hysteresis 0.40, 0.22s hold)
+        // Once visible, allow strong camera visibility + extension to sustain side-tongue poses
+        // where Meta's stock OpenXR TongueOut momentarily dips toward 0.
         lock.lock()
         let native = (now - nativeTongueAt < 0.30) ? nativeTongueOut : 0.0
         lock.unlock()
 
         let camVis = max(0, min(1, emaValues[0]))
+        let camExt = max(0, min(1, emaValues[1]))
         let fusedVis = 0.60 * camVis + 0.40 * native
-        let cutoff: Float = visVisible ? 0.42 : 0.50
         let activeVals: [Float]
         let isVisible: Bool
-        if fusedVis >= cutoff {
+        let passGate = visVisible
+            ? (fusedVis >= 0.40 || (camVis >= 0.62 && camExt >= 0.30))
+            : (fusedVis >= 0.50)
+        if passGate {
             visVisible = true
             visLastConfAt = now
             visLastConfVals = emaValues
@@ -5053,12 +5126,17 @@ final class QuestProTongueTracker {
         }
 
         // 3. Map to 12 VRCFT tongue channels & apply slew-rate smoothing
+        refreshCalibrationIfNeeded(now: now)
         func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
         func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
         var target = [Float](repeating: 0, count: 12)
         if isVisible {
-            let horiz = clamp11(activeVals[2])
-            let vert = clamp11(activeVals[3])
+            let horiz = remapAxis(clamp11(activeVals[2]),
+                                  center: cal.horizCenter, neg: cal.horizLeft, pos: cal.horizRight,
+                                  deadzone: cal.deadzone, invert: cal.invertX)
+            let vert = remapAxis(clamp11(activeVals[3]),
+                                 center: cal.vertCenter, neg: cal.vertDown, pos: cal.vertUp,
+                                 deadzone: cal.deadzone, invert: cal.invertY)
             let twist = clamp11(activeVals[9])
             target[0] = clamp01(activeVals[1])        // extension
             target[1] = clamp01(max(vert, 0))         // up
