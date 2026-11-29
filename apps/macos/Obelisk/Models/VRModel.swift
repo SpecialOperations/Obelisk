@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 import Observation
@@ -192,6 +193,13 @@ enum VRminUpdatePhase: Sendable, Equatable {
     case installing
     case awaitingHeadsetConfirm(version: String, note: String?)
     case succeeded(version: String)
+    case failed(message: String)
+}
+
+enum VRTongueAddonPhase: Equatable, Sendable {
+    case idle
+    case downloading(progress: Double)
+    case installing
     case failed(message: String)
 }
 
@@ -480,6 +488,9 @@ final class VRModel {
     static let vrminRepository = URL(string: "https://github.com/thevermin/vrmin")!
     nonisolated static let vrminObeliskRepository = URL(string: "https://github.com/SpecialOperations/VRmin")!
     nonisolated static let vrminLatestReleaseAPI = URL(string: "https://api.github.com/repos/SpecialOperations/VRmin/releases/latest")!
+    nonisolated static let expandedTongueModelsURL = URL(string: "https://github.com/SpecialOperations/voile-lkd/releases/download/qpro-tongue-models-v15/qpro-tongue-models-v15-arm64.tar.gz")!
+    nonisolated static let expandedTongueModelsSHA256 = "a170835a85a17b1db2b1302a293e457156d5e228eb9173e54bd60b3fa64794a5"
+    nonisolated static let expandedTongueModelsSizeBytes: Int64 = 14_455_790
     static let eyeOptions = [1024, 1280, 1440, 1536, 1832, 2048, 2304, 2560]
     static let fpsOptions = [72, 80, 90, 120]
 
@@ -491,6 +502,9 @@ final class VRModel {
     private(set) var audioOK = false
     private(set) var gameStreaming = false
     private(set) var faceTrackingActive = false
+    private(set) var expandedTongueInstalled = false
+    private(set) var expandedTongueDiskBytes: Int64 = 0
+    private(set) var tongueAddonPhase: VRTongueAddonPhase = .idle
     private(set) var expandedTongueActive = false
     private(set) var tongueTelemetry = VRTongueTelemetry()
     private(set) var tongueCalibration: VRTongueCalibration?
@@ -794,9 +808,14 @@ final class VRModel {
             )
             persistSteamVRPath()
             clearRendererPidFile()
+            refreshExpandedTongueInstallState()
             reloadTongueCalibration()
             startNetworkBridge()
         }
+    }
+
+    var tongueModelsDirectory: URL {
+        dataDirectory.appendingPathComponent("Models", isDirectory: true)
     }
 
     var tongueCalibrationFileURL: URL {
@@ -805,6 +824,160 @@ final class VRModel {
 
     var hasTongueCalibration: Bool {
         tongueCalibration != nil
+    }
+
+    var isManagingTongueAddon: Bool {
+        switch tongueAddonPhase {
+        case .downloading, .installing: return true
+        default: return false
+        }
+    }
+
+    var expandedTongueSizeLabel: String {
+        let bytes = expandedTongueDiskBytes > 0 ? expandedTongueDiskBytes : Self.expandedTongueModelsSizeBytes
+        let mb = Double(bytes) / 1_000_000.0
+        return String(format: "%.0f MB", mb.rounded())
+    }
+
+    func refreshExpandedTongueInstallState() {
+        let fm = FileManager.default
+        let gate = tongueModelsDirectory.appendingPathComponent("qpro-tongue-v15-gate.mlmodelc")
+        let dir  = tongueModelsDirectory.appendingPathComponent("qpro-tongue-v15-direction.mlmodelc")
+        let installed = fm.fileExists(atPath: gate.path) && fm.fileExists(atPath: dir.path)
+        expandedTongueInstalled = installed
+        if installed {
+            expandedTongueDiskBytes = Self.directorySizeBytes(gate) + Self.directorySizeBytes(dir)
+        } else {
+            expandedTongueDiskBytes = 0
+        }
+    }
+
+    nonisolated private static func directorySizeBytes(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true,
+                  let sz = vals.fileSize else { continue }
+            total += Int64(sz)
+        }
+        return total
+    }
+
+    func installExpandedTongueAddon() {
+        guard !isManagingTongueAddon else { return }
+        tongueAddonPhase = .downloading(progress: 0)
+        let modelsDir = tongueModelsDirectory
+        let url = Self.expandedTongueModelsURL
+        let expectedHash = Self.expandedTongueModelsSHA256
+        let expectedSize = Self.expandedTongueModelsSizeBytes
+
+        Task {
+            do {
+                let tmpDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("obelisk-tongue-addon-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+                let archiveURL = tmpDir.appendingPathComponent("qpro-tongue-models-v15-arm64.tar.gz")
+                let (bytes, response) = try await URLSession.shared.bytes(from: url)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    throw NSError(domain: "ObeliskVR", code: 1, userInfo: [NSLocalizedDescriptionKey: "Download failed from GitHub Releases."])
+                }
+                let totalBytes = response.expectedContentLength > 0 ? response.expectedContentLength : expectedSize
+                FileManager.default.createFile(atPath: archiveURL.path, contents: nil)
+                let handle = try FileHandle(forWritingTo: archiveURL)
+                var hasher = SHA256()
+                var downloaded: Int64 = 0
+                var chunk = Data()
+                chunk.reserveCapacity(65_536)
+                var lastReport: Int64 = 0
+
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if chunk.count >= 65_536 {
+                        hasher.update(data: chunk)
+                        try handle.write(contentsOf: chunk)
+                        downloaded += Int64(chunk.count)
+                        chunk.removeAll(keepingCapacity: true)
+                        if downloaded - lastReport >= 131_072 {
+                            lastReport = downloaded
+                            tongueAddonPhase = .downloading(progress: min(1.0, Double(downloaded) / Double(max(1, totalBytes))))
+                        }
+                    }
+                }
+                if !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                    try handle.write(contentsOf: chunk)
+                    downloaded += Int64(chunk.count)
+                }
+                try handle.close()
+
+                tongueAddonPhase = .installing
+                let actualHash = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+                guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
+                    throw NSError(domain: "ObeliskVR", code: 2, userInfo: [NSLocalizedDescriptionKey: "SHA-256 verification failed for tongue models archive."])
+                }
+
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let extractDir = tmpDir.appendingPathComponent("extract", isDirectory: true)
+                    try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                    proc.arguments = ["-xzf", archiveURL.path, "-C", extractDir.path]
+                    try proc.run()
+                    proc.waitUntilExit()
+                    guard proc.terminationStatus == 0 else {
+                        throw NSError(domain: "ObeliskVR", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to extract CoreML tongue models."])
+                    }
+                    try fm.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                    for name in ["qpro-tongue-v15-gate.mlmodelc", "qpro-tongue-v15-direction.mlmodelc"] {
+                        let src = extractDir.appendingPathComponent(name)
+                        let dst = modelsDir.appendingPathComponent(name)
+                        guard fm.fileExists(atPath: src.path) else {
+                            throw NSError(domain: "ObeliskVR", code: 4, userInfo: [NSLocalizedDescriptionKey: "Missing \(name) in archive."])
+                        }
+                        if fm.fileExists(atPath: dst.path) {
+                            try fm.removeItem(at: dst)
+                        }
+                        try fm.moveItem(at: src, to: dst)
+                    }
+                }.value
+
+                refreshExpandedTongueInstallState()
+                tongueAddonPhase = .idle
+                if isRunning {
+                    restartServer()
+                }
+            } catch {
+                tongueAddonPhase = .failed(message: error.localizedDescription)
+            }
+        }
+    }
+
+    func offloadExpandedTongueAddon() {
+        guard !isManagingTongueAddon else { return }
+        let fm = FileManager.default
+        for name in ["qpro-tongue-v15-gate.mlmodelc", "qpro-tongue-v15-direction.mlmodelc"] {
+            try? fm.removeItem(at: tongueModelsDirectory.appendingPathComponent(name))
+        }
+        if let contents = try? fm.contentsOfDirectory(atPath: tongueModelsDirectory.path), contents.isEmpty {
+            try? fm.removeItem(at: tongueModelsDirectory)
+        }
+        resetTongueCalibration()
+        expandedTongueInstalled = false
+        expandedTongueDiskBytes = 0
+        expandedTongueActive = false
+        tongueAddonPhase = .idle
+        if isRunning {
+            restartServer()
+        }
     }
 
     func reloadTongueCalibration() {

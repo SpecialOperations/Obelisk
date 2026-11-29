@@ -47,6 +47,8 @@ struct VRView: View {
         .onAppear {
             vr.refreshRuntimeInfo()
             vr.refreshVRminStatus()
+            vr.refreshExpandedTongueInstallState()
+            vr.reloadTongueCalibration()
             model.syncVRGames()
         }
         .task {
@@ -660,6 +662,25 @@ struct VRView: View {
 
     // MARK: Tracking & OSC
 
+    private var expandedTongueDetailText: String {
+        switch vr.tongueAddonPhase {
+        case .downloading(let progress):
+            return "Downloading CoreML stereo tongue models (\(Int((progress * 100).rounded()))%)…"
+        case .installing:
+            return "Verifying SHA-256 checksum and installing CoreML models…"
+        case .failed(let message):
+            return "Install failed: \(message)"
+        case .idle:
+            if vr.expandedTongueInstalled {
+                if vr.hasTongueCalibration {
+                    return "Installed (\(vr.expandedTongueSizeLabel)) · Personalized 2D calibration active."
+                }
+                return "Installed (\(vr.expandedTongueSizeLabel)) · Run calibration to tune left/right/up/down to your face."
+            }
+            return "Optional add-on (~\(vr.expandedTongueSizeLabel)). Adds full 2D/3D tongue tracking via Quest Pro Camera Service + CoreML ANE."
+        }
+    }
+
     private var trackingSection: some View {
         GamePageSection(title: L10n.string("ui.vr.tracking.section")) {
             ObeliskCard {
@@ -679,29 +700,58 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Tongue Tracking Calibration (Quest Pro)") {
-                    SymbolTile(name: "scope", colors: vr.hasTongueCalibration ? TileColors.green : TileColors.violet)
+                ObeliskRow(title: "Expanded Tongue Tracking (Rooted Quest Pro)") {
+                    SymbolTile(
+                        name: vr.expandedTongueInstalled ? "scope" : "arrow.down.circle",
+                        colors: vr.expandedTongueInstalled ? TileColors.green : TileColors.graphite
+                    )
                 } detail: {
-                    Text(vr.hasTongueCalibration
-                         ? "Personalized 2D calibration active — updates live in VRChat."
-                         : "Tune neutral visibility and left/right/up/down range to your face (rooted Quest Pro stereo camera).")
+                    Text(expandedTongueDetailText)
                 } accessory: {
-                    HStack(spacing: 8) {
-                        if vr.hasTongueCalibration {
-                            GlassCapsuleButton(
-                                title: "Reset",
-                                systemImage: "arrow.counterclockwise",
-                                identifier: "vr-tongue-cal-reset"
-                            ) {
-                                vr.resetTongueCalibration()
-                            }
+                    switch vr.tongueAddonPhase {
+                    case .downloading(let progress):
+                        HStack(spacing: 8) {
+                            ProgressView(value: progress, total: 1.0)
+                                .frame(width: 90)
+                            Text("\(Int((progress * 100).rounded()))%")
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .trailing)
                         }
-                        GlassCapsuleButton(
-                            title: vr.hasTongueCalibration ? "Recalibrate…" : "Calibrate…",
-                            systemImage: "slider.horizontal.3",
-                            identifier: "vr-tongue-cal-open"
-                        ) {
-                            showingTongueWizard = true
+                    case .installing:
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Installing…")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                    default:
+                        if vr.expandedTongueInstalled {
+                            HStack(spacing: 8) {
+                                GlassCapsuleButton(
+                                    title: vr.hasTongueCalibration ? "Recalibrate…" : "Calibrate…",
+                                    systemImage: "slider.horizontal.3",
+                                    identifier: "vr-tongue-cal-open"
+                                ) {
+                                    showingTongueWizard = true
+                                }
+                                GlassCapsuleButton(
+                                    title: "Offload",
+                                    systemImage: "trash",
+                                    identifier: "vr-tongue-addon-offload"
+                                ) {
+                                    vr.offloadExpandedTongueAddon()
+                                }
+                            }
+                        } else {
+                            GlassCapsuleButton(
+                                title: "Install",
+                                systemImage: "arrow.down.circle",
+                                identifier: "vr-tongue-addon-install"
+                            ) {
+                                vr.installExpandedTongueAddon()
+                            }
                         }
                     }
                 }
