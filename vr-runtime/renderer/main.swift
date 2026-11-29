@@ -4901,7 +4901,9 @@ final class QuestProTongueTracker {
     }
 
     private func setupAdbForwardIfAvailable() {
+        let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
         let candidates = [
+            URL(fileURLWithPath: dataDir).appendingPathComponent("herramientas/platform-tools/adb").path,
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Android/sdk/platform-tools/adb").path,
             "/opt/homebrew/bin/adb",
             "/usr/local/bin/adb"
@@ -6168,6 +6170,7 @@ Link.mirror = { native.send($0) }
 HeadCam.shared.send = { var d = Data([3]); d.append(Data($0.utf8)); native.send(d) }
 renderer.lobby?.isNative = { native.isConnected }
 renderer.lobby?.sendNative = { native.send($0) }
+QuestProTongueTracker.shared.startIfAvailable()
 game.sendNative = { native.send($0) }
 native.onConnect = { renderQueue.async { renderer.lobby?.mode2D = false; renderer.lobby?.uiInHeadset = false; renderer.lobby?.stopWindows() }; renderer.lobby?.requestResend() }
 renderer.lobby?.queue = renderQueue
