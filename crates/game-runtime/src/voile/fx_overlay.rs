@@ -71,14 +71,14 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.11-metalfx` so Obelisk FX can download
+/// Built-in pinned fallback for `v0.1.12-metalfx` so Obelisk FX can download
 /// and verify the runtime overlay directly from GitHub release assets even if
 /// GitHub's REST API is rate-limited.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.11-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.12-metalfx";
     OverlayRelease {
-        tag: "v0.1.11-metalfx".into(),
+        tag: "v0.1.12-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
             size: 250_624,
@@ -91,13 +91,13 @@ fn built_in() -> OverlayRelease {
         }),
         virgl_render_server: Some(OverlayAsset {
             url: format!("{BASE}/virgl_render_server-arm64"),
-            size: 1_651_328,
-            sha256: "235d7ae60d6123db264d7850c29d872445730afc81e2a058642fe26638db6c5f".into(),
+            size: 1_651_440,
+            sha256: "304a248ab1ab8ec26ee20b1372550814dd07f436a5e62abe3531377d0c30fec1".into(),
         }),
         libvirglrenderer: Some(OverlayAsset {
             url: format!("{BASE}/libvirglrenderer.1.dylib-arm64"),
-            size: 2_066_688,
-            sha256: "2fadeecf8adec3d5517048d33d4efc2f30182dde13f5029ef9e74f4ebae8245e".into(),
+            size: 2_066_784,
+            sha256: "305136b68946662fcf5a7020ab8f0686b67494807d618d97ce912e29359f2af6".into(),
         }),
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
@@ -1310,7 +1310,7 @@ mod tests {
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
         assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.11-metalfx");
+        assert_eq!(rel.tag, "v0.1.12-metalfx");
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
         assert!(rel.proton_experimental.is_some());
