@@ -195,6 +195,41 @@ enum VRminUpdatePhase: Sendable, Equatable {
     case failed(message: String)
 }
 
+/// Live stereo tongue model telemetry streamed from ObeliskVRRenderer (~20 Hz)
+/// while Quest Pro Camera Service is connected.
+struct VRTongueTelemetry: Equatable, Sendable {
+    var vis: Double = 0
+    var native: Double = 0
+    var ext: Double = 0
+    var rawH: Double = 0
+    var rawV: Double = 0
+    var calX: Double = 0
+    var calY: Double = 0
+    var visible: Bool = false
+    var updatedAt: Date = .distantPast
+}
+
+/// Per-wearer 2D affine + visibility calibration persisted to `VR/tongue-cal.json`
+/// and hot-reloaded by ObeliskVRRenderer every 0.5 s.
+struct VRTongueCalibration: Codable, Equatable, Sendable {
+    var version: Int = 2
+    var centerH: Double = 0
+    var centerV: Double = 0
+    var leftH: Double = -1
+    var leftV: Double = 0
+    var rightH: Double = 1
+    var rightV: Double = 0
+    var upH: Double = 0
+    var upV: Double = 1
+    var downH: Double = 0
+    var downV: Double = -1
+    var visFloor: Double = 0
+    var extFloor: Double = 0
+    var invertX: Bool = false
+    var invertY: Bool = false
+    var deadzone: Double = 0.08
+}
+
 /// Background UDP sockets that keep Obelisk FX discoverable to the VRmin Quest APK
 /// over Wi-Fi (UDP 9101) and USB-C (IPv6 UDP 9103), and receive local control
 /// commands from ObeliskVRRenderer on UDP 9102.
@@ -209,6 +244,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onQuestPeer: @Sendable (String, String, Bool) -> Void
         let onQuestHello: @Sendable (String, Int, String) -> Void
         let onQuestUpdateStatus: @Sendable (String, Int, String, String) -> Void
+        let onTongueSample: @Sendable (VRTongueTelemetry) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -410,6 +446,19 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             (obj["ver"] as? String) ?? "",
                             (obj["msg"] as? String) ?? ""
                         )
+                    case "tongue_sample":
+                        let sample = VRTongueTelemetry(
+                            vis: (obj["vis"] as? NSNumber)?.doubleValue ?? 0,
+                            native: (obj["native"] as? NSNumber)?.doubleValue ?? 0,
+                            ext: (obj["ext"] as? NSNumber)?.doubleValue ?? 0,
+                            rawH: (obj["rawH"] as? NSNumber)?.doubleValue ?? 0,
+                            rawV: (obj["rawV"] as? NSNumber)?.doubleValue ?? 0,
+                            calX: (obj["calX"] as? NSNumber)?.doubleValue ?? 0,
+                            calY: (obj["calY"] as? NSNumber)?.doubleValue ?? 0,
+                            visible: (obj["visible"] as? Bool) ?? false,
+                            updatedAt: Date()
+                        )
+                        self.handlers.onTongueSample(sample)
                     default:
                         break
                     }
@@ -442,6 +491,10 @@ final class VRModel {
     private(set) var audioOK = false
     private(set) var gameStreaming = false
     private(set) var faceTrackingActive = false
+    private(set) var expandedTongueActive = false
+    private(set) var tongueTelemetry = VRTongueTelemetry()
+    private(set) var tongueCalibration: VRTongueCalibration?
+    var tongueWizardOpen = false
     private(set) var lastError: String?
     private(set) var logs: [String] = []
     private(set) var runtimeInfo: VrRuntimeInfo
@@ -741,8 +794,42 @@ final class VRModel {
             )
             persistSteamVRPath()
             clearRendererPidFile()
+            reloadTongueCalibration()
             startNetworkBridge()
         }
+    }
+
+    var tongueCalibrationFileURL: URL {
+        dataDirectory.appendingPathComponent("tongue-cal.json")
+    }
+
+    var hasTongueCalibration: Bool {
+        tongueCalibration != nil
+    }
+
+    func reloadTongueCalibration() {
+        guard let data = try? Data(contentsOf: tongueCalibrationFileURL),
+              let cal = try? JSONDecoder().decode(VRTongueCalibration.self, from: data) else {
+            tongueCalibration = nil
+            return
+        }
+        tongueCalibration = cal
+    }
+
+    func saveTongueCalibration(_ cal: VRTongueCalibration) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(cal) {
+            try? data.write(to: tongueCalibrationFileURL, options: .atomic)
+            tongueCalibration = cal
+        }
+    }
+
+    func resetTongueCalibration() {
+        try? FileManager.default.removeItem(at: tongueCalibrationFileURL)
+        tongueCalibration = nil
     }
 
     func refreshRuntimeInfo() {
@@ -1713,6 +1800,15 @@ final class VRModel {
                 Task { @MainActor [weak self] in
                     self?.handleWiFiUpdateStatus(state: state, pct: pct, ver: ver, msg: msg)
                 }
+            },
+            onTongueSample: { [weak self] sample in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if !self.expandedTongueActive { self.expandedTongueActive = true }
+                    if self.tongueWizardOpen {
+                        self.tongueTelemetry = sample
+                    }
+                }
             }
         )
         let bridge = VRNetworkBridge(macName: hostName, handlers: handlers)
@@ -1750,8 +1846,11 @@ final class VRModel {
             liveWiFiQuestDevice = nil
             gameStreaming = false
             faceTrackingActive = false
+            expandedTongueActive = false
         } else if line.contains("[vrcft] Quest Pro Eye & Face Tracking active") {
             faceTrackingActive = true
+        } else if line.contains("[vrcft] Rooted Quest Pro Expanded Tongue Tracking active") {
+            expandedTongueActive = true
         } else if line.contains("[juego] Primer cuadro recibido") {
             gameStreaming = true
         } else if line.hasPrefix("Quest ") && line.contains("poses/s") {

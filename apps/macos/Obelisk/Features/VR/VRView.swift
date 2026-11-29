@@ -11,6 +11,7 @@ struct VRView: View {
     @State private var showBannerReleaseNotes = false
     @State private var showingReleaseNotesSheet = false
     @State private var showingInstallWizard = false
+    @State private var showingTongueWizard = false
 
     private static let contentWidth: CGFloat = 900
 
@@ -72,6 +73,9 @@ struct VRView: View {
         }
         .sheet(isPresented: $showingInstallWizard) {
             VRminInstallWizardSheet(vr: vr)
+        }
+        .sheet(isPresented: $showingTongueWizard) {
+            TongueCalibrationWizardSheet(vr: vr)
         }
     }
 
@@ -671,6 +675,35 @@ struct VRView: View {
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Tongue Tracking Calibration (Quest Pro)") {
+                    SymbolTile(name: "scope", colors: vr.hasTongueCalibration ? TileColors.green : TileColors.violet)
+                } detail: {
+                    Text(vr.hasTongueCalibration
+                         ? "Personalized 2D calibration active — updates live in VRChat."
+                         : "Tune neutral visibility and left/right/up/down range to your face (rooted Quest Pro stereo camera).")
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if vr.hasTongueCalibration {
+                            GlassCapsuleButton(
+                                title: "Reset",
+                                systemImage: "arrow.counterclockwise",
+                                identifier: "vr-tongue-cal-reset"
+                            ) {
+                                vr.resetTongueCalibration()
+                            }
+                        }
+                        GlassCapsuleButton(
+                            title: vr.hasTongueCalibration ? "Recalibrate…" : "Calibrate…",
+                            systemImage: "slider.horizontal.3",
+                            identifier: "vr-tongue-cal-open"
+                        ) {
+                            showingTongueWizard = true
+                        }
+                    }
                 }
 
                 ObeliskCardDivider()
@@ -1355,6 +1388,513 @@ private struct VRminInstallWizardSheet: View {
             return message
         default:
             return L10n.string("ui.vr.wizard.step3_detail")
+        }
+    }
+}
+
+// MARK: - Tongue Calibration Wizard Sheet
+
+private struct TongueCalibrationWizardSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Bindable var vr: VRModel
+
+    private enum PoseStep: Int, CaseIterable, Identifiable {
+        case neutral = 0
+        case center = 1
+        case left = 2
+        case right = 3
+        case up = 4
+        case down = 5
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .neutral: return "Neutral (Mouth Closed)"
+            case .center:  return "Straight Out (Center)"
+            case .left:    return "Tongue Left"
+            case .right:   return "Tongue Right"
+            case .up:      return "Tongue Up"
+            case .down:    return "Tongue Down"
+            }
+        }
+
+        var instruction: String {
+            switch self {
+            case .neutral: return "Relax your mouth with your tongue fully inside."
+            case .center:  return "Stick your tongue straight forward in the center."
+            case .left:    return "Point your tongue toward your left."
+            case .right:   return "Point your tongue toward your right."
+            case .up:      return "Point your tongue upward toward your upper lip."
+            case .down:    return "Point your tongue downward toward your chin."
+            }
+        }
+
+        /// Highlight target on the 2D radar (-1..+1), nil for neutral
+        var radarTarget: CGPoint? {
+            switch self {
+            case .neutral: return nil
+            case .center:  return CGPoint(x: 0, y: 0)
+            case .left:    return CGPoint(x: -0.85, y: 0)
+            case .right:   return CGPoint(x: 0.85, y: 0)
+            case .up:      return CGPoint(x: 0, y: 0.85)
+            case .down:    return CGPoint(x: 0, y: -0.85)
+            }
+        }
+    }
+
+    private enum WizardPhase: Equatable {
+        case idle
+        case getReady(PoseStep)
+        case capturing(PoseStep)
+        case completed
+    }
+
+    @State private var phase: WizardPhase = .idle
+    @State private var stepProgress: Double = 0
+    @State private var completedSteps: Set<PoseStep> = []
+    @State private var runTask: Task<Void, Never>?
+    @State private var audioCues = true
+    @State private var statusMessage: String?
+
+    private var isCameraLive: Bool {
+        Date().timeIntervalSince(vr.tongueTelemetry.updatedAt) < 1.5
+    }
+
+    private var activeStep: PoseStep? {
+        switch phase {
+        case .getReady(let s), .capturing(let s): return s
+        default: return nil
+        }
+    }
+
+    private var isRunningWizard: Bool {
+        activeStep != nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Header
+            HStack(spacing: 12) {
+                SymbolTile(name: "scope", colors: isCameraLive ? TileColors.green : TileColors.violet)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Tongue Tracking Calibration")
+                        .font(.system(size: 16, weight: .bold))
+                    Text("Tunes neutral visibility and 2D left/right/up/down range to your face.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isCameraLive ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(isCameraLive ? "Stereo Camera Live" : "Waiting for Camera")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(isCameraLive ? .green : .orange)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background((isCameraLive ? Color.green : Color.orange).opacity(0.12), in: Capsule())
+            }
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 20) {
+                // Left Column: Steps & Controls
+                VStack(alignment: .leading, spacing: 12) {
+                    if isRunningWizard, let step = activeStep {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Text("Step \(step.rawValue + 1) of \(PoseStep.allCases.count): \(step.title)")
+                                    .font(.system(size: 13, weight: .bold))
+                                Spacer()
+                                if case .getReady = phase {
+                                    Text("Get Ready…")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.orange)
+                                } else {
+                                    Text("Capturing — Hold Still")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            Text(step.instruction)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            ProgressView(value: stepProgress, total: 1.0)
+                                .tint(phase == .capturing(step) ? .green : ObeliskStyle.accent)
+                        }
+                        .padding(12)
+                        .background(ObeliskStyle.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    } else if let msg = statusMessage {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                            Text(msg)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    } else if !isCameraLive {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Start VR Stream in Obelisk FX and make sure Quest Pro Camera Service is running on your headset.")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
+                    // 6-Step checklist
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(PoseStep.allCases) { step in
+                            let done = completedSteps.contains(step)
+                            let active = activeStep == step
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    Circle()
+                                        .fill(done ? Color.green.opacity(0.18) : (active ? ObeliskStyle.accent.opacity(0.20) : Color.secondary.opacity(0.12)))
+                                        .frame(width: 22, height: 22)
+                                    if done {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundStyle(.green)
+                                    } else {
+                                        Text("\(step.rawValue + 1)")
+                                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                            .foregroundStyle(active ? ObeliskStyle.accent : .secondary)
+                                    }
+                                }
+                                Text(step.title)
+                                    .font(.system(size: 12, weight: active ? .semibold : .regular))
+                                    .foregroundStyle(active ? .primary : .secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(active ? Color.primary.opacity(0.06) : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+                        }
+                    }
+
+                    // Fine-tune controls when calibrated
+                    if let cal = vr.tongueCalibration, !isRunningWizard {
+                        Divider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Fine-Tune (Live in VRChat)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 16) {
+                                Toggle("Invert Left / Right", isOn: Binding(
+                                    get: { cal.invertX },
+                                    set: { var next = cal; next.invertX = $0; vr.saveTongueCalibration(next) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 12))
+                                Toggle("Invert Up / Down", isOn: Binding(
+                                    get: { cal.invertY },
+                                    set: { var next = cal; next.invertY = $0; vr.saveTongueCalibration(next) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .font(.system(size: 12))
+                            }
+                            HStack(spacing: 8) {
+                                Text("Deadzone")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                Slider(
+                                    value: Binding(
+                                        get: { cal.deadzone },
+                                        set: { var next = cal; next.deadzone = $0; vr.saveTongueCalibration(next) }
+                                    ),
+                                    in: 0.0...0.25,
+                                    step: 0.01
+                                )
+                                Text("\(Int((cal.deadzone * 100).rounded()))%")
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                        }
+                    } else if !isRunningWizard {
+                        Toggle("Audio beeps during countdown (hands-free in headset)", isOn: $audioCues)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 4)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                // Right Column: Live 2D Radar & Telemetry
+                VStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color.primary.opacity(0.04))
+                        Canvas { ctx, size in
+                            let cx = size.width / 2
+                            let cy = size.height / 2
+                            let r = min(size.width, size.height) * 0.40
+
+                            // Outer ring + crosshairs
+                            let outer = Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+                            ctx.stroke(outer, with: .color(.secondary.opacity(0.28)), lineWidth: 1)
+
+                            var cross = Path()
+                            cross.move(to: CGPoint(x: cx - r, y: cy))
+                            cross.addLine(to: CGPoint(x: cx + r, y: cy))
+                            cross.move(to: CGPoint(x: cx, y: cy - r))
+                            cross.addLine(to: CGPoint(x: cx, y: cy + r))
+                            ctx.stroke(cross, with: .color(.secondary.opacity(0.20)), lineWidth: 1)
+
+                            // Deadzone ring
+                            let dz = vr.tongueCalibration?.deadzone ?? 0
+                            if dz > 0.01 {
+                                let dr = r * dz
+                                let dzPath = Path(ellipseIn: CGRect(x: cx - dr, y: cy - dr, width: dr * 2, height: dr * 2))
+                                ctx.stroke(dzPath, with: .color(.secondary.opacity(0.25)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                            }
+
+                            // Active target ring during guided capture
+                            if let tgt = activeStep?.radarTarget {
+                                let tx = cx + tgt.x * r
+                                let ty = cy - tgt.y * r
+                                let tRect = CGRect(x: tx - 14, y: ty - 14, width: 28, height: 28)
+                                ctx.stroke(Path(ellipseIn: tRect), with: .color(.orange), lineWidth: 2.5)
+                            }
+
+                            // Live calibrated dot
+                            let t = vr.tongueTelemetry
+                            if isCameraLive {
+                                let px = cx + max(-1, min(1, t.calX)) * r
+                                let py = cy - max(-1, min(1, t.calY)) * r
+                                let dotColor: Color = t.visible ? .green : .secondary.opacity(0.5)
+                                let halo = CGRect(x: px - 11, y: py - 11, width: 22, height: 22)
+                                ctx.fill(Path(ellipseIn: halo), with: .color(dotColor.opacity(0.22)))
+                                let dot = CGRect(x: px - 5.5, y: py - 5.5, width: 11, height: 11)
+                                ctx.fill(Path(ellipseIn: dot), with: .color(dotColor))
+                            }
+                        }
+                        // Cardinal labels
+                        VStack {
+                            Text("UP").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("DOWN").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                        }
+                        .padding(6)
+                        HStack {
+                            Text("L").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Spacer()
+                            Text("R").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                        }
+                        .padding(7)
+                    }
+                    .frame(width: 210, height: 210)
+
+                    // Compact meters
+                    VStack(alignment: .leading, spacing: 6) {
+                        meterRow("Visibility", value: vr.tongueTelemetry.vis, color: vr.tongueTelemetry.visible ? .green : .secondary)
+                        meterRow("Extension", value: vr.tongueTelemetry.ext, color: ObeliskStyle.accent)
+                        HStack {
+                            Text(String(format: "Cal: %+.2f, %+.2f", vr.tongueTelemetry.calX, vr.tongueTelemetry.calY))
+                            Spacer()
+                            Text(String(format: "Raw: %+.2f, %+.2f", vr.tongueTelemetry.rawH, vr.tongueTelemetry.rawV))
+                        }
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                    .frame(width: 210)
+                }
+            }
+
+            Divider()
+
+            // Footer buttons
+            HStack(spacing: 10) {
+                if vr.hasTongueCalibration && !isRunningWizard {
+                    GlassCapsuleButton(
+                        title: "Reset to Default",
+                        systemImage: "arrow.counterclockwise",
+                        identifier: "vr-tongue-wizard-reset"
+                    ) {
+                        vr.resetTongueCalibration()
+                        statusMessage = "Calibration reset to default."
+                    }
+                }
+                Spacer(minLength: 8)
+                if isRunningWizard {
+                    GlassCapsuleButton(
+                        title: "Cancel",
+                        systemImage: "xmark",
+                        identifier: "vr-tongue-wizard-cancel"
+                    ) {
+                        cancelWizard()
+                    }
+                } else {
+                    AccentCapsuleButton(
+                        title: vr.hasTongueCalibration ? "Run 6-Step Calibration Again" : "Start 6-Step Calibration",
+                        identifier: "vr-tongue-wizard-start"
+                    ) {
+                        startWizard()
+                    }
+                    .disabled(!isCameraLive)
+
+                    GlassCapsuleButton(
+                        title: "Done",
+                        systemImage: "checkmark",
+                        identifier: "vr-tongue-wizard-done"
+                    ) {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 640)
+        .onAppear {
+            vr.tongueWizardOpen = true
+            vr.reloadTongueCalibration()
+        }
+        .onDisappear {
+            cancelWizard()
+            vr.tongueWizardOpen = false
+        }
+    }
+
+    private func meterRow(_ label: String, value: Double, color: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 52, alignment: .leading)
+            ProgressView(value: max(0, min(1, value)), total: 1.0)
+                .tint(color)
+            Text(String(format: "%.2f", value))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 28, alignment: .trailing)
+        }
+    }
+
+    private func playCue(_ name: String) {
+        guard audioCues else { return }
+        NSSound(named: NSSound.Name(name))?.play()
+    }
+
+    private func cancelWizard() {
+        runTask?.cancel()
+        runTask = nil
+        phase = .idle
+        stepProgress = 0
+    }
+
+    private static func trimmedMedian(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let trim = sorted.count / 5
+        let slice = sorted[trim..<(sorted.count - trim)]
+        let arr = slice.isEmpty ? sorted : Array(slice)
+        let mid = arr.count / 2
+        if arr.count % 2 == 1 { return arr[mid] }
+        return (arr[mid - 1] + arr[mid]) * 0.5
+    }
+
+    private static func percentile(_ values: [Double], _ p: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let idx = min(sorted.count - 1, max(0, Int((Double(sorted.count - 1) * p).rounded())))
+        return sorted[idx]
+    }
+
+    private func startWizard() {
+        cancelWizard()
+        completedSteps = []
+        statusMessage = nil
+
+        runTask = Task { @MainActor in
+            var samplesByStep: [PoseStep: [VRTongueTelemetry]] = [:]
+
+            for step in PoseStep.allCases {
+                guard !Task.isCancelled else { return }
+
+                // 1.5s Get Ready phase
+                phase = .getReady(step)
+                stepProgress = 0
+                playCue("Tink")
+                let readyTicks = 15
+                for tick in 1...readyTicks {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled else { return }
+                    stepProgress = Double(tick) / Double(readyTicks)
+                }
+
+                // 2.0s Capture phase (sample at 20 Hz -> ~40 samples)
+                phase = .capturing(step)
+                stepProgress = 0
+                playCue("Pop")
+                var captured: [VRTongueTelemetry] = []
+                let capTicks = 40
+                for tick in 1...capTicks {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    let s = vr.tongueTelemetry
+                    if Date().timeIntervalSince(s.updatedAt) < 1.0 {
+                        captured.append(s)
+                    }
+                    stepProgress = Double(tick) / Double(capTicks)
+                }
+                samplesByStep[step] = captured
+                completedSteps.insert(step)
+                playCue("Morse")
+            }
+
+            guard !Task.isCancelled else { return }
+
+            let neutral = samplesByStep[.neutral] ?? []
+            let center  = samplesByStep[.center] ?? []
+            let left    = samplesByStep[.left] ?? []
+            let right   = samplesByStep[.right] ?? []
+            let up      = samplesByStep[.up] ?? []
+            let down    = samplesByStep[.down] ?? []
+
+            guard !center.isEmpty, !left.isEmpty, !right.isEmpty, !up.isEmpty, !down.isEmpty else {
+                phase = .idle
+                statusMessage = "Calibration interrupted — camera frames stopped arriving."
+                return
+            }
+
+            let existing = vr.tongueCalibration
+            let newCal = VRTongueCalibration(
+                version: 2,
+                centerH: Self.trimmedMedian(center.map(\.rawH)),
+                centerV: Self.trimmedMedian(center.map(\.rawV)),
+                leftH: Self.trimmedMedian(left.map(\.rawH)),
+                leftV: Self.trimmedMedian(left.map(\.rawV)),
+                rightH: Self.trimmedMedian(right.map(\.rawH)),
+                rightV: Self.trimmedMedian(right.map(\.rawV)),
+                upH: Self.trimmedMedian(up.map(\.rawH)),
+                upV: Self.trimmedMedian(up.map(\.rawV)),
+                downH: Self.trimmedMedian(down.map(\.rawH)),
+                downV: Self.trimmedMedian(down.map(\.rawV)),
+                visFloor: neutral.isEmpty ? 0 : Self.percentile(neutral.map(\.vis), 0.85),
+                extFloor: neutral.isEmpty ? 0 : Self.percentile(neutral.map(\.ext), 0.85),
+                invertX: existing?.invertX ?? false,
+                invertY: existing?.invertY ?? false,
+                deadzone: existing?.deadzone ?? 0.08
+            )
+            vr.saveTongueCalibration(newCal)
+            playCue("Glass")
+            phase = .completed
+            stepProgress = 1.0
+            statusMessage = "Calibration saved! Move your tongue to test on the radar and live in VRChat."
         }
     }
 }

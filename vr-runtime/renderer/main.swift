@@ -4725,23 +4725,31 @@ final class QuestProTongueTracker {
     private var smoothAt: Double = 0
     private var loggedActive = false
 
-    // Optional per-wearer center/range calibration hot-reloaded from $QVB_DATA/tongue-cal.json
+    // Optional per-wearer 2D affine + visibility calibration hot-reloaded from $QVB_DATA/tongue-cal.json
     private struct TongueCalibration {
-        var horizCenter: Float = 0.0
-        var horizLeft: Float = -1.0
-        var horizRight: Float = 1.0
-        var vertCenter: Float = 0.0
-        var vertDown: Float = -1.0
-        var vertUp: Float = 1.0
+        var enabled: Bool = false
+        var centerH: Float = 0.0
+        var centerV: Float = 0.0
+        var leftH: Float = -1.0
+        var leftV: Float = 0.0
+        var rightH: Float = 1.0
+        var rightV: Float = 0.0
+        var upH: Float = 0.0
+        var upV: Float = 1.0
+        var downH: Float = 0.0
+        var downV: Float = -1.0
+        var visFloor: Float = 0.0
+        var extFloor: Float = 0.0
         var invertX: Bool = false
         var invertY: Bool = false
         var deadzone: Float = 0.0
     }
     private var cal = TongueCalibration()
     private var calCheckedAt: Double = 0
+    private var lastTelemetrySentAt: Double = 0
 
     private func refreshCalibrationIfNeeded(now: Double) {
-        guard now - calCheckedAt > 2.0 else { return }
+        guard now - calCheckedAt > 0.5 else { return }
         calCheckedAt = now
         let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
         let path = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal.json")
@@ -4750,8 +4758,9 @@ final class QuestProTongueTracker {
             cal = TongueCalibration()
             return
         }
-        func f(_ key: String, _ def: Float) -> Float {
+        func f(_ key: String, _ fallbackKey: String? = nil, _ def: Float) -> Float {
             if let v = obj[key] as? NSNumber { return v.floatValue }
+            if let fk = fallbackKey, let v = obj[fk] as? NSNumber { return v.floatValue }
             return def
         }
         func b(_ key: String, _ def: Bool) -> Bool {
@@ -4759,38 +4768,94 @@ final class QuestProTongueTracker {
             return def
         }
         cal = TongueCalibration(
-            horizCenter: f("horizCenter", 0.0),
-            horizLeft: f("horizLeft", -1.0),
-            horizRight: f("horizRight", 1.0),
-            vertCenter: f("vertCenter", 0.0),
-            vertDown: f("vertDown", -1.0),
-            vertUp: f("vertUp", 1.0),
+            enabled: true,
+            centerH: f("centerH", "horizCenter", 0.0),
+            centerV: f("centerV", "vertCenter", 0.0),
+            leftH: f("leftH", "horizLeft", -1.0),
+            leftV: f("leftV", nil, 0.0),
+            rightH: f("rightH", "horizRight", 1.0),
+            rightV: f("rightV", nil, 0.0),
+            upH: f("upH", nil, 0.0),
+            upV: f("upV", "vertUp", 1.0),
+            downH: f("downH", nil, 0.0),
+            downV: f("downV", "vertDown", -1.0),
+            visFloor: max(0.0, min(0.90, f("visFloor", nil, 0.0))),
+            extFloor: max(0.0, min(0.80, f("extFloor", nil, 0.0))),
             invertX: b("invertX", false),
             invertY: b("invertY", false),
-            deadzone: max(0.0, min(0.4, f("deadzone", 0.0)))
+            deadzone: max(0.0, min(0.35, f("deadzone", nil, 0.0)))
         )
     }
 
-    private func remapAxis(_ raw: Float, center: Float, neg: Float, pos: Float, deadzone: Float, invert: Bool) -> Float {
-        var mapped: Float
-        if raw >= center {
-            let span = max(0.05, pos - center)
-            mapped = min(1.0, (raw - center) / span)
-        } else {
-            let span = max(0.05, center - neg)
-            mapped = -min(1.0, (center - raw) / span)
+    private func applyDeadzone(_ x: Float, _ dz: Float) -> Float {
+        guard dz > 0 else { return max(-1.0, min(1.0, x)) }
+        let m = abs(x)
+        if m <= dz { return 0 }
+        let s = min(1.0, (m - dz) / (1.0 - dz))
+        return x >= 0 ? s : -s
+    }
+
+    /// Maps raw model (rawH, rawV) into calibrated (-1..+1, -1..+1) using 2D affine de-skewing
+    /// fitted from the user's Center, Left, Right, Up, Down holds, with asymmetric half-axis scaling
+    /// and graceful 1D fallback if the basis is near-degenerate.
+    private func remap2D(rawH: Float, rawV: Float) -> (Float, Float) {
+        guard cal.enabled else {
+            return (max(-1, min(1, rawH)), max(-1, min(1, rawV)))
         }
-        if deadzone > 0 {
-            let mag = abs(mapped)
-            if mag <= deadzone {
-                mapped = 0
+        let dx = rawH - cal.centerH
+        let dy = rawV - cal.centerV
+
+        // Cardinal basis vectors: uX points Left -> Right, uY points Down -> Up
+        let uxH = (cal.rightH - cal.leftH) * 0.5
+        let uxV = (cal.rightV - cal.leftV) * 0.5
+        let uyH = (cal.upH - cal.downH) * 0.5
+        let uyV = (cal.upV - cal.downV) * 0.5
+        let det = uxH * uyV - uxV * uyH
+
+        var outX: Float
+        var outY: Float
+        if abs(det) > 0.03 {
+            // 2D inverse M^-1 * (raw - center) automatically removes H/V cross-talk and sign flips
+            let invDet = 1.0 / det
+            let projX = ( uyV * dx - uyH * dy) * invDet
+            let projY = (-uxV * dx + uxH * dy) * invDet
+
+            // Asymmetric half-axis normalization so Left/Right/Up/Down each reach exact ±1.0
+            let leftProjX  = ( uyV * (cal.leftH  - cal.centerH) - uyH * (cal.leftV  - cal.centerV)) * invDet
+            let rightProjX = ( uyV * (cal.rightH - cal.centerH) - uyH * (cal.rightV - cal.centerV)) * invDet
+            let downProjY  = (-uxV * (cal.downH  - cal.centerH) + uxH * (cal.downV  - cal.centerV)) * invDet
+            let upProjY    = (-uxV * (cal.upH    - cal.centerH) + uxH * (cal.upV    - cal.centerV)) * invDet
+
+            if projX >= 0 {
+                outX = projX / max(0.25, abs(rightProjX))
             } else {
-                let scaled = (mag - deadzone) / (1.0 - deadzone)
-                mapped = mapped >= 0 ? scaled : -scaled
+                outX = projX / max(0.25, abs(leftProjX))
             }
+            if projY >= 0 {
+                outY = projY / max(0.25, abs(upProjY))
+            } else {
+                outY = projY / max(0.25, abs(downProjY))
+            }
+        } else {
+            // 1D per-axis fallback (still auto-detects direction sign)
+            func map1D(_ val: Float, _ c: Float, _ neg: Float, _ pos: Float) -> Float {
+                let flipped = pos < neg
+                let v = flipped ? -val : val
+                let cf = flipped ? -c : c
+                let nf = flipped ? -neg : neg
+                let pf = flipped ? -pos : pos
+                if v >= cf { return (v - cf) / max(0.08, pf - cf) }
+                return -(cf - v) / max(0.08, cf - nf)
+            }
+            outX = map1D(rawH, cal.centerH, cal.leftH, cal.rightH)
+            outY = map1D(rawV, cal.centerV, cal.downV, cal.upV)
         }
-        if invert { mapped = -mapped }
-        return max(-1.0, min(1.0, mapped))
+
+        outX = applyDeadzone(max(-1.0, min(1.0, outX)), cal.deadzone)
+        outY = applyDeadzone(max(-1.0, min(1.0, outY)), cal.deadzone)
+        if cal.invertX { outX = -outX }
+        if cal.invertY { outY = -outY }
+        return (outX, outY)
     }
 
     private init() {}
@@ -5096,20 +5161,31 @@ final class QuestProTongueTracker {
         emaUpdatedAt = now
 
         // 2. Visibility fusion (0.60 * camera + 0.40 * native OpenXR TongueOut, threshold 0.50, hysteresis 0.40, 0.22s hold)
-        // Once visible, allow strong camera visibility + extension to sustain side-tongue poses
-        // where Meta's stock OpenXR TongueOut momentarily dips toward 0.
+        // When calibrated with visFloor/extFloor, suppress resting-mouth false positives while
+        // keeping side-tongue poses visible even when native OpenXR TongueOut dips toward 0.
+        refreshCalibrationIfNeeded(now: now)
         lock.lock()
         let native = (now - nativeTongueAt < 0.30) ? nativeTongueOut : 0.0
         lock.unlock()
 
         let camVis = max(0, min(1, emaValues[0]))
         let camExt = max(0, min(1, emaValues[1]))
-        let fusedVis = 0.60 * camVis + 0.40 * native
         let activeVals: [Float]
         let isVisible: Bool
-        let passGate = visVisible
-            ? (fusedVis >= 0.40 || (camVis >= 0.62 && camExt >= 0.30))
-            : (fusedVis >= 0.50)
+        let passGate: Bool
+        if cal.enabled && cal.visFloor > 0.05 {
+            let camScore = max(0, min(1, (camVis - cal.visFloor) / max(0.15, 0.92 - cal.visFloor)))
+            let fusedCal = 0.60 * camScore + 0.40 * native
+            let extThresh = max(0.28, cal.extFloor + 0.14)
+            passGate = visVisible
+                ? (fusedCal >= 0.35 || native >= 0.25 || (camScore >= 0.40 && camExt >= extThresh))
+                : (fusedCal >= 0.45 || native >= 0.40)
+        } else {
+            let fusedVis = 0.60 * camVis + 0.40 * native
+            passGate = visVisible
+                ? (fusedVis >= 0.40 || (camVis >= 0.62 && camExt >= 0.30))
+                : (fusedVis >= 0.50)
+        }
         if passGate {
             visVisible = true
             visLastConfAt = now
@@ -5126,17 +5202,13 @@ final class QuestProTongueTracker {
         }
 
         // 3. Map to 12 VRCFT tongue channels & apply slew-rate smoothing
-        refreshCalibrationIfNeeded(now: now)
         func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
         func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
+        let (calHoriz, calVert) = remap2D(rawH: clamp11(activeVals[2]), rawV: clamp11(activeVals[3]))
         var target = [Float](repeating: 0, count: 12)
         if isVisible {
-            let horiz = remapAxis(clamp11(activeVals[2]),
-                                  center: cal.horizCenter, neg: cal.horizLeft, pos: cal.horizRight,
-                                  deadzone: cal.deadzone, invert: cal.invertX)
-            let vert = remapAxis(clamp11(activeVals[3]),
-                                 center: cal.vertCenter, neg: cal.vertDown, pos: cal.vertUp,
-                                 deadzone: cal.deadzone, invert: cal.invertY)
+            let horiz = calHoriz
+            let vert = calVert
             let twist = clamp11(activeVals[9])
             target[0] = clamp01(activeVals[1])        // extension
             target[1] = clamp01(max(vert, 0))         // up
@@ -5171,6 +5243,22 @@ final class QuestProTongueTracker {
             bendDown: smooth12[6], curlUp: smooth12[7], squish: smooth12[8],
             flat: smooth12[9], twistLeft: smooth12[10], twistRight: smooth12[11]
         )
+
+        // Stream lightweight telemetry (~20 Hz) to Obelisk FX for the interactive calibration wizard
+        if now - lastTelemetrySentAt >= 0.05 {
+            lastTelemetrySentAt = now
+            toHost([
+                "qvb": "tongue_sample",
+                "vis": Double(camVis),
+                "native": Double(native),
+                "ext": Double(camExt),
+                "rawH": Double(emaValues[2]),
+                "rawV": Double(emaValues[3]),
+                "calX": Double(calHoriz),
+                "calY": Double(calVert),
+                "visible": isVisible
+            ])
+        }
 
         var shouldLog = false
         lock.lock()
