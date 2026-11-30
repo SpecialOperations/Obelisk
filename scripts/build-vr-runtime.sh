@@ -47,9 +47,46 @@ rm -rf "$RESOURCES_DEST/steamvr/driver_vrmin"
 cp -R "$VR_SOURCE/steamvr/driver_vrmin" "$RESOURCES_DEST/steamvr/driver_vrmin"
 cp "$VR_SOURCE/NOTICE.md" "$RESOURCES_DEST/NOTICE.md"
 
+# Build virtual Quest headset microphone HAL plugin (VRminMic.driver, BlackHole 1-ch)
+MIC_SOURCE="$VR_SOURCE/mic/BlackHole.c"
+MIC_PLIST="$VR_SOURCE/mic/Info.plist"
+MIC_STAGE="$VR_BUILD/VRminMic.driver"
+MIC_BIN="$MIC_STAGE/Contents/MacOS/VRminMic"
+if [[ -f "$MIC_SOURCE" && -f "$MIC_PLIST" ]]; then
+    if [[ ! -x "$MIC_BIN" \
+        || "$MIC_SOURCE" -nt "$MIC_BIN" \
+        || "$MIC_PLIST" -nt "$MIC_BIN" \
+        || "$0" -nt "$MIC_BIN" ]]; then
+        echo "Building VRminMic.driver..."
+        rm -rf "$MIC_STAGE"
+        mkdir -p "$MIC_STAGE/Contents/MacOS" "$MIC_STAGE/Contents/Resources"
+        xcrun --sdk macosx clang -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=14.2 -O2 -w \
+            -DkDriver_Name='"VRminMic"' \
+            -DkPlugIn_BundleID='"com.thevermin.vrmin.mic"' \
+            -DkPlugIn_Icon='"VRminMic.icns"' \
+            -DkHas_Driver_Name_Format=0 \
+            -DkDevice_Name='"VRmin Mic"' \
+            -DkDevice2_Name='"VRmin Mic (Quest)"' \
+            -DkManufacturer_Name='"VRmin"' \
+            -DkDevice_HasInput=1 -DkDevice_HasOutput=0 \
+            -DkDevice2_HasInput=0 -DkDevice2_HasOutput=1 -DkDevice2_IsHidden=1 \
+            -DkNumber_Of_Channels=1 -DkCanBeDefaultSystemDevice=0 \
+            "$MIC_SOURCE" -framework CoreAudio -framework CoreFoundation -framework Accelerate \
+            -o "$MIC_BIN"
+        cp "$MIC_PLIST" "$MIC_STAGE/Contents/Info.plist"
+    fi
+    rm -rf "$RESOURCES_DEST/VRminMic.driver"
+    cp -R "$MIC_STAGE" "$RESOURCES_DEST/VRminMic.driver"
+fi
+
 IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:?A stable Apple signing identity is required}"
 if [[ "${CONFIGURATION:-Debug}" == Release ]]; then TIMESTAMP=--timestamp; else TIMESTAMP=--timestamp=none; fi
 /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
     --identifier com.zagrios.obelisk.vr-renderer \
     --entitlements "$PROJECT_ROOT/packaging/vr-renderer.entitlements" \
     "$HELPERS_DEST/ObeliskVRRenderer"
+if [[ -d "$RESOURCES_DEST/VRminMic.driver" ]]; then
+    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
+        --identifier com.thevermin.vrmin.mic \
+        "$RESOURCES_DEST/VRminMic.driver"
+fi

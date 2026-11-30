@@ -656,8 +656,63 @@ struct VRView: View {
                         }
                     }
                 }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Headset Microphone (VRmin Mic)") {
+                    SymbolTile(
+                        name: vr.useQuestMic ? "mic.fill" : "mic.slash.fill",
+                        colors: !vr.useQuestMic ? TileColors.graphite : (vr.micDriverInstalled ? TileColors.green : TileColors.gold)
+                    )
+                } detail: {
+                    Text(questMicDetailText)
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if vr.isInstallingMicDriver {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if !vr.micDriverInstalled {
+                            GlassCapsuleButton(
+                                title: "Install Driver",
+                                systemImage: "arrow.down.circle",
+                                identifier: "vr-mic-driver-install"
+                            ) {
+                                vr.installMicDriver()
+                            }
+                        }
+                        Toggle("Headset Microphone",
+                               isOn: Binding(
+                                get: { vr.useQuestMic },
+                                set: { next in
+                                    vr.useQuestMic = next
+                                    if next && !vr.micDriverInstalled && !vr.isInstallingMicDriver {
+                                        vr.installMicDriver()
+                                    }
+                                }
+                               ))
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .pointerCursor()
+                    }
+                }
             }
         }
+    }
+
+    private var questMicDetailText: String {
+        if vr.isInstallingMicDriver {
+            return "Installing VRmin Mic CoreAudio driver…"
+        }
+        if let err = vr.micDriverError, !err.isEmpty {
+            return err
+        }
+        if !vr.micDriverInstalled {
+            return "Install the VRmin Mic audio driver to route your Quest headset microphone into VR games."
+        }
+        if vr.useQuestMic {
+            return "Automatically routes your Quest headset microphone into VR games while streaming (restores your Mac mic when done)."
+        }
+        return "Off — VR games will use your Mac's default microphone."
     }
 
     // MARK: Tracking & OSC
@@ -1199,6 +1254,7 @@ private struct VRminInstallWizardSheet: View {
     private var step1Done: Bool { vr.adbAvailable }
     private var step2Done: Bool { vr.adbQuestDevice != nil }
     private var step3Done: Bool { vr.adbQuestDevice?.isInstalled == true && !vr.isVRminUpdateAvailable }
+    private var step4Done: Bool { vr.micDriverInstalled }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -1300,6 +1356,36 @@ private struct VRminInstallWizardSheet: View {
                         }
                     }
                 }
+
+                wizardStep(
+                    number: 4,
+                    done: step4Done,
+                    active: step3Done && !step4Done,
+                    title: "Install Quest Headset Microphone (VRmin Mic)",
+                    detail: step4Detail
+                ) {
+                    if !step4Done {
+                        if vr.isInstallingMicDriver {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if step3Done {
+                            AccentCapsuleButton(
+                                title: "Install Driver",
+                                identifier: "vr-wizard-install-mic"
+                            ) {
+                                vr.installMicDriver()
+                            }
+                        } else {
+                            GlassCapsuleButton(
+                                title: "Install Driver",
+                                systemImage: "mic.fill",
+                                identifier: "vr-wizard-install-mic"
+                            ) {
+                                vr.installMicDriver()
+                            }
+                        }
+                    }
+                }
             }
 
             if let release = vr.latestVRminRelease, !release.releaseNotes.isEmpty {
@@ -1327,9 +1413,17 @@ private struct VRminInstallWizardSheet: View {
                     }
                 }
                 Spacer(minLength: 8)
-                if step3Done {
+                if step3Done && step4Done {
                     AccentCapsuleButton(
                         title: L10n.string("ui.vr.wizard.done"),
+                        identifier: "vr-wizard-done"
+                    ) {
+                        dismiss()
+                    }
+                } else if step3Done {
+                    GlassCapsuleButton(
+                        title: L10n.string("ui.vr.wizard.done"),
+                        systemImage: "checkmark",
                         identifier: "vr-wizard-done"
                     ) {
                         dismiss()
@@ -1348,10 +1442,12 @@ private struct VRminInstallWizardSheet: View {
         .padding(22)
         .frame(width: 560)
         .task {
+            vr.refreshMicDriverStatus()
             vr.refreshVRminStatus(forceReleaseFetch: vr.latestVRminRelease == nil)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard !Task.isCancelled else { break }
+                vr.refreshMicDriverStatus()
                 vr.refreshVRminStatus(forceReleaseFetch: false)
             }
         }
@@ -1439,6 +1535,19 @@ private struct VRminInstallWizardSheet: View {
         default:
             return L10n.string("ui.vr.wizard.step3_detail")
         }
+    }
+
+    private var step4Detail: String {
+        if step4Done {
+            return "VRmin Mic is installed — your Quest headset microphone will be used automatically in VR games."
+        }
+        if vr.isInstallingMicDriver {
+            return "Installing VRmin Mic CoreAudio driver and reloading macOS audio…"
+        }
+        if let err = vr.micDriverError, !err.isEmpty {
+            return err
+        }
+        return "Installs the virtual VRmin Mic driver so VRChat and other VR games use your Quest microphone instead of your Mac's mic."
     }
 }
 

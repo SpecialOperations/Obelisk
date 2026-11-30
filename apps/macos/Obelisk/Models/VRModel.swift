@@ -555,6 +555,9 @@ final class VRModel {
     private(set) var isInstallingPlatformTools = false
     private(set) var platformToolsProgress: Double = 0
     private(set) var platformToolsError: String?
+    private(set) var micDriverInstalled = false
+    private(set) var isInstallingMicDriver = false
+    private(set) var micDriverError: String?
     private(set) var liveWiFiQuestDevice: VRminHeadsetDevice?
     private(set) var latestVRminRelease: VRminReleaseInfo?
     private(set) var vrminUpdatePhase: VRminUpdatePhase = .idle
@@ -697,7 +700,10 @@ final class VRModel {
     }
 
     var useQuestMic: Bool {
-        didSet { defaults.set(useQuestMic, forKey: Keys.useQuestMic) }
+        didSet {
+            defaults.set(useQuestMic, forKey: Keys.useQuestMic)
+            persistQuestMicToggle(useQuestMic)
+        }
     }
 
     var customSteamVRPath: String {
@@ -790,7 +796,7 @@ final class VRModel {
     }
 
     private var currentSignature: String {
-        "\(eye)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)-\(useQuestMic)"
+        "\(eye)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)"
     }
 
     var dataDirectory: URL { URL(fileURLWithPath: locations.vrData) }
@@ -821,7 +827,7 @@ final class VRModel {
         slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
         frameGenMode = VRFrameGenMode(rawValue: defaults.integer(forKey: Keys.frameGenMode)) ?? .off
-        useQuestMic = defaults.bool(forKey: Keys.useQuestMic)
+        useQuestMic = defaults.object(forKey: Keys.useQuestMic) as? Bool ?? true
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -844,6 +850,8 @@ final class VRModel {
             persistSteamVRPath()
             clearRendererPidFile()
             persistTongueCalActive(false)
+            persistQuestMicToggle(useQuestMic)
+            refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
             startNetworkBridge()
@@ -1144,6 +1152,7 @@ final class VRModel {
         process.environment = env
         persistFaceTrackingToggle(faceTrackingOSC)
         persistSlimeVRToggle(slimeVRFeeder)
+        persistQuestMicToggle(useQuestMic)
         if frameGenMode != .off { persistFrameGenMode(frameGenMode) }
 
         let pipe = Pipe()
@@ -1902,6 +1911,76 @@ final class VRModel {
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("tongue-cal-active.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistQuestMicToggle(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("mic-toggle.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    static let micDriverInstallPath = "/Library/Audio/Plug-Ins/HAL/VRminMic.driver"
+
+    var bundledMicDriverPath: String? {
+        guard let res = Bundle.main.resourceURL else { return nil }
+        let driver = res.appendingPathComponent("VRRuntime/VRminMic.driver")
+        return FileManager.default.fileExists(atPath: driver.path) ? driver.path : nil
+    }
+
+    func refreshMicDriverStatus() {
+        micDriverInstalled = FileManager.default.fileExists(atPath: Self.micDriverInstallPath)
+    }
+
+    /// Installs (or removes) the bundled `VRminMic.driver` CoreAudio HAL plugin into
+    /// `/Library/Audio/Plug-Ins/HAL/` using macOS's native administrator authorization prompt
+    /// and restarts `coreaudiod` so the `VRmin Mic` input device appears immediately.
+    func installMicDriver(remove: Bool = false) {
+        guard !isInstallingMicDriver else { return }
+        if !remove && bundledMicDriverPath == nil {
+            micDriverError = "VRminMic.driver is missing from this Obelisk bundle."
+            return
+        }
+        isInstallingMicDriver = true
+        micDriverError = nil
+        let src = bundledMicDriverPath ?? ""
+        let dest = Self.micDriverInstallPath
+        let shellCmd: String
+        if remove {
+            shellCmd = "rm -rf '\(dest)' && (killall coreaudiod 2>/dev/null || launchctl kickstart -k system/com.apple.audio.coreaudiod 2>/dev/null || true)"
+        } else {
+            let escapedSrc = src.replacingOccurrences(of: "'", with: "'\\''")
+            shellCmd = "rm -rf '\(dest)' && cp -R '\(escapedSrc)' '\(dest)' && chown -R root:wheel '\(dest)' && chmod -R go-w '\(dest)' && (killall coreaudiod 2>/dev/null || launchctl kickstart -k system/com.apple.audio.coreaudiod 2>/dev/null || true)"
+        }
+        let appleScript = "do shell script \"\(shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
+
+        Task {
+            let status: Int32 = await Task.detached(priority: .userInitiated) {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                p.arguments = ["-e", appleScript]
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    return p.terminationStatus
+                } catch {
+                    return -1
+                }
+            }.value
+            if status == 0 {
+                // Give coreaudiod ~1.5s to reload the HAL plugin before refreshing status
+                try? await Task.sleep(for: .milliseconds(1500))
+                self.refreshMicDriverStatus()
+                self.persistQuestMicToggle(self.useQuestMic)
+            } else {
+                self.micDriverError = remove
+                    ? "Could not remove VRmin Mic driver (authorization cancelled)."
+                    : "Could not install VRmin Mic driver (authorization cancelled)."
+            }
+            self.isInstallingMicDriver = false
+        }
     }
 
     private func persistSlimeVRToggle(_ on: Bool) {

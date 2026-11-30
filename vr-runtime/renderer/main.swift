@@ -4488,18 +4488,124 @@ final class Perf {
 
 // MARK: - Micrófono del visor
 /// Lo que manda el micrófono del Quest (PCM de 16 bits, 48 kHz, mono) sale por «VRmin Mic»: se escribe en su salida
-/// oculta y los juegos lo escuchan en su entrada (ver mic/README.md). Solo con VR_MIC=quest.
+/// oculta (VRminMic_2_UID) y los juegos lo escuchan en su entrada (VRminMic_UID). Mientras hay un juego VR abierto y
+/// está activado (VR_MIC=quest o mic-toggle.txt=1), cambia temporalmente la entrada predeterminada de macOS a
+/// «VRmin Mic» para que juegos en Linux VM (VRChat) y Wine usen el micrófono del visor, y la restaura al salir.
 final class MicOut {
     static let shared = MicOut()
-    static let enabled = env["VR_MIC"] == "quest"
+    static var isEnabled: Bool {
+        if let txt = try? String(contentsOfFile: "mic-toggle.txt", encoding: .utf8) {
+            return txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        }
+        return env["VR_MIC"] == "quest"
+    }
     private let lock = NSLock()
     private var ring = [Int16](repeating: 0, count: 48000)   // (1 s)
     private var rd = 0, wr = 0, count = 0, primed = false, started = false, failed = false
     private var cuts = 0, droppedMs = 0, lastStat = Date()
     private var q: AudioQueueRef?
     private let aq = DispatchQueue(label: "mic", qos: .userInteractive)
+    private var savedInputDevice: AudioDeviceID?
+    private var routedActive = false
+
+    private static func findDeviceID(uid targetUID: String) -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return nil }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return nil }
+        for id in ids {
+            var pa = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceUID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var cf: Unmanaged<CFString>?
+            var sz = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(id, &pa, 0, nil, &sz, &cf) == noErr,
+               let str = cf?.takeRetainedValue() as String?, str == targetUID {
+                return id
+            }
+        }
+        return nil
+    }
+
+    private static func currentDefaultInput() -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dev: AudioDeviceID = 0
+        var sz = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &sz, &dev) == noErr,
+              dev != 0 else { return nil }
+        return dev
+    }
+
+    private static func setDefaultInput(_ dev: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var id = dev
+        return AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+            UInt32(MemoryLayout<AudioDeviceID>.size), &id
+        ) == noErr
+    }
+
+    func setSessionActive(_ active: Bool) {
+        lock.lock()
+        let wasActive = routedActive
+        if active {
+            failed = false   // permitir reintentar si el usuario instaló VRminMic.driver mientras corría
+        }
+        routedActive = active
+        let prevSaved = savedInputDevice
+        lock.unlock()
+
+        if active && !wasActive {
+            guard let vrMicID = Self.findDeviceID(uid: "VRminMic_UID") else { return }
+            let cur = Self.currentDefaultInput()
+            if cur != vrMicID {
+                lock.lock()
+                if savedInputDevice == nil, let cur { savedInputDevice = cur }
+                lock.unlock()
+                if Self.setDefaultInput(vrMicID) {
+                    print("[mic] Switched macOS input to VRmin Mic (Quest headset microphone)")
+                }
+            }
+        } else if !active && wasActive {
+            if let prev = prevSaved {
+                _ = Self.setDefaultInput(prev)
+                print("[mic] Restored previous macOS microphone input")
+            }
+            lock.lock()
+            savedInputDevice = nil
+            rd = 0; wr = 0; count = 0; primed = false; started = false
+            let oldQ = q; q = nil
+            lock.unlock()
+            if let oldQ { aq.async { AudioQueueDispose(oldQ, true) } }
+        }
+    }
+
+    func restoreDefaultInput() {
+        lock.lock()
+        let prev = savedInputDevice
+        savedInputDevice = nil
+        routedActive = false
+        lock.unlock()
+        if let prev { _ = Self.setDefaultInput(prev) }
+    }
+
     func push(_ d: Data) {
-        guard MicOut.enabled, !failed else { return }
+        guard MicOut.isEnabled, !failed else { return }
         let n = d.count / 2
         guard n > 0 else { return }
         lock.lock()
@@ -4520,20 +4626,20 @@ final class MicOut {
                                               mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
         var queue: AudioQueueRef?
         var st = AudioQueueNewOutputWithDispatchQueue(&queue, &fmt, 0, aq) { [weak self] q, b in self?.fill(q, b) }
-        guard st == noErr, let queue else { print("[mic] No se pudo abrir la salida del micrófono (\(st))"); failed = true; return }
+        guard st == noErr, let queue else { print("[mic] No se pudo abrir la salida del micrófono (\(st))"); lock.lock(); failed = true; started = false; lock.unlock(); return }
         var uid = "VRminMic_2_UID" as CFString
         st = AudioQueueSetProperty(queue, kAudioQueueProperty_CurrentDevice, &uid, UInt32(MemoryLayout<CFString>.size))
         if st != noErr {
-            print("[mic] No encontré «VRmin Mic» (\(st)): instalalo en VRmin Host › Ajustes › Micrófono")
-            AudioQueueDispose(queue, true); failed = true; return
+            print("[mic] VRmin Mic driver not installed (\(st)): install it in Obelisk FX › VR › Headset Microphone")
+            AudioQueueDispose(queue, true); lock.lock(); failed = true; started = false; lock.unlock(); return
         }
         for _ in 0..<3 {
             var b: AudioQueueBufferRef?
             if AudioQueueAllocateBuffer(queue, 960, &b) == noErr, let b { fill(queue, b) }   // (10 ms cada uno)
         }
         st = AudioQueueStart(queue, nil)
-        if st != noErr { print("[mic] No arrancó la salida del micrófono (\(st))"); AudioQueueDispose(queue, true); failed = true; return }
-        q = queue
+        if st != noErr { print("[mic] No arrancó la salida del micrófono (\(st))"); AudioQueueDispose(queue, true); lock.lock(); failed = true; started = false; lock.unlock(); return }
+        lock.lock(); q = queue; lock.unlock()
         print("[mic] Micrófono del visor → VRmin Mic")
     }
     private func fill(_ queue: AudioQueueRef, _ b: AudioQueueBufferRef) {
@@ -6653,11 +6759,14 @@ native.start(handler: { handleQuestMessage($0) })
 let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
 native.onConnect = { [prev = native.onConnect] in prev?(); micQueue.async { micSent = nil } }
+atexit { MicOut.shared.restoreDefaultInput() }
+signal(SIGTERM) { _ in MicOut.shared.restoreDefaultInput(); _exit(0) }
+signal(SIGINT) { _ in MicOut.shared.restoreDefaultInput(); _exit(0) }
 let micTimer = DispatchSource.makeTimerSource(queue: micQueue)
 micTimer.schedule(deadline: .now() + 1, repeating: 1)
 micTimer.setEventHandler {
-    guard MicOut.enabled else { return }
-    let want = native.isConnected && shared.gameActive
+    let want = MicOut.isEnabled && native.isConnected && shared.gameActive
+    MicOut.shared.setSessionActive(want)
     if micSent != want, native.isConnected {
         var d = Data([3]); d.append(Data("{\"type\":\"mic\",\"on\":\(want)}".utf8)); native.send(d)
         micSent = want
