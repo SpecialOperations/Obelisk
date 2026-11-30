@@ -1842,6 +1842,9 @@ private struct TongueCalibrationWizardSheet: View {
     private func cancelWizard() {
         runTask?.cancel()
         runTask = nil
+        if phase != .idle {
+            vr.sendTongueCalCommand("cancel")
+        }
         phase = .idle
         stepProgress = 0
     }
@@ -1864,10 +1867,23 @@ private struct TongueCalibrationWizardSheet: View {
         return sorted[idx]
     }
 
+    private func stepCommandKey(_ step: PoseStep) -> String {
+        switch step {
+        case .neutral: return "neutral"
+        case .center:  return "center"
+        case .left:    return "left"
+        case .right:   return "right"
+        case .up:      return "up"
+        case .down:    return "down"
+        }
+    }
+
     private func startWizard() {
         cancelWizard()
         completedSteps = []
         statusMessage = nil
+        let startNonce = vr.tongueCalResultNonce
+        vr.sendTongueCalCommand("start")
 
         runTask = Task { @MainActor in
             var samplesByStep: [PoseStep: [VRTongueTelemetry]] = [:]
@@ -1876,6 +1892,7 @@ private struct TongueCalibrationWizardSheet: View {
                 guard !Task.isCancelled else { return }
 
                 // 1.5s Get Ready phase
+                vr.sendTongueCalCommand("idle")
                 phase = .getReady(step)
                 stepProgress = 0
                 playCue("Tink")
@@ -1886,7 +1903,8 @@ private struct TongueCalibrationWizardSheet: View {
                     stepProgress = Double(tick) / Double(readyTicks)
                 }
 
-                // 2.0s Capture phase (sample at 20 Hz -> ~40 samples)
+                // 2.0s Capture phase (ObeliskVRRenderer records full stereo IR mouth views + CoreML outputs)
+                vr.sendTongueCalCommand("capture:\(stepCommandKey(step))")
                 phase = .capturing(step)
                 stepProgress = 0
                 playCue("Pop")
@@ -1901,6 +1919,7 @@ private struct TongueCalibrationWizardSheet: View {
                     }
                     stepProgress = Double(tick) / Double(capTicks)
                 }
+                vr.sendTongueCalCommand("idle")
                 samplesByStep[step] = captured
                 completedSteps.insert(step)
                 playCue("Morse")
@@ -1916,11 +1935,29 @@ private struct TongueCalibrationWizardSheet: View {
             let down    = samplesByStep[.down] ?? []
 
             guard !center.isEmpty, !left.isEmpty, !right.isEmpty, !up.isEmpty, !down.isEmpty else {
+                vr.sendTongueCalCommand("cancel")
                 phase = .idle
                 statusMessage = "Calibration interrupted — camera frames stopped arriving."
                 return
             }
 
+            // Ask ObeliskVRRenderer to fit & save the personalized 514-dim stereo visual ridge model (v3)
+            vr.sendTongueCalCommand("commit")
+            for _ in 0..<40 {
+                if vr.tongueCalResultNonce != startNonce { break }
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
+            }
+
+            if vr.tongueCalResultNonce != startNonce && vr.tongueCalLastOk {
+                playCue("Glass")
+                phase = .completed
+                stepProgress = 1.0
+                statusMessage = vr.tongueCalLastMessage ?? "Personalized stereo calibration saved!"
+                return
+            }
+
+            // Fallback to 2D affine calibration if renderer did not respond in time
             let existing = vr.tongueCalibration
             let newCal = VRTongueCalibration(
                 version: 2,

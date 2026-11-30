@@ -217,10 +217,24 @@ struct VRTongueTelemetry: Equatable, Sendable {
     var updatedAt: Date = .distantPast
 }
 
-/// Per-wearer 2D affine + visibility calibration persisted to `VR/tongue-cal.json`
-/// and hot-reloaded by ObeliskVRRenderer every 0.5 s.
+/// Per-wearer 514-dim stereo IR visual ridge model fitted by ObeliskVRRenderer during the 6-step wizard.
+struct VRTongueVisualModel: Codable, Equatable, Sendable {
+    var neutral: [Double]
+    var wX: [Double]
+    var bX: Double
+    var wY: [Double]
+    var bY: Double
+    var scaleNegX: Double
+    var scalePosX: Double
+    var scaleNegY: Double
+    var scalePosY: Double
+    var sepX: Double?
+    var sepY: Double?
+}
+
+/// Per-wearer calibration persisted to `VR/tongue-cal.json` and hot-reloaded by ObeliskVRRenderer every 0.5 s.
 struct VRTongueCalibration: Codable, Equatable, Sendable {
-    var version: Int = 2
+    var version: Int = 3
     var centerH: Double = 0
     var centerV: Double = 0
     var leftH: Double = -1
@@ -236,6 +250,7 @@ struct VRTongueCalibration: Codable, Equatable, Sendable {
     var invertX: Bool = false
     var invertY: Bool = false
     var deadzone: Double = 0.08
+    var visual: VRTongueVisualModel? = nil
 }
 
 /// Background UDP sockets that keep Obelisk FX discoverable to the VRmin Quest APK
@@ -253,6 +268,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onQuestHello: @Sendable (String, Int, String) -> Void
         let onQuestUpdateStatus: @Sendable (String, Int, String, String) -> Void
         let onTongueSample: @Sendable (VRTongueTelemetry) -> Void
+        let onTongueCalDone: @Sendable (Bool, Double, Double, String?) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -467,6 +483,12 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             updatedAt: Date()
                         )
                         self.handlers.onTongueSample(sample)
+                    case "tongue_cal_done":
+                        let ok = (obj["ok"] as? Bool) ?? false
+                        let sepX = (obj["sepX"] as? NSNumber)?.doubleValue ?? 0
+                        let sepY = (obj["sepY"] as? NSNumber)?.doubleValue ?? 0
+                        let msg = obj["msg"] as? String
+                        self.handlers.onTongueCalDone(ok, sepX, sepY, msg)
                     default:
                         break
                     }
@@ -508,6 +530,10 @@ final class VRModel {
     private(set) var expandedTongueActive = false
     private(set) var tongueTelemetry = VRTongueTelemetry()
     private(set) var tongueCalibration: VRTongueCalibration?
+    private(set) var tongueCalResultNonce: Int = 0
+    private(set) var tongueCalLastOk: Bool = false
+    private(set) var tongueCalLastMessage: String?
+    private var tongueCalCmdRev: Int = 0
     var tongueWizardOpen = false {
         didSet {
             persistTongueCalActive(tongueWizardOpen)
@@ -1006,6 +1032,14 @@ final class VRModel {
             try? data.write(to: tongueCalibrationFileURL, options: .atomic)
             tongueCalibration = cal
         }
+    }
+
+    func sendTongueCalCommand(_ command: String) {
+        guard !AppIdentity.isTestHost else { return }
+        tongueCalCmdRev += 1
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("tongue-cal-cmd.txt")
+        try? "\(tongueCalCmdRev)\t\(command)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
     func resetTongueCalibration() {
@@ -1996,6 +2030,19 @@ final class VRModel {
                     if self.tongueWizardOpen {
                         self.tongueTelemetry = sample
                     }
+                }
+            },
+            onTongueCalDone: { [weak self] ok, sepX, sepY, msg in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.reloadTongueCalibration()
+                    self.tongueCalLastOk = ok
+                    if ok {
+                        self.tongueCalLastMessage = String(format: "Personalized stereo model saved (L/R sep %.2f · U/D sep %.2f). Move your tongue to test!", sepX, sepY)
+                    } else {
+                        self.tongueCalLastMessage = msg ?? "Calibration failed — camera frames stopped arriving."
+                    }
+                    self.tongueCalResultNonce += 1
                 }
             }
         )

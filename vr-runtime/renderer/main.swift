@@ -4730,7 +4730,19 @@ final class QuestProTongueTracker {
     private var smoothAt: Double = 0
     private var loggedActive = false
 
-    // Optional per-wearer 2D affine + visibility calibration hot-reloaded from $QVB_DATA/tongue-cal.json
+    // Optional per-wearer calibration + personalized stereo visual regressor hot-reloaded from $QVB_DATA/tongue-cal.json
+    private struct TongueVisualModel {
+        var neutral: [Float] = []      // 512 floats (2 x 16x16 normalized lower-face IR views)
+        var wX: [Float] = []           // 514 floats (512 visual delta + rawH + rawV)
+        var bX: Float = 0
+        var wY: [Float] = []           // 514 floats
+        var bY: Float = 0
+        var scaleNegX: Float = 1
+        var scalePosX: Float = 1
+        var scaleNegY: Float = 1
+        var scalePosY: Float = 1
+        var isValid: Bool { neutral.count == 512 && wX.count == 514 && wY.count == 514 }
+    }
     private struct TongueCalibration {
         var enabled: Bool = false
         var centerH: Float = 0.0
@@ -4748,13 +4760,28 @@ final class QuestProTongueTracker {
         var invertX: Bool = false
         var invertY: Bool = false
         var deadzone: Float = 0.0
+        var visual = TongueVisualModel()
+    }
+    private struct CalSample {
+        let feat: [Float]
+        let rawH: Float
+        let rawV: Float
+        let vis: Float
+        let ext: Float
     }
     private var cal = TongueCalibration()
     private var calCheckedAt: Double = 0
+    private var calCmdCheckedAt: Double = 0
+    private var lastCalCmdRev: Int = -1
+    private var recStep: String? = nil
+    private var recSamples: [String: [CalSample]] = [:]
+    private var visEmaX: Float = 0
+    private var visEmaY: Float = 0
+    private var visEmaAt: Double = 0
     private var lastTelemetrySentAt: Double = 0
 
-    private func refreshCalibrationIfNeeded(now: Double) {
-        guard now - calCheckedAt > 0.5 else { return }
+    private func refreshCalibrationIfNeeded(now: Double, force: Bool = false) {
+        guard force || now - calCheckedAt > 0.5 else { return }
         calCheckedAt = now
         let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
         let path = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal.json")
@@ -4772,6 +4799,27 @@ final class QuestProTongueTracker {
             if let v = obj[key] as? Bool { return v }
             return def
         }
+        var visual = TongueVisualModel()
+        if let vObj = obj["visual"] as? [String: Any] {
+            func fltArr(_ key: String) -> [Float] {
+                guard let a = vObj[key] as? [NSNumber] else { return [] }
+                return a.map { $0.floatValue }
+            }
+            func vf(_ key: String, _ def: Float) -> Float {
+                (vObj[key] as? NSNumber)?.floatValue ?? def
+            }
+            visual = TongueVisualModel(
+                neutral: fltArr("neutral"),
+                wX: fltArr("wX"),
+                bX: vf("bX", 0),
+                wY: fltArr("wY"),
+                bY: vf("bY", 0),
+                scaleNegX: max(0.15, vf("scaleNegX", 1)),
+                scalePosX: max(0.15, vf("scalePosX", 1)),
+                scaleNegY: max(0.15, vf("scaleNegY", 1)),
+                scalePosY: max(0.15, vf("scalePosY", 1))
+            )
+        }
         cal = TongueCalibration(
             enabled: true,
             centerH: f("centerH", "horizCenter", 0.0),
@@ -4788,8 +4836,323 @@ final class QuestProTongueTracker {
             extFloor: max(0.0, min(0.80, f("extFloor", nil, 0.0))),
             invertX: b("invertX", false),
             invertY: b("invertY", false),
-            deadzone: max(0.0, min(0.35, f("deadzone", nil, 0.0)))
+            deadzone: max(0.0, min(0.35, f("deadzone", nil, 0.0))),
+            visual: visual
         )
+    }
+
+    /// Downsamples both 192x192 IR mouth cameras into a 512-float illumination-normalized stereo descriptor.
+    private func extractStereoVisualFeature(bytes0: [UInt8], bytes1: [UInt8]) -> [Float] {
+        var out = [Float](repeating: 0, count: 512)
+        let normScale: Float = 1.0 / sqrtf(512.0)
+        func fillCam(_ bytes: [UInt8], offset: Int) {
+            var sum: Float = 0
+            for by in 0..<16 {
+                let y0 = by * 12
+                for bx in 0..<16 {
+                    let x0 = bx * 12
+                    var acc: Int = 0
+                    for dy in 0..<12 {
+                        let row = (y0 + dy) * 192 + x0
+                        for dx in 0..<12 {
+                            acc += Int(bytes[row + dx])
+                        }
+                    }
+                    let v = Float(acc) / (144.0 * 255.0)
+                    out[offset + by * 16 + bx] = v
+                    sum += v
+                }
+            }
+            let mean = sum / 256.0
+            var varSum: Float = 0
+            for i in 0..<256 {
+                let d = out[offset + i] - mean
+                out[offset + i] = d
+                varSum += d * d
+            }
+            let invStd = normScale / max(0.04, sqrtf(varSum / 256.0))
+            for i in 0..<256 { out[offset + i] *= invStd }
+        }
+        fillCam(bytes0, offset: 0)
+        fillCam(bytes1, offset: 256)
+        return out
+    }
+
+    private func pollCalibrationCommand(now: Double) {
+        guard now - calCmdCheckedAt >= 0.04 else { return }
+        calCmdCheckedAt = now
+        let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
+        let cmdURL = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal-cmd.txt")
+        guard let txt = try? String(contentsOf: cmdURL, encoding: .utf8) else { return }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        guard parts.count >= 2, let rev = Int(parts[0]), rev != lastCalCmdRev else { return }
+        lastCalCmdRev = rev
+        let cmd = parts[1]
+        if cmd == "start" {
+            recSamples.removeAll()
+            recStep = nil
+        } else if cmd == "idle" {
+            recStep = nil
+        } else if cmd == "cancel" {
+            recSamples.removeAll()
+            recStep = nil
+        } else if cmd.hasPrefix("capture:") {
+            let step = String(cmd.dropFirst("capture:".count))
+            recStep = step
+            recSamples[step] = []
+        } else if cmd == "commit" {
+            recStep = nil
+            fitAndSavePersonalizedModel(now: now)
+        }
+    }
+
+    private static func trimmedMedianFloat(_ values: [Float]) -> Float {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let trim = sorted.count / 5
+        let slice = sorted[trim..<(sorted.count - trim)]
+        let arr = slice.isEmpty ? sorted : Array(slice)
+        let mid = arr.count / 2
+        if arr.count % 2 == 1 { return arr[mid] }
+        return (arr[mid - 1] + arr[mid]) * 0.5
+    }
+
+    private static func percentileFloat(_ values: [Float], _ p: Float) -> Float {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let idx = min(sorted.count - 1, max(0, Int((Float(sorted.count - 1) * p).rounded())))
+        return sorted[idx]
+    }
+
+    /// Exact Cholesky solver for SPD N x N matrix A * x = b (returns nil if not positive definite).
+    private static func solveCholesky(_ A: [[Double]], _ b: [Double]) -> [Double]? {
+        let n = b.count
+        var L = [[Double]](repeating: [Double](repeating: 0, count: n), count: n)
+        for i in 0..<n {
+            for j in 0...i {
+                var sum = A[i][j]
+                for k in 0..<j { sum -= L[i][k] * L[j][k] }
+                if i == j {
+                    guard sum > 1e-12 else { return nil }
+                    L[i][j] = sqrt(sum)
+                } else {
+                    L[i][j] = sum / L[j][j]
+                }
+            }
+        }
+        var y = [Double](repeating: 0, count: n)
+        for i in 0..<n {
+            var sum = b[i]
+            for k in 0..<i { sum -= L[i][k] * y[k] }
+            y[i] = sum / L[i][i]
+        }
+        var x = [Double](repeating: 0, count: n)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            var sum = y[i]
+            for k in (i + 1)..<n { sum -= L[k][i] * x[k] }
+            x[i] = sum / L[i][i]
+        }
+        return x
+    }
+
+    /// Fits a per-wearer 514-dim dual ridge regressor on captured stereo IR mouth views + CoreML outputs,
+    /// writes $QVB_DATA/tongue-cal.json (version 3), hot-reloads it, and notifies Obelisk FX.
+    private func fitAndSavePersonalizedModel(now: Double) {
+        let reqSteps = ["center", "left", "right", "up", "down"]
+        for s in reqSteps {
+            guard (recSamples[s]?.count ?? 0) >= 3 else {
+                toHost(["qvb": "tongue_cal_done", "ok": false, "msg": "Insufficient frames for \(s)"])
+                return
+            }
+        }
+        let neutralList = recSamples["neutral"] ?? []
+        let centerList  = recSamples["center"]!
+        let leftList    = recSamples["left"]!
+        let rightList   = recSamples["right"]!
+        let upList      = recSamples["up"]!
+        let downList    = recSamples["down"]!
+
+        let refList = neutralList.isEmpty ? centerList : neutralList
+        var neutralMean = [Float](repeating: 0, count: 512)
+        for s in refList {
+            for i in 0..<512 { neutralMean[i] += s.feat[i] }
+        }
+        let refInv = 1.0 / Float(refList.count)
+        for i in 0..<512 { neutralMean[i] *= refInv }
+
+        let centerH = Self.trimmedMedianFloat(centerList.map(\.rawH))
+        let centerV = Self.trimmedMedianFloat(centerList.map(\.rawV))
+        let leftH   = Self.trimmedMedianFloat(leftList.map(\.rawH))
+        let leftV   = Self.trimmedMedianFloat(leftList.map(\.rawV))
+        let rightH  = Self.trimmedMedianFloat(rightList.map(\.rawH))
+        let rightV  = Self.trimmedMedianFloat(rightList.map(\.rawV))
+        let upH     = Self.trimmedMedianFloat(upList.map(\.rawH))
+        let upV     = Self.trimmedMedianFloat(upList.map(\.rawV))
+        let downH   = Self.trimmedMedianFloat(downList.map(\.rawH))
+        let downV   = Self.trimmedMedianFloat(downList.map(\.rawV))
+        let visFloor = neutralList.isEmpty ? Float(0) : Self.percentileFloat(neutralList.map(\.vis), 0.85)
+        let extFloor = neutralList.isEmpty ? Float(0) : Self.percentileFloat(neutralList.map(\.ext), 0.85)
+
+        func makeVec(_ s: CalSample) -> [Double] {
+            var v = [Double](repeating: 0, count: 514)
+            for i in 0..<512 { v[i] = Double(s.feat[i] - neutralMean[i]) }
+            v[512] = Double(s.rawH - centerH) * 0.5
+            v[513] = Double(s.rawV - centerV) * 0.5
+            return v
+        }
+        func subsample(_ list: [CalSample], maxN: Int) -> [CalSample] {
+            guard list.count > maxN else { return list }
+            var out: [CalSample] = []
+            out.reserveCapacity(maxN)
+            for k in 0..<maxN {
+                let idx = (k * (list.count - 1)) / max(1, maxN - 1)
+                out.append(list[idx])
+            }
+            return out
+        }
+
+        let groups: [(list: [CalSample], tx: Double, ty: Double)] = [
+            (subsample(neutralList, maxN: 10),  0.0,  0.0),
+            (subsample(centerList,  maxN: 12),  0.0,  0.0),
+            (subsample(leftList,    maxN: 12), -1.0,  0.0),
+            (subsample(rightList,   maxN: 12),  1.0,  0.0),
+            (subsample(upList,      maxN: 12),  0.0,  1.0),
+            (subsample(downList,    maxN: 12),  0.0, -1.0)
+        ]
+        var X: [[Double]] = []
+        var yX: [Double] = []
+        var yY: [Double] = []
+        for g in groups {
+            for s in g.list {
+                X.append(makeVec(s))
+                yX.append(g.tx)
+                yY.append(g.ty)
+            }
+        }
+        let N = X.count
+        let D = 514
+        var xMean = [Double](repeating: 0, count: D)
+        var yXMean = 0.0, yYMean = 0.0
+        for i in 0..<N {
+            for d in 0..<D { xMean[d] += X[i][d] }
+            yXMean += yX[i]; yYMean += yY[i]
+        }
+        let invN = 1.0 / Double(N)
+        for d in 0..<D { xMean[d] *= invN }
+        yXMean *= invN; yYMean *= invN
+
+        var Xc = [[Double]](repeating: [Double](repeating: 0, count: D), count: N)
+        var yXc = [Double](repeating: 0, count: N)
+        var yYc = [Double](repeating: 0, count: N)
+        for i in 0..<N {
+            for d in 0..<D { Xc[i][d] = X[i][d] - xMean[d] }
+            yXc[i] = yX[i] - yXMean
+            yYc[i] = yY[i] - yYMean
+        }
+
+        let lambda = 0.25
+        var G = [[Double]](repeating: [Double](repeating: 0, count: N), count: N)
+        for i in 0..<N {
+            for j in i..<N {
+                var dot = 0.0
+                for d in 0..<D { dot += Xc[i][d] * Xc[j][d] }
+                if i == j { dot += lambda }
+                G[i][j] = dot
+                G[j][i] = dot
+            }
+        }
+
+        guard let alphaX = Self.solveCholesky(G, yXc),
+              let alphaY = Self.solveCholesky(G, yYc) else {
+            toHost(["qvb": "tongue_cal_done", "ok": false, "msg": "Ridge solver failed"])
+            return
+        }
+
+        var wXd = [Double](repeating: 0, count: D)
+        var wYd = [Double](repeating: 0, count: D)
+        for i in 0..<N {
+            let ax = alphaX[i], ay = alphaY[i]
+            for d in 0..<D {
+                wXd[d] += ax * Xc[i][d]
+                wYd[d] += ay * Xc[i][d]
+            }
+        }
+        var bXd = yXMean, bYd = yYMean
+        for d in 0..<D {
+            bXd -= wXd[d] * xMean[d]
+            bYd -= wYd[d] * xMean[d]
+        }
+
+        func eval(_ s: CalSample, _ w: [Double], _ b: Double) -> Float {
+            let v = makeVec(s)
+            var sum = b
+            for d in 0..<D { sum += w[d] * v[d] }
+            return Float(sum)
+        }
+        let cX = Self.trimmedMedianFloat(centerList.map { eval($0, wXd, bXd) })
+        let cY = Self.trimmedMedianFloat(centerList.map { eval($0, wYd, bYd) })
+        bXd -= Double(cX)
+        bYd -= Double(cY)
+
+        let lX = Self.trimmedMedianFloat(leftList.map  { eval($0, wXd, bXd) })
+        let rX = Self.trimmedMedianFloat(rightList.map { eval($0, wXd, bXd) })
+        let uY = Self.trimmedMedianFloat(upList.map    { eval($0, wYd, bYd) })
+        let dY = Self.trimmedMedianFloat(downList.map  { eval($0, wYd, bYd) })
+
+        let scaleNegX = max(0.20, abs(lX))
+        let scalePosX = max(0.20, abs(rX))
+        let scalePosY = max(0.20, abs(uY))
+        let scaleNegY = max(0.20, abs(dY))
+        let sepX = (rX - lX) * 0.5
+        let sepY = (uY - dY) * 0.5
+
+        let wX = wXd.map { Float($0) }
+        let wY = wYd.map { Float($0) }
+
+        let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
+        let path = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal.json")
+        var invertX = cal.invertX
+        var invertY = cal.invertY
+        var deadzone: Float = cal.enabled ? cal.deadzone : 0.08
+        if let raw = try? Data(contentsOf: path),
+           let old = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            if let ix = old["invertX"] as? Bool { invertX = ix }
+            if let iy = old["invertY"] as? Bool { invertY = iy }
+            if let dz = old["deadzone"] as? NSNumber { deadzone = dz.floatValue }
+        }
+
+        let payload: [String: Any] = [
+            "version": 3,
+            "centerH": Double(centerH), "centerV": Double(centerV),
+            "leftH": Double(leftH), "leftV": Double(leftV),
+            "rightH": Double(rightH), "rightV": Double(rightV),
+            "upH": Double(upH), "upV": Double(upV),
+            "downH": Double(downH), "downV": Double(downV),
+            "visFloor": Double(visFloor), "extFloor": Double(extFloor),
+            "invertX": invertX, "invertY": invertY, "deadzone": Double(deadzone),
+            "visual": [
+                "neutral": neutralMean.map { Double($0) },
+                "wX": wX.map { Double($0) },
+                "bX": bXd,
+                "wY": wY.map { Double($0) },
+                "bY": bYd,
+                "scaleNegX": Double(scaleNegX),
+                "scalePosX": Double(scalePosX),
+                "scaleNegY": Double(scaleNegY),
+                "scalePosY": Double(scalePosY),
+                "sepX": Double(sepX),
+                "sepY": Double(sepY)
+            ] as [String: Any]
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+            try? data.write(to: path, options: .atomic)
+            refreshCalibrationIfNeeded(now: now, force: true)
+            print(String(format: "[vrcft] Personalized stereo tongue model calibrated (N=%d, sepX=%.2f, sepY=%.2f)", N, sepX, sepY))
+            toHost(["qvb": "tongue_cal_done", "ok": true, "sepX": Double(sepX), "sepY": Double(sepY)])
+        } else {
+            toHost(["qvb": "tongue_cal_done", "ok": false, "msg": "Failed to serialize tongue-cal.json"])
+        }
+        recSamples.removeAll()
     }
 
     private func applyDeadzone(_ x: Float, _ dz: Float) -> Float {
@@ -4819,7 +5182,7 @@ final class QuestProTongueTracker {
 
         var outX: Float
         var outY: Float
-        if abs(det) > 0.03 {
+        if abs(det) > 0.005 {
             // 2D inverse M^-1 * (raw - center) automatically removes H/V cross-talk and sign flips
             let invDet = 1.0 / det
             let projX = ( uyV * dx - uyH * dy) * invDet
@@ -4858,6 +5221,47 @@ final class QuestProTongueTracker {
 
         outX = applyDeadzone(max(-1.0, min(1.0, outX)), cal.deadzone)
         outY = applyDeadzone(max(-1.0, min(1.0, outY)), cal.deadzone)
+        if cal.invertX { outX = -outX }
+        if cal.invertY { outY = -outY }
+        return (outX, outY)
+    }
+
+    /// Evaluates the per-wearer 514-dim stereo visual ridge regressor when calibrated (v3),
+    /// falling back to the 2D affine remap when only legacy v2 calibration is present.
+    private func predictCalibrated2D(feat512: [Float], rawH: Float, rawV: Float, now: Double) -> (Float, Float) {
+        let vm = cal.visual
+        guard cal.enabled && vm.isValid else {
+            return remap2D(rawH: rawH, rawV: rawV)
+        }
+        var x = [Float](repeating: 0, count: 514)
+        for i in 0..<512 { x[i] = feat512[i] - vm.neutral[i] }
+        x[512] = (rawH - cal.centerH) * 0.5
+        x[513] = (rawV - cal.centerV) * 0.5
+        var px: Float = 0
+        var py: Float = 0
+        vDSP_dotpr(vm.wX, 1, x, 1, &px, 514)
+        vDSP_dotpr(vm.wY, 1, x, 1, &py, 514)
+        px += vm.bX
+        py += vm.bY
+        let rawOutX = px >= 0 ? (px / vm.scalePosX) : (px / vm.scaleNegX)
+        let rawOutY = py >= 0 ? (py / vm.scalePosY) : (py / vm.scaleNegY)
+
+        if visEmaAt == 0 || now - visEmaAt > 0.30 {
+            visEmaX = rawOutX
+            visEmaY = rawOutY
+        } else {
+            let dt = min(max(now - visEmaAt, 0.001), 0.10)
+            let mx = max(0, min(1, (abs(rawOutX - visEmaX) - 0.05) / 0.25))
+            let my = max(0, min(1, (abs(rawOutY - visEmaY) - 0.05) / 0.25))
+            let ax = 1.0 - powf(1.0 - (0.40 + 0.50 * mx), Float(dt * 24.0))
+            let ay = 1.0 - powf(1.0 - (0.40 + 0.50 * my), Float(dt * 24.0))
+            visEmaX += ax * (rawOutX - visEmaX)
+            visEmaY += ay * (rawOutY - visEmaY)
+        }
+        visEmaAt = now
+
+        var outX = applyDeadzone(max(-1.0, min(1.0, visEmaX)), cal.deadzone)
+        var outY = applyDeadzone(max(-1.0, min(1.0, visEmaY)), cal.deadzone)
         if cal.invertX { outX = -outX }
         if cal.invertY { outY = -outY }
         return (outX, outY)
@@ -5170,6 +5574,8 @@ final class QuestProTongueTracker {
         // 2. Visibility fusion (0.60 * camera + 0.40 * native OpenXR TongueOut, threshold 0.50, hysteresis 0.40, 0.22s hold)
         // When calibrated with visFloor/extFloor, suppress resting-mouth false positives while
         // keeping side-tongue poses visible even when native OpenXR TongueOut dips toward 0.
+        let feat512 = extractStereoVisualFeature(bytes0: dirBytes0, bytes1: dirBytes1)
+        pollCalibrationCommand(now: now)
         refreshCalibrationIfNeeded(now: now)
         lock.lock()
         let native = (now - nativeTongueAt < 0.30) ? nativeTongueOut : 0.0
@@ -5177,6 +5583,15 @@ final class QuestProTongueTracker {
 
         let camVis = max(0, min(1, emaValues[0]))
         let camExt = max(0, min(1, emaValues[1]))
+        if let step = recStep, (recSamples[step]?.count ?? 0) < 80 {
+            recSamples[step, default: []].append(CalSample(
+                feat: feat512,
+                rawH: max(-1, min(1, emaValues[2])),
+                rawV: max(-1, min(1, emaValues[3])),
+                vis: camVis,
+                ext: camExt
+            ))
+        }
         let activeVals: [Float]
         let isVisible: Bool
         let passGate: Bool
@@ -5211,7 +5626,7 @@ final class QuestProTongueTracker {
         // 3. Map to 12 VRCFT tongue channels & apply slew-rate smoothing
         func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
         func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
-        let (calHoriz, calVert) = remap2D(rawH: clamp11(activeVals[2]), rawV: clamp11(activeVals[3]))
+        let (calHoriz, calVert) = predictCalibrated2D(feat512: feat512, rawH: clamp11(activeVals[2]), rawV: clamp11(activeVals[3]), now: now)
         var target = [Float](repeating: 0, count: 12)
         if isVisible {
             let horiz = calHoriz
@@ -6112,7 +6527,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     } else if m.type == "framegen" {
         game.halfRate = m.on ?? false
     } else if m.type == "hello" {
-        let is2D = m.mode == "2d", isRoom = m.mode == "vr2"
+        let is2D = m.mode == "2d", isRoom = m.mode == "vr2" || m.mode == "vr"
         renderQueue.async {
             renderer.lobby?.mode2D = is2D
             renderer.lobby?.uiInHeadset = isRoom
