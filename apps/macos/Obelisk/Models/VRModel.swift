@@ -508,7 +508,14 @@ final class VRModel {
     private(set) var expandedTongueActive = false
     private(set) var tongueTelemetry = VRTongueTelemetry()
     private(set) var tongueCalibration: VRTongueCalibration?
-    var tongueWizardOpen = false
+    var tongueWizardOpen = false {
+        didSet {
+            persistTongueCalActive(tongueWizardOpen)
+            if tongueWizardOpen && !isRunning {
+                startServer()
+            }
+        }
+    }
     private(set) var lastError: String?
     private(set) var logs: [String] = []
     private(set) var runtimeInfo: VrRuntimeInfo
@@ -808,6 +815,7 @@ final class VRModel {
             )
             persistSteamVRPath()
             clearRendererPidFile()
+            persistTongueCalActive(false)
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
             startNetworkBridge()
@@ -1850,6 +1858,13 @@ final class VRModel {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("ft-toggle.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistTongueCalActive(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("tongue-cal-active.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 

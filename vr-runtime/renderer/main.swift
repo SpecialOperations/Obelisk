@@ -3230,7 +3230,12 @@ final class Lobby {
                 remoteUpdateRoot = parts.count >= 4 && parts[3] == "1"
             }
         }
+        var tongueCalActive = false
+        if let calTxt = try? String(contentsOfFile: "tongue-cal-active.txt", encoding: .utf8) {
+            tongueCalActive = calTxt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        }
         let obj: [String: Any] = ["type": "lobby2d", "obelisk": env["OBELISK_VR_HOST"] == "1",
+                                  "tongueCal": tongueCalActive,
                                   "remoteHud": remoteHud, "remoteHudRev": remoteHudRev,
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
                                   "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
