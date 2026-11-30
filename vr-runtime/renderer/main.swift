@@ -4731,17 +4731,26 @@ final class QuestProTongueTracker {
     private var loggedActive = false
 
     // Optional per-wearer calibration + personalized stereo visual regressor hot-reloaded from $QVB_DATA/tongue-cal.json
+    private static let visGrid = 24
+    private static let visDim = 24 * 24 * 2   // 1152 floats (2 x 24x24 normalized lower-face IR views)
     private struct TongueVisualModel {
-        var neutral: [Float] = []      // 512 floats (2 x 16x16 normalized lower-face IR views)
-        var wX: [Float] = []           // 514 floats (512 visual delta + rawH + rawV)
+        var neutral: [Float] = []      // 1152 floats (2 x 24x24 normalized lower-face IR views)
+        var wX: [Float] = []           // 1152 floats (pure stereo IR pixels — no broken rawV bleed!)
         var bX: Float = 0
-        var wY: [Float] = []           // 514 floats
+        var wY: [Float] = []           // 1152 floats
         var bY: Float = 0
+        var wVis: [Float] = []         // 1152 floats (personalized neutral=0 vs tongue-out=1 gate)
+        var bVis: Float = 0
         var scaleNegX: Float = 1
         var scalePosX: Float = 1
         var scaleNegY: Float = 1
         var scalePosY: Float = 1
-        var isValid: Bool { neutral.count == 512 && wX.count == 514 && wY.count == 514 }
+        var isValid: Bool {
+            neutral.count == QuestProTongueTracker.visDim
+                && wX.count == QuestProTongueTracker.visDim
+                && wY.count == QuestProTongueTracker.visDim
+        }
+        var hasVisHead: Bool { isValid && wVis.count == QuestProTongueTracker.visDim }
     }
     private struct TongueCalibration {
         var enabled: Bool = false
@@ -4814,6 +4823,8 @@ final class QuestProTongueTracker {
                 bX: vf("bX", 0),
                 wY: fltArr("wY"),
                 bY: vf("bY", 0),
+                wVis: fltArr("wVis"),
+                bVis: vf("bVis", 0),
                 scaleNegX: max(0.15, vf("scaleNegX", 1)),
                 scalePosX: max(0.15, vf("scalePosX", 1)),
                 scaleNegY: max(0.15, vf("scaleNegY", 1)),
@@ -4841,40 +4852,44 @@ final class QuestProTongueTracker {
         )
     }
 
-    /// Downsamples both 192x192 IR mouth cameras into a 512-float illumination-normalized stereo descriptor.
+    /// Downsamples both 192x192 IR mouth cameras into a 1152-float (2 x 24x24) illumination-normalized stereo descriptor.
     private func extractStereoVisualFeature(bytes0: [UInt8], bytes1: [UInt8]) -> [Float] {
-        var out = [Float](repeating: 0, count: 512)
-        let normScale: Float = 1.0 / sqrtf(512.0)
+        let g = Self.visGrid
+        let perCam = g * g
+        let block = 192 / g   // 8x8 block average
+        var out = [Float](repeating: 0, count: perCam * 2)
+        let normScale: Float = 1.0 / sqrtf(Float(perCam))
+        let blockDiv = Float(block * block) * 255.0
         func fillCam(_ bytes: [UInt8], offset: Int) {
             var sum: Float = 0
-            for by in 0..<16 {
-                let y0 = by * 12
-                for bx in 0..<16 {
-                    let x0 = bx * 12
+            for by in 0..<g {
+                let y0 = by * block
+                for bx in 0..<g {
+                    let x0 = bx * block
                     var acc: Int = 0
-                    for dy in 0..<12 {
+                    for dy in 0..<block {
                         let row = (y0 + dy) * 192 + x0
-                        for dx in 0..<12 {
+                        for dx in 0..<block {
                             acc += Int(bytes[row + dx])
                         }
                     }
-                    let v = Float(acc) / (144.0 * 255.0)
-                    out[offset + by * 16 + bx] = v
+                    let v = Float(acc) / blockDiv
+                    out[offset + by * g + bx] = v
                     sum += v
                 }
             }
-            let mean = sum / 256.0
+            let mean = sum / Float(perCam)
             var varSum: Float = 0
-            for i in 0..<256 {
+            for i in 0..<perCam {
                 let d = out[offset + i] - mean
                 out[offset + i] = d
                 varSum += d * d
             }
-            let invStd = normScale / max(0.04, sqrtf(varSum / 256.0))
-            for i in 0..<256 { out[offset + i] *= invStd }
+            let invStd = normScale / max(0.04, sqrtf(varSum / Float(perCam)))
+            for i in 0..<perCam { out[offset + i] *= invStd }
         }
         fillCam(bytes0, offset: 0)
-        fillCam(bytes1, offset: 256)
+        fillCam(bytes1, offset: perCam)
         return out
     }
 
@@ -4955,8 +4970,8 @@ final class QuestProTongueTracker {
         return x
     }
 
-    /// Fits a per-wearer 514-dim dual ridge regressor on captured stereo IR mouth views + CoreML outputs,
-    /// writes $QVB_DATA/tongue-cal.json (version 3), hot-reloads it, and notifies Obelisk FX.
+    /// Fits a per-wearer 1152-dim pure stereo IR visual ridge model (X, Y, and Visibility) from captured
+    /// lower-face IR frames, writes $QVB_DATA/tongue-cal.json (version 4), hot-reloads it, and notifies Obelisk FX.
     private func fitAndSavePersonalizedModel(now: Double) {
         let reqSteps = ["center", "left", "right", "up", "down"]
         for s in reqSteps {
@@ -4965,6 +4980,7 @@ final class QuestProTongueTracker {
                 return
             }
         }
+        let D = Self.visDim
         let neutralList = recSamples["neutral"] ?? []
         let centerList  = recSamples["center"]!
         let leftList    = recSamples["left"]!
@@ -4973,12 +4989,12 @@ final class QuestProTongueTracker {
         let downList    = recSamples["down"]!
 
         let refList = neutralList.isEmpty ? centerList : neutralList
-        var neutralMean = [Float](repeating: 0, count: 512)
+        var neutralMean = [Float](repeating: 0, count: D)
         for s in refList {
-            for i in 0..<512 { neutralMean[i] += s.feat[i] }
+            for i in 0..<D { neutralMean[i] += s.feat[i] }
         }
         let refInv = 1.0 / Float(refList.count)
-        for i in 0..<512 { neutralMean[i] *= refInv }
+        for i in 0..<D { neutralMean[i] *= refInv }
 
         let centerH = Self.trimmedMedianFloat(centerList.map(\.rawH))
         let centerV = Self.trimmedMedianFloat(centerList.map(\.rawV))
@@ -4994,10 +5010,8 @@ final class QuestProTongueTracker {
         let extFloor = neutralList.isEmpty ? Float(0) : Self.percentileFloat(neutralList.map(\.ext), 0.85)
 
         func makeVec(_ s: CalSample) -> [Double] {
-            var v = [Double](repeating: 0, count: 514)
-            for i in 0..<512 { v[i] = Double(s.feat[i] - neutralMean[i]) }
-            v[512] = Double(s.rawH - centerH) * 0.5
-            v[513] = Double(s.rawV - centerV) * 0.5
+            var v = [Double](repeating: 0, count: D)
+            for i in 0..<D { v[i] = Double(s.feat[i] - neutralMean[i]) }
             return v
         }
         func subsample(_ list: [CalSample], maxN: Int) -> [CalSample] {
@@ -5011,46 +5025,49 @@ final class QuestProTongueTracker {
             return out
         }
 
-        let groups: [(list: [CalSample], tx: Double, ty: Double)] = [
-            (subsample(neutralList, maxN: 10),  0.0,  0.0),
-            (subsample(centerList,  maxN: 12),  0.0,  0.0),
-            (subsample(leftList,    maxN: 12), -1.0,  0.0),
-            (subsample(rightList,   maxN: 12),  1.0,  0.0),
-            (subsample(upList,      maxN: 12),  0.0,  1.0),
-            (subsample(downList,    maxN: 12),  0.0, -1.0)
+        let groups: [(list: [CalSample], tx: Double, ty: Double, tv: Double)] = [
+            (subsample(neutralList, maxN: 12),  0.0,  0.0, 0.0),
+            (subsample(centerList,  maxN: 12),  0.0,  0.0, 1.0),
+            (subsample(leftList,    maxN: 12), -1.0,  0.0, 1.0),
+            (subsample(rightList,   maxN: 12),  1.0,  0.0, 1.0),
+            (subsample(upList,      maxN: 12),  0.0,  1.0, 1.0),
+            (subsample(downList,    maxN: 12),  0.0, -1.0, 1.0)
         ]
         var X: [[Double]] = []
         var yX: [Double] = []
         var yY: [Double] = []
+        var yV: [Double] = []
         for g in groups {
             for s in g.list {
                 X.append(makeVec(s))
                 yX.append(g.tx)
                 yY.append(g.ty)
+                yV.append(g.tv)
             }
         }
         let N = X.count
-        let D = 514
         var xMean = [Double](repeating: 0, count: D)
-        var yXMean = 0.0, yYMean = 0.0
+        var yXMean = 0.0, yYMean = 0.0, yVMean = 0.0
         for i in 0..<N {
             for d in 0..<D { xMean[d] += X[i][d] }
-            yXMean += yX[i]; yYMean += yY[i]
+            yXMean += yX[i]; yYMean += yY[i]; yVMean += yV[i]
         }
         let invN = 1.0 / Double(N)
         for d in 0..<D { xMean[d] *= invN }
-        yXMean *= invN; yYMean *= invN
+        yXMean *= invN; yYMean *= invN; yVMean *= invN
 
         var Xc = [[Double]](repeating: [Double](repeating: 0, count: D), count: N)
         var yXc = [Double](repeating: 0, count: N)
         var yYc = [Double](repeating: 0, count: N)
+        var yVc = [Double](repeating: 0, count: N)
         for i in 0..<N {
             for d in 0..<D { Xc[i][d] = X[i][d] - xMean[d] }
             yXc[i] = yX[i] - yXMean
             yYc[i] = yY[i] - yYMean
+            yVc[i] = yV[i] - yVMean
         }
 
-        let lambda = 0.25
+        let lambda = 0.15
         var G = [[Double]](repeating: [Double](repeating: 0, count: N), count: N)
         for i in 0..<N {
             for j in i..<N {
@@ -5063,24 +5080,28 @@ final class QuestProTongueTracker {
         }
 
         guard let alphaX = Self.solveCholesky(G, yXc),
-              let alphaY = Self.solveCholesky(G, yYc) else {
+              let alphaY = Self.solveCholesky(G, yYc),
+              let alphaV = Self.solveCholesky(G, yVc) else {
             toHost(["qvb": "tongue_cal_done", "ok": false, "msg": "Ridge solver failed"])
             return
         }
 
         var wXd = [Double](repeating: 0, count: D)
         var wYd = [Double](repeating: 0, count: D)
+        var wVd = [Double](repeating: 0, count: D)
         for i in 0..<N {
-            let ax = alphaX[i], ay = alphaY[i]
+            let ax = alphaX[i], ay = alphaY[i], av = alphaV[i]
             for d in 0..<D {
                 wXd[d] += ax * Xc[i][d]
                 wYd[d] += ay * Xc[i][d]
+                wVd[d] += av * Xc[i][d]
             }
         }
-        var bXd = yXMean, bYd = yYMean
+        var bXd = yXMean, bYd = yYMean, bVd = yVMean
         for d in 0..<D {
             bXd -= wXd[d] * xMean[d]
             bYd -= wYd[d] * xMean[d]
+            bVd -= wVd[d] * xMean[d]
         }
 
         func eval(_ s: CalSample, _ w: [Double], _ b: Double) -> Float {
@@ -5108,6 +5129,7 @@ final class QuestProTongueTracker {
 
         let wX = wXd.map { Float($0) }
         let wY = wYd.map { Float($0) }
+        let wVis = wVd.map { Float($0) }
 
         let dataDir = env["QVB_DATA"] ?? FileManager.default.currentDirectoryPath
         let path = URL(fileURLWithPath: dataDir).appendingPathComponent("tongue-cal.json")
@@ -5122,7 +5144,7 @@ final class QuestProTongueTracker {
         }
 
         let payload: [String: Any] = [
-            "version": 3,
+            "version": 4,
             "centerH": Double(centerH), "centerV": Double(centerV),
             "leftH": Double(leftH), "leftV": Double(leftV),
             "rightH": Double(rightH), "rightV": Double(rightV),
@@ -5136,6 +5158,8 @@ final class QuestProTongueTracker {
                 "bX": bXd,
                 "wY": wY.map { Double($0) },
                 "bY": bYd,
+                "wVis": wVis.map { Double($0) },
+                "bVis": bVd,
                 "scaleNegX": Double(scaleNegX),
                 "scalePosX": Double(scalePosX),
                 "scaleNegY": Double(scaleNegY),
@@ -5147,7 +5171,7 @@ final class QuestProTongueTracker {
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
             try? data.write(to: path, options: .atomic)
             refreshCalibrationIfNeeded(now: now, force: true)
-            print(String(format: "[vrcft] Personalized stereo tongue model calibrated (N=%d, sepX=%.2f, sepY=%.2f)", N, sepX, sepY))
+            print(String(format: "[vrcft] Personalized 24x24 stereo visual tongue model calibrated (N=%d, sepX=%.2f, sepY=%.2f)", N, sepX, sepY))
             toHost(["qvb": "tongue_cal_done", "ok": true, "sepX": Double(sepX), "sepY": Double(sepY)])
         } else {
             toHost(["qvb": "tongue_cal_done", "ok": false, "msg": "Failed to serialize tongue-cal.json"])
@@ -5226,23 +5250,29 @@ final class QuestProTongueTracker {
         return (outX, outY)
     }
 
-    /// Evaluates the per-wearer 514-dim stereo visual ridge regressor when calibrated (v3),
+    /// Evaluates the per-wearer 1152-dim pure stereo visual ridge model (X, Y, and Visibility) when calibrated (v4),
     /// falling back to the 2D affine remap when only legacy v2 calibration is present.
-    private func predictCalibrated2D(feat512: [Float], rawH: Float, rawV: Float, now: Double) -> (Float, Float) {
+    private func predictCalibrated2D(feat: [Float], rawH: Float, rawV: Float, now: Double) -> (Float, Float, Float?) {
         let vm = cal.visual
-        guard cal.enabled && vm.isValid else {
-            return remap2D(rawH: rawH, rawV: rawV)
+        guard cal.enabled && vm.isValid && feat.count == Self.visDim else {
+            let (x, y) = remap2D(rawH: rawH, rawV: rawV)
+            return (x, y, nil)
         }
-        var x = [Float](repeating: 0, count: 514)
-        for i in 0..<512 { x[i] = feat512[i] - vm.neutral[i] }
-        x[512] = (rawH - cal.centerH) * 0.5
-        x[513] = (rawV - cal.centerV) * 0.5
+        let dCount = Self.visDim
+        var x = [Float](repeating: 0, count: dCount)
+        for i in 0..<dCount { x[i] = feat[i] - vm.neutral[i] }
         var px: Float = 0
         var py: Float = 0
-        vDSP_dotpr(vm.wX, 1, x, 1, &px, 514)
-        vDSP_dotpr(vm.wY, 1, x, 1, &py, 514)
+        vDSP_dotpr(vm.wX, 1, x, 1, &px, vDSP_Length(dCount))
+        vDSP_dotpr(vm.wY, 1, x, 1, &py, vDSP_Length(dCount))
         px += vm.bX
         py += vm.bY
+        var visPred: Float? = nil
+        if vm.hasVisHead {
+            var pv: Float = 0
+            vDSP_dotpr(vm.wVis, 1, x, 1, &pv, vDSP_Length(dCount))
+            visPred = max(0, min(1, pv + vm.bVis))
+        }
         let rawOutX = px >= 0 ? (px / vm.scalePosX) : (px / vm.scaleNegX)
         let rawOutY = py >= 0 ? (py / vm.scalePosY) : (py / vm.scaleNegY)
 
@@ -5253,8 +5283,8 @@ final class QuestProTongueTracker {
             let dt = min(max(now - visEmaAt, 0.001), 0.10)
             let mx = max(0, min(1, (abs(rawOutX - visEmaX) - 0.05) / 0.25))
             let my = max(0, min(1, (abs(rawOutY - visEmaY) - 0.05) / 0.25))
-            let ax = 1.0 - powf(1.0 - (0.40 + 0.50 * mx), Float(dt * 24.0))
-            let ay = 1.0 - powf(1.0 - (0.40 + 0.50 * my), Float(dt * 24.0))
+            let ax = 1.0 - powf(1.0 - (0.42 + 0.50 * mx), Float(dt * 24.0))
+            let ay = 1.0 - powf(1.0 - (0.42 + 0.50 * my), Float(dt * 24.0))
             visEmaX += ax * (rawOutX - visEmaX)
             visEmaY += ay * (rawOutY - visEmaY)
         }
@@ -5264,7 +5294,7 @@ final class QuestProTongueTracker {
         var outY = applyDeadzone(max(-1.0, min(1.0, visEmaY)), cal.deadzone)
         if cal.invertX { outX = -outX }
         if cal.invertY { outY = -outY }
-        return (outX, outY)
+        return (outX, outY, visPred)
     }
 
     private init() {}
@@ -5592,10 +5622,21 @@ final class QuestProTongueTracker {
                 ext: camExt
             ))
         }
+        func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
+        func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
+        let (calHoriz, calVert, visPred) = predictCalibrated2D(feat: feat512, rawH: clamp11(emaValues[2]), rawV: clamp11(emaValues[3]), now: now)
+
         let activeVals: [Float]
         let isVisible: Bool
         let passGate: Bool
-        if cal.enabled && cal.visFloor > 0.05 {
+        if let vp = visPred {
+            // Personalized stereo visual gate: stays rock-solid open on Left/Right/Up/Down/Center poses
+            // even when stock v15-gate or native OpenXR TongueOut dips, while rejecting closed Neutral mouth.
+            let fusedV = 0.65 * vp + 0.35 * native
+            passGate = visVisible
+                ? (vp >= 0.34 || fusedV >= 0.32 || native >= 0.25)
+                : (vp >= 0.50 || fusedV >= 0.48 || native >= 0.42)
+        } else if cal.enabled && cal.visFloor > 0.05 {
             let camScore = max(0, min(1, (camVis - cal.visFloor) / max(0.15, 0.92 - cal.visFloor)))
             let fusedCal = 0.60 * camScore + 0.40 * native
             let extThresh = max(0.28, cal.extFloor + 0.14)
@@ -5624,19 +5665,17 @@ final class QuestProTongueTracker {
         }
 
         // 3. Map to 12 VRCFT tongue channels & apply slew-rate smoothing
-        func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
-        func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
-        let (calHoriz, calVert) = predictCalibrated2D(feat512: feat512, rawH: clamp11(activeVals[2]), rawV: clamp11(activeVals[3]), now: now)
         var target = [Float](repeating: 0, count: 12)
         if isVisible {
             let horiz = calHoriz
             let vert = calVert
             let twist = clamp11(activeVals[9])
-            target[0] = clamp01(activeVals[1])        // extension
-            target[1] = clamp01(max(vert, 0))         // up
-            target[2] = clamp01(max(-vert, 0))        // down
-            target[3] = clamp01(max(-horiz, 0))       // left
-            target[4] = clamp01(max(horiz, 0))        // right
+            let visualExt = visPred.map { clamp01($0 * 0.92) } ?? 0
+            target[0] = max(clamp01(activeVals[1]), visualExt)  // extension (keep extended on far Left/Right!)
+            target[1] = clamp01(max(vert, 0))                   // up
+            target[2] = clamp01(max(-vert, 0))                  // down
+            target[3] = clamp01(max(-horiz, 0))                 // left
+            target[4] = clamp01(max(horiz, 0))                  // right
             target[5] = clamp01(activeVals[6])        // roll
             target[6] = clamp01(activeVals[5])        // bend_down
             target[7] = clamp01(activeVals[4])        // curl_up
@@ -5671,9 +5710,9 @@ final class QuestProTongueTracker {
             lastTelemetrySentAt = now
             toHost([
                 "qvb": "tongue_sample",
-                "vis": Double(camVis),
+                "vis": Double(visPred ?? camVis),
                 "native": Double(native),
-                "ext": Double(camExt),
+                "ext": Double(visPred != nil ? max(camExt, (visPred ?? 0) * 0.92) : camExt),
                 "rawH": Double(emaValues[2]),
                 "rawV": Double(emaValues[3]),
                 "calX": Double(calHoriz),

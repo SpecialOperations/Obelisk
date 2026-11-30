@@ -217,13 +217,15 @@ struct VRTongueTelemetry: Equatable, Sendable {
     var updatedAt: Date = .distantPast
 }
 
-/// Per-wearer 514-dim stereo IR visual ridge model fitted by ObeliskVRRenderer during the 6-step wizard.
+/// Per-wearer stereo IR visual ridge model fitted by ObeliskVRRenderer during the 6-step wizard.
 struct VRTongueVisualModel: Codable, Equatable, Sendable {
     var neutral: [Double]
     var wX: [Double]
     var bX: Double
     var wY: [Double]
     var bY: Double
+    var wVis: [Double]?
+    var bVis: Double?
     var scaleNegX: Double
     var scalePosX: Double
     var scaleNegY: Double
