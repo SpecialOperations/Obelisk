@@ -2674,17 +2674,18 @@ final class DeskEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 120))
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s; w = width; h = height
-        requestKey()
+        forceKey = true
         if streamId == nil { print("[escritorio] Enviando el escritorio a la app del Quest: \(width)x\(height)") }
     }
 
     func encode(_ pb: CVPixelBuffer) {
         if let sid = streamId { Self.depthHook?(pb, sid) }
         let pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb)
+        lock.lock()
         if session == nil || pw != w || ph != h { create(pw, ph) }
-        guard let s = session else { return }
+        guard let s = session else { lock.unlock(); return }
         frameNo += 1
-        lock.lock(); let key = forceKey; forceKey = false; lock.unlock()
+        let key = forceKey; forceKey = false
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
         let ww = UInt16(pw), hh = UInt16(ph), send = self.send, sid = streamId
         VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
@@ -2699,6 +2700,7 @@ final class DeskEncoder {
             p.append(r.0)
             send(p)
         }
+        lock.unlock()
     }
 }
 
@@ -3299,7 +3301,11 @@ final class Lobby {
 
     private func startDisplay(_ sid: UInt32) {
         guard #available(macOS 13.0, *) else { return }
-        if let e = dispStreams[sid] { e.1.requestKey(); return }
+        if let e = dispStreams[sid] {
+            e.1.requestKey()
+            if let pb = (e.0 as? DesktopCapture)?.frame { e.1.encode(pb) }
+            return
+        }
         let enc = DeskEncoder(send: { [weak self] d in self?.sendNative(d) }, streamId: sid, bitrate: 20_000_000)
         let c = DesktopCapture()
         c.displayID = dispRemap[sid] ?? Self.displayID(sid)
@@ -3410,8 +3416,16 @@ final class Lobby {
 
     func requestWinKey(_ id: UInt32) {
         guard #available(macOS 13.0, *) else { return }
-        if id == VirtualMonitor.streamId { monEncoder?.requestKey(); return }
-        if Self.isDisplay(id) { dispStreams[id]?.1.requestKey(); return }
+        if id == VirtualMonitor.streamId {
+            monEncoder?.requestKey()
+            if let pb = (monCapture as? DesktopCapture)?.frame { monEncoder?.encode(pb) }
+            return
+        }
+        if Self.isDisplay(id), let e = dispStreams[id] {
+            e.1.requestKey()
+            if let pb = (e.0 as? DesktopCapture)?.frame { e.1.encode(pb) }
+            return
+        }
         (winStreams[id] as? WindowStream)?.encoder.requestKey()
     }
 
@@ -6765,7 +6779,8 @@ signal(SIGINT) { _ in MicOut.shared.restoreDefaultInput(); _exit(0) }
 let micTimer = DispatchSource.makeTimerSource(queue: micQueue)
 micTimer.schedule(deadline: .now() + 1, repeating: 1)
 micTimer.setEventHandler {
-    let want = MicOut.isEnabled && native.isConnected && shared.gameActive
+    let in2D = renderer.lobby?.mode2D == true
+    let want = MicOut.isEnabled && native.isConnected && shared.gameActive && !in2D
     MicOut.shared.setSessionActive(want)
     if micSent != want, native.isConnected {
         var d = Data([3]); d.append(Data("{\"type\":\"mic\",\"on\":\(want)}".utf8)); native.send(d)
