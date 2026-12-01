@@ -1276,7 +1276,7 @@ final class GameProfiles {
                 if eye == 0 { p.eye = nil; p.fps = nil; p.mbps = nil; p.fov = nil }   // («Como todos los juegos»: su calidad vuelve a la general)
                 if let v = eye, (512...2560).contains(v) { p.eye = v }
                 if let v = fps, [72, 80, 90, 120].contains(v) { p.fps = v }
-                if let v = mbps, (10...300).contains(v) { p.mbps = v }
+                if let v = mbps, (10...500).contains(v) { p.mbps = v }
                 if let v = fov, v.count < 80 { p.fov = v }
             }
             data[key] = p
@@ -3219,6 +3219,17 @@ final class Lobby {
                 remoteFrameGenRev = rev
             }
         }
+        var remoteCableOnly: Any = NSNull()
+        var remoteCableOnlyRev = 0
+        if let cabTxt = try? String(contentsOfFile: "cable-only.txt", encoding: .utf8) {
+            let parts = cabTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+            if parts.count >= 2, let rev = Int(parts[1]), rev > 0 {
+                remoteCableOnly = parts[0] == "1"
+                remoteCableOnlyRev = rev
+            }
+        }
+        let remoteMic = MicOut.isEnabled
+        let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         var remoteUpdateVer: Any = NSNull()
         var remoteUpdateUrl: Any = NSNull()
         var remoteUpdateRev = 0
@@ -3240,6 +3251,8 @@ final class Lobby {
                                   "tongueCal": tongueCalActive,
                                   "remoteHud": remoteHud, "remoteHudRev": remoteHudRev,
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
+                                  "remoteCableOnly": remoteCableOnly, "remoteCableOnlyRev": remoteCableOnlyRev,
+                                  "remoteMic": remoteMic, "micDriver": micDriverInstalled,
                                   "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
                                   "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
                                   "launching": launchingInfo(gameActive) ?? NSNull(), "game": gameActive, "gameName": gameName, "macModel": macModel, "macChip": macChip, "busy": b, "status": st, "desk": desktopOn, "deskErr": err,
@@ -4775,6 +4788,8 @@ struct InMsg: Decodable {
     // Companion app version & Wi-Fi self-update status
     let appVer: String?; let appCode: Int?; let model: String?
     let state: String?; let pct: Int?; let ver: String?
+    // Bidirectional live preferences synced with Obelisk FX
+    let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -6720,6 +6735,17 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
             let q = GameProfiles.shared.quality(for: cur)
             if q.differs { toHost(["qvb": "playgame", "name": cur, "eye": q.eye, "fps": q.fps, "mbps": q.mbps, "fov": q.fov]) }
         }
+    } else if m.type == "pref" {
+        var o: [String: Any] = ["qvb": "pref"]
+        if let h = m.hud { o["hud"] = h }
+        if let fg = m.frameGen { o["frameGen"] = max(0, min(2, fg)) }
+        if let c = m.cableOnly { o["cableOnly"] = c }
+        if let mc = m.mic {
+            o["mic"] = mc
+            try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)
+        }
+        if o.count > 1 { toHost(o) }
+        renderQueue.async { renderer.lobby?.requestResend() }
     } else if m.type == "record" {   // ajustes rápidos del visor: VRmin Host empieza o termina la grabación
         print("[grabar] \(m.on == true ? "empezar" : "parar")")
     } else if m.type == "kb" {

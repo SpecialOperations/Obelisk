@@ -262,6 +262,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
     struct Handlers: Sendable {
         let onWakeRequest: @Sendable () -> Void
         let onSettingsUpdate: @Sendable (Int?, Int?, Int?, String?, String?, String?) -> Void
+        let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?) -> Void
         let onGameConfigUpdate: @Sendable (Int?) -> Void
         let onPlayGameWithQuality: @Sendable (String?, Int, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
@@ -443,6 +444,13 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             obj["codec"] as? String,
                             obj["audio"] as? String,
                             obj["fov"] as? String
+                        )
+                    case "pref":
+                        self.handlers.onPrefUpdate(
+                            obj["hud"] as? Bool,
+                            obj["frameGen"] as? Int,
+                            obj["cableOnly"] as? Bool,
+                            obj["mic"] as? Bool
                         )
                     case "gamecfg":
                         self.handlers.onGameConfigUpdate(obj["scale"] as? Int)
@@ -667,13 +675,16 @@ final class VRModel {
     }
 
     var cableOnly: Bool {
-        didSet { defaults.set(cableOnly, forKey: Keys.cableOnly) }
+        didSet {
+            defaults.set(cableOnly, forKey: Keys.cableOnly)
+            persistCableOnlyToggle(cableOnly, bumpRev: !syncingFromQuest)
+        }
     }
 
     var showHeadsetHud: Bool {
         didSet {
             defaults.set(showHeadsetHud, forKey: Keys.showHeadsetHud)
-            persistHeadsetHudToggle(showHeadsetHud)
+            persistHeadsetHudToggle(showHeadsetHud, bumpRev: !syncingFromQuest)
         }
     }
 
@@ -695,7 +706,7 @@ final class VRModel {
     var frameGenMode: VRFrameGenMode {
         didSet {
             defaults.set(frameGenMode.rawValue, forKey: Keys.frameGenMode)
-            persistFrameGenMode(frameGenMode)
+            persistFrameGenMode(frameGenMode, bumpRev: !syncingFromQuest)
         }
     }
 
@@ -762,6 +773,7 @@ final class VRModel {
     @ObservationIgnored private var pendingLaunchAfterRestart: String?
     @ObservationIgnored private var runningSignature = ""
     @ObservationIgnored private var applyingPreset = false
+    @ObservationIgnored private var syncingFromQuest = false
     @ObservationIgnored private var lastReleaseFetchAt: Date = .distantPast
     @ObservationIgnored private var isCheckingVRminStatus = false
     @ObservationIgnored private var autoUpdatedTags: Set<String> = []
@@ -780,6 +792,7 @@ final class VRModel {
         static let renderScale = "obelisk.vr.renderScale"
         static let audioRouting = "obelisk.vr.audioRouting"
         static let cableOnly = "obelisk.vr.cableOnly"
+        static let cableOnlyRev = "obelisk.vr.cableOnlyRev"
         static let showHeadsetHud = "obelisk.vr.showHeadsetHud"
         static let hudToggleRev = "obelisk.vr.hudToggleRev"
         static let faceTrackingOSC = "obelisk.vr.faceTrackingOSC"
@@ -851,6 +864,7 @@ final class VRModel {
             clearRendererPidFile()
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
+            persistCableOnlyToggle(cableOnly, bumpRev: false)
             refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
@@ -1890,12 +1904,27 @@ final class VRModel {
         }
     }
 
-    private func persistHeadsetHudToggle(_ on: Bool) {
+    private func persistHeadsetHudToggle(_ on: Bool, bumpRev: Bool = true) {
         guard !AppIdentity.isTestHost else { return }
-        let rev = defaults.integer(forKey: Keys.hudToggleRev) + 1
-        defaults.set(rev, forKey: Keys.hudToggleRev)
+        var rev = defaults.integer(forKey: Keys.hudToggleRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.hudToggleRev)
+        }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("hud-toggle.txt")
+        try? "\(on ? 1 : 0)\t\(rev)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistCableOnlyToggle(_ on: Bool, bumpRev: Bool = true) {
+        guard !AppIdentity.isTestHost else { return }
+        var rev = defaults.integer(forKey: Keys.cableOnlyRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.cableOnlyRev)
+        }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("cable-only.txt")
         try? "\(on ? 1 : 0)\t\(rev)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
@@ -1990,10 +2019,13 @@ final class VRModel {
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
-    private func persistFrameGenMode(_ mode: VRFrameGenMode) {
+    private func persistFrameGenMode(_ mode: VRFrameGenMode, bumpRev: Bool = true) {
         guard !AppIdentity.isTestHost else { return }
-        let rev = defaults.integer(forKey: Keys.frameGenRev) + 1
-        defaults.set(rev, forKey: Keys.frameGenRev)
+        var rev = defaults.integer(forKey: Keys.frameGenRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.frameGenRev)
+        }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("framegen-toggle.txt")
         try? "\(mode.rawValue)\t\(rev)\n".write(to: file, atomically: true, encoding: .utf8)
@@ -2023,13 +2055,45 @@ final class VRModel {
             onSettingsUpdate: { [weak self] eye, fps, mbps, codec, audio, fov in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.applyingPreset = true
                     if let codec, let c = VRCodec(rawValue: codec) { self.codec = c }
                     if let eye, (512...2560).contains(eye) { self.eye = eye }
                     if let fps, Self.fpsOptions.contains(fps) { self.fps = fps }
-                    if let mbps, (10...500).contains(mbps) { self.mbps = mbps }
+                    if let mbps, (10...500).contains(mbps) {
+                        if mbps > self.codec.maxBitrateMbps && codec == nil {
+                            self.codec = .h264
+                        }
+                        self.mbps = mbps
+                    }
                     if let audio, let a = VRAudioRouting(rawValue: audio) { self.audioRouting = a }
                     if let fov { self.updateFoveation(from: fov) }
+                    let matched = VRQualityPreset.allCases.first { p in
+                        guard let params = p.parameters else { return false }
+                        return params.eye == self.eye && params.fps == self.fps
+                            && params.mbps == self.mbps && params.foveation == self.foveation
+                    } ?? .custom
+                    self.preset = matched
+                    self.applyingPreset = false
                     if self.isRunning { self.restartServer() }
+                }
+            },
+            onPrefUpdate: { [weak self] hud, frameGen, cableOnly, mic in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncingFromQuest = true
+                    defer { self.syncingFromQuest = false }
+                    if let hud, self.showHeadsetHud != hud {
+                        self.showHeadsetHud = hud
+                    }
+                    if let frameGen, let mode = VRFrameGenMode(rawValue: frameGen), self.frameGenMode != mode {
+                        self.frameGenMode = mode
+                    }
+                    if let cableOnly, self.cableOnly != cableOnly {
+                        self.cableOnly = cableOnly
+                    }
+                    if let mic, self.useQuestMic != mic {
+                        self.useQuestMic = mic
+                    }
                 }
             },
             onGameConfigUpdate: { [weak self] scale in
