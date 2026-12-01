@@ -3228,6 +3228,15 @@ final class Lobby {
                 remoteCableOnlyRev = rev
             }
         }
+        var remoteHeight: Any = NSNull()
+        var remoteHeightRev = 0
+        if let hTxt = try? String(contentsOfFile: "height-override.txt", encoding: .utf8) {
+            let parts = hTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+            if parts.count >= 2, let hm = Double(parts[0]), let rev = Int(parts[1]), rev > 0 {
+                remoteHeight = hm > 0.5 ? hm : 0.0
+                remoteHeightRev = rev
+            }
+        }
         let remoteMic = MicOut.isEnabled
         let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         var remoteUpdateVer: Any = NSNull()
@@ -3252,6 +3261,7 @@ final class Lobby {
                                   "remoteHud": remoteHud, "remoteHudRev": remoteHudRev,
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
                                   "remoteCableOnly": remoteCableOnly, "remoteCableOnlyRev": remoteCableOnlyRev,
+                                  "remoteHeight": remoteHeight, "remoteHeightRev": remoteHeightRev,
                                   "remoteMic": remoteMic, "micDriver": micDriverInstalled,
                                   "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
                                   "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
@@ -4789,7 +4799,7 @@ struct InMsg: Decodable {
     let appVer: String?; let appCode: Int?; let model: String?
     let state: String?; let pct: Int?; let ver: String?
     // Bidirectional live preferences synced with Obelisk FX
-    let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?
+    let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?; let height: Double?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -6740,6 +6750,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let h = m.hud { o["hud"] = h }
         if let fg = m.frameGen { o["frameGen"] = max(0, min(2, fg)) }
         if let c = m.cableOnly { o["cableOnly"] = c }
+        if let ht = m.height { o["height"] = ht > 0.5 ? ht : 0.0 }
         if let mc = m.mic {
             o["mic"] = mc
             try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)

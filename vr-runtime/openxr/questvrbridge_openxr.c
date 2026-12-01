@@ -1083,13 +1083,39 @@ static const char *g_extensions[] = {
 };
 #define N_EXT (sizeof g_extensions / sizeof g_extensions[0])
 
+static XrPosef local_origin_for(const Track *t) {
+    if (!g_localSet && t && t->valid) {
+        EnterCriticalSection(&g_lock);
+        if (!g_localSet) {
+            XrPosef h = head_pose(t);
+            XrVector3f fwd = { 0, 0, -1 };
+            XrVector3f f = qrot(h.orientation, fwd);
+            XrPosef orig = pident();
+            orig.position = h.position;
+            if (f.x * f.x + f.z * f.z > 1e-4f) {
+                float half = 0.5f * atan2f(-f.x, -f.z);
+                orig.orientation.y = sinf(half);
+                orig.orientation.w = cosf(half);
+            }
+            g_localOrigin = orig;
+            g_localSet = 1;
+            logmsg("LOCAL origin anchored at (%.2f, %.2f, %.2f)", orig.position.x, orig.position.y, orig.position.z);
+        }
+        LeaveCriticalSection(&g_lock);
+    }
+    if (g_localSet) return g_localOrigin;
+    XrPosef def = pident();
+    def.position.y = 1.2f;
+    return def;
+}
+
 static XrPosef space_world(const Space *sp, const Track *t, int *valid) {
     XrPosef base = pident();
     *valid = 1;
     if (!sp->isAction) {
         switch (sp->ref) {
         case XR_REFERENCE_SPACE_TYPE_VIEW: base = head_pose(t); *valid = t->valid; break;
-        case XR_REFERENCE_SPACE_TYPE_LOCAL: base = g_localOrigin; break;
+        case XR_REFERENCE_SPACE_TYPE_LOCAL: base = local_origin_for(t); break;
         default: base = pident(); break; /* STAGE = piso del Quest */
         }
     } else {
@@ -2551,6 +2577,7 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrDestroySession(XrSession session) {
     if (s->dev) ID3D11Device_Release(s->dev);
 #endif
     if (g_session == s) g_session = NULL;
+    g_localSet = 0;
     free(s);
     logmsg("Sesión destruida");
     return XR_SUCCESS;
@@ -2604,16 +2631,22 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrCreateReferenceSpace(XrSession s, const XrRe
     sp->offset = info->poseInReferenceSpace;
     *space = (XrSpace)sp;
     if (sp->ref == XR_REFERENCE_SPACE_TYPE_LOCAL && !g_localSet) {
-        /* LOCAL: origen a la altura de los ojos (1,6 m) sobre el centro */
-        g_localOrigin = pident();
-        g_localOrigin.position.y = 1.6f;
-        g_localSet = 1;
+        Track t;
+        EnterCriticalSection(&g_lock);
+        t = g_track;
+        LeaveCriticalSection(&g_lock);
+        if (t.valid) (void)local_origin_for(&t);
     }
     return XR_SUCCESS;
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL rt_xrGetReferenceSpaceBoundsRect(XrSession s, XrReferenceSpaceType t, XrExtent2Df *b) {
-    (void)s; (void)t;
+    (void)s;
+    if (t == XR_REFERENCE_SPACE_TYPE_STAGE) {
+        b->width = 2.0f;
+        b->height = 2.0f;
+        return XR_SUCCESS;
+    }
     b->width = 0; b->height = 0;
     return XR_SPACE_BOUNDS_UNAVAILABLE;
 }

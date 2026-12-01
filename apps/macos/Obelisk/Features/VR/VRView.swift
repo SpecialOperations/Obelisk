@@ -858,6 +858,25 @@ struct VRView: View {
                         .labelsHidden()
                         .pointerCursor()
                 }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Floor & Play Height") {
+                    SymbolTile(name: "figure.stand", colors: TileColors.blue)
+                } detail: {
+                    Text("Real uses your headset floor so VRChat's Seated / Standing mode works natively. Pick a height only to lift a seated view to standing height.")
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Floor & Play Height",
+                        value: VRModel.playHeightTitle(vr.playHeightM),
+                        selection: Binding(get: { vr.playHeightM }, set: { vr.playHeightM = $0 }),
+                        identifier: "vr-play-height"
+                    ) {
+                        ForEach(VRModel.playHeightOptions, id: \.self) { meters in
+                            Text(VRModel.playHeightTitle(meters)).tag(meters)
+                        }
+                    }
+                }
             }
         }
     }

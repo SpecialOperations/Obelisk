@@ -262,7 +262,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
     struct Handlers: Sendable {
         let onWakeRequest: @Sendable () -> Void
         let onSettingsUpdate: @Sendable (Int?, Int?, Int?, String?, String?, String?) -> Void
-        let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?) -> Void
+        let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?) -> Void
         let onGameConfigUpdate: @Sendable (Int?) -> Void
         let onPlayGameWithQuality: @Sendable (String?, Int, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
@@ -450,7 +450,8 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             obj["hud"] as? Bool,
                             obj["frameGen"] as? Int,
                             obj["cableOnly"] as? Bool,
-                            obj["mic"] as? Bool
+                            obj["mic"] as? Bool,
+                            (obj["height"] as? NSNumber)?.doubleValue
                         )
                     case "gamecfg":
                         self.handlers.onGameConfigUpdate(obj["scale"] as? Int)
@@ -525,6 +526,20 @@ final class VRModel {
     nonisolated static let expandedTongueModelsSizeBytes: Int64 = 14_455_790
     static let eyeOptions = [1024, 1280, 1440, 1536, 1832, 2048, 2304, 2560]
     static let fpsOptions = [72, 80, 90, 120]
+    static let playHeightOptions: [Double] = [0.0, 1.60, 1.70, 1.75, 1.80, 1.90]
+
+    static func playHeightTitle(_ meters: Double) -> String {
+        if meters <= 0.5 {
+            return "Real (Headset Floor)"
+        }
+        return String(format: "Seated %.2f m", meters)
+    }
+
+    static func snapPlayHeight(_ meters: Double) -> Double {
+        guard meters > 0.5 else { return 0.0 }
+        let choices = playHeightOptions.filter { $0 > 0.5 }
+        return choices.min { abs($0 - meters) < abs($1 - meters) } ?? 1.75
+    }
 
     private(set) var isRunning = false
     private(set) var questConnected = false
@@ -717,6 +732,15 @@ final class VRModel {
         }
     }
 
+    /// Floor / play height synced with VRmin (`0.0` = real Quest Guardian floor, recommended for VRChat;
+    /// `1.60`–`1.90` = seated boost to standing height for games without built-in Seated mode).
+    var playHeightM: Double {
+        didSet {
+            defaults.set(playHeightM, forKey: Keys.playHeightM)
+            persistPlayHeight(playHeightM, bumpRev: !syncingFromQuest)
+        }
+    }
+
     var customSteamVRPath: String {
         didSet {
             defaults.set(customSteamVRPath, forKey: Keys.steamVRPath)
@@ -800,6 +824,8 @@ final class VRModel {
         static let frameGenMode = "obelisk.vr.frameGenMode"
         static let frameGenRev = "obelisk.vr.frameGenRev"
         static let useQuestMic = "obelisk.vr.useQuestMic"
+        static let playHeightM = "obelisk.vr.playHeightM"
+        static let playHeightRev = "obelisk.vr.playHeightRev"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -841,6 +867,7 @@ final class VRModel {
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
         frameGenMode = VRFrameGenMode(rawValue: defaults.integer(forKey: Keys.frameGenMode)) ?? .off
         useQuestMic = defaults.object(forKey: Keys.useQuestMic) as? Bool ?? true
+        playHeightM = Self.snapPlayHeight(defaults.double(forKey: Keys.playHeightM))
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -865,6 +892,7 @@ final class VRModel {
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
             persistCableOnlyToggle(cableOnly, bumpRev: false)
+            persistPlayHeight(playHeightM, bumpRev: false)
             refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
@@ -1928,6 +1956,19 @@ final class VRModel {
         try? "\(on ? 1 : 0)\t\(rev)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
+    private func persistPlayHeight(_ meters: Double, bumpRev: Bool = true) {
+        guard !AppIdentity.isTestHost else { return }
+        var rev = defaults.integer(forKey: Keys.playHeightRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.playHeightRev)
+        }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("height-override.txt")
+        let clean = meters > 0.5 ? meters : 0.0
+        try? String(format: "%.2f\t%d\n", clean, rev).write(to: file, atomically: true, encoding: .utf8)
+    }
+
     private func persistFaceTrackingToggle(_ on: Bool) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -2077,7 +2118,7 @@ final class VRModel {
                     if self.isRunning { self.restartServer() }
                 }
             },
-            onPrefUpdate: { [weak self] hud, frameGen, cableOnly, mic in
+            onPrefUpdate: { [weak self] hud, frameGen, cableOnly, mic, height in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.syncingFromQuest = true
@@ -2093,6 +2134,12 @@ final class VRModel {
                     }
                     if let mic, self.useQuestMic != mic {
                         self.useQuestMic = mic
+                    }
+                    if let height {
+                        let snapped = Self.snapPlayHeight(height)
+                        if abs(self.playHeightM - snapped) > 0.005 {
+                            self.playHeightM = snapped
+                        }
                     }
                 }
             },
