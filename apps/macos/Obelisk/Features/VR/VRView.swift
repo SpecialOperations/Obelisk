@@ -877,6 +877,36 @@ struct VRView: View {
                         }
                     }
                 }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Playspace Drag") {
+                    SymbolTile(name: "hand.draw.fill", colors: vr.spaceDragMode == .off ? TileColors.graphite : TileColors.violet)
+                } detail: {
+                    Text("Hold the selected thumbstick click and move your hand to drag your playspace (OVR Advanced Settings style). Double-click the stick or press Meta recenter to reset.")
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if vr.spaceDragMode != .off {
+                            GlassCapsuleButton(
+                                title: "Reset",
+                                systemImage: "arrow.counterclockwise",
+                                identifier: "vr-space-drag-reset"
+                            ) {
+                                vr.resetSpaceDragPosition()
+                            }
+                        }
+                        GlassMenuPicker(
+                            title: "Playspace Drag",
+                            value: vr.spaceDragMode.title,
+                            selection: Binding(get: { vr.spaceDragMode }, set: { vr.spaceDragMode = $0 }),
+                            identifier: "vr-space-drag"
+                        ) {
+                            ForEach(VRSpaceDragMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

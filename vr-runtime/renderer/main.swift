@@ -3237,6 +3237,19 @@ final class Lobby {
                 remoteHeightRev = rev
             }
         }
+        var remoteSpaceDrag: Any = NSNull()
+        var remoteSpaceDragRev = 0
+        var remoteSpaceDragResetRev = 0
+        if let sdTxt = try? String(contentsOfFile: "space-drag.txt", encoding: .utf8) {
+            let parts = sdTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+            if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
+                remoteSpaceDrag = max(0, min(2, mode))
+                remoteSpaceDragRev = rev
+            }
+            if parts.count >= 3, let rrev = Int(parts[2]), rrev > 0 {
+                remoteSpaceDragResetRev = rrev
+            }
+        }
         let remoteMic = MicOut.isEnabled
         let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         var remoteUpdateVer: Any = NSNull()
@@ -3262,6 +3275,8 @@ final class Lobby {
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
                                   "remoteCableOnly": remoteCableOnly, "remoteCableOnlyRev": remoteCableOnlyRev,
                                   "remoteHeight": remoteHeight, "remoteHeightRev": remoteHeightRev,
+                                  "remoteSpaceDrag": remoteSpaceDrag, "remoteSpaceDragRev": remoteSpaceDragRev,
+                                  "remoteSpaceDragResetRev": remoteSpaceDragResetRev,
                                   "remoteMic": remoteMic, "micDriver": micDriverInstalled,
                                   "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
                                   "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
@@ -4799,7 +4814,7 @@ struct InMsg: Decodable {
     let appVer: String?; let appCode: Int?; let model: String?
     let state: String?; let pct: Int?; let ver: String?
     // Bidirectional live preferences synced with Obelisk FX
-    let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?; let height: Double?
+    let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?; let height: Double?; let spaceDrag: Int?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -6751,6 +6766,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let fg = m.frameGen { o["frameGen"] = max(0, min(2, fg)) }
         if let c = m.cableOnly { o["cableOnly"] = c }
         if let ht = m.height { o["height"] = ht > 0.5 ? ht : 0.0 }
+        if let sd = m.spaceDrag { o["spaceDrag"] = max(0, min(2, sd)) }
         if let mc = m.mic {
             o["mic"] = mc
             try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)

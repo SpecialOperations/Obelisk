@@ -133,6 +133,22 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum VRSpaceDragMode: Int, CaseIterable, Identifiable, Sendable {
+    case off = 0
+    case leftStick = 1
+    case rightStick = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: "Off"
+        case .leftStick: "Left Stick"
+        case .rightStick: "Right Stick"
+        }
+    }
+}
+
 /// An installed Windows game discovered across Obelisk's storefronts for VR play.
 struct VRGameItem: Identifiable, Sendable {
     let id: String
@@ -262,7 +278,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
     struct Handlers: Sendable {
         let onWakeRequest: @Sendable () -> Void
         let onSettingsUpdate: @Sendable (Int?, Int?, Int?, String?, String?, String?) -> Void
-        let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?) -> Void
+        let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?, Int?) -> Void
         let onGameConfigUpdate: @Sendable (Int?) -> Void
         let onPlayGameWithQuality: @Sendable (String?, Int, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
@@ -451,7 +467,8 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             obj["frameGen"] as? Int,
                             obj["cableOnly"] as? Bool,
                             obj["mic"] as? Bool,
-                            (obj["height"] as? NSNumber)?.doubleValue
+                            (obj["height"] as? NSNumber)?.doubleValue,
+                            obj["spaceDrag"] as? Int
                         )
                     case "gamecfg":
                         self.handlers.onGameConfigUpdate(obj["scale"] as? Int)
@@ -741,6 +758,14 @@ final class VRModel {
         }
     }
 
+    /// OVR Advanced Settings–style playspace drag (`off`, `leftStick`, `rightStick`), synced live with VRmin.
+    var spaceDragMode: VRSpaceDragMode {
+        didSet {
+            defaults.set(spaceDragMode.rawValue, forKey: Keys.spaceDragMode)
+            persistSpaceDrag(spaceDragMode, bumpRev: !syncingFromQuest)
+        }
+    }
+
     var customSteamVRPath: String {
         didSet {
             defaults.set(customSteamVRPath, forKey: Keys.steamVRPath)
@@ -826,6 +851,9 @@ final class VRModel {
         static let useQuestMic = "obelisk.vr.useQuestMic"
         static let playHeightM = "obelisk.vr.playHeightM"
         static let playHeightRev = "obelisk.vr.playHeightRev"
+        static let spaceDragMode = "obelisk.vr.spaceDragMode"
+        static let spaceDragRev = "obelisk.vr.spaceDragRev"
+        static let spaceDragResetRev = "obelisk.vr.spaceDragResetRev"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -868,6 +896,7 @@ final class VRModel {
         frameGenMode = VRFrameGenMode(rawValue: defaults.integer(forKey: Keys.frameGenMode)) ?? .off
         useQuestMic = defaults.object(forKey: Keys.useQuestMic) as? Bool ?? true
         playHeightM = Self.snapPlayHeight(defaults.double(forKey: Keys.playHeightM))
+        spaceDragMode = VRSpaceDragMode(rawValue: defaults.integer(forKey: Keys.spaceDragMode)) ?? .off
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -893,6 +922,7 @@ final class VRModel {
             persistQuestMicToggle(useQuestMic)
             persistCableOnlyToggle(cableOnly, bumpRev: false)
             persistPlayHeight(playHeightM, bumpRev: false)
+            persistSpaceDrag(spaceDragMode, bumpRev: false)
             refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
@@ -1969,6 +1999,27 @@ final class VRModel {
         try? String(format: "%.2f\t%d\n", clean, rev).write(to: file, atomically: true, encoding: .utf8)
     }
 
+    private func persistSpaceDrag(_ mode: VRSpaceDragMode, bumpRev: Bool = true, bumpReset: Bool = false) {
+        guard !AppIdentity.isTestHost else { return }
+        var rev = defaults.integer(forKey: Keys.spaceDragRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.spaceDragRev)
+        }
+        var resetRev = defaults.integer(forKey: Keys.spaceDragResetRev)
+        if bumpReset {
+            resetRev += 1
+            defaults.set(resetRev, forKey: Keys.spaceDragResetRev)
+        }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("space-drag.txt")
+        try? "\(mode.rawValue)\t\(rev)\t\(resetRev)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    func resetSpaceDragPosition() {
+        persistSpaceDrag(spaceDragMode, bumpRev: false, bumpReset: true)
+    }
+
     private func persistFaceTrackingToggle(_ on: Bool) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -2118,7 +2169,7 @@ final class VRModel {
                     if self.isRunning { self.restartServer() }
                 }
             },
-            onPrefUpdate: { [weak self] hud, frameGen, cableOnly, mic, height in
+            onPrefUpdate: { [weak self] hud, frameGen, cableOnly, mic, height, spaceDrag in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.syncingFromQuest = true
@@ -2140,6 +2191,9 @@ final class VRModel {
                         if abs(self.playHeightM - snapped) > 0.005 {
                             self.playHeightM = snapped
                         }
+                    }
+                    if let spaceDrag, let mode = VRSpaceDragMode(rawValue: spaceDrag), self.spaceDragMode != mode {
+                        self.spaceDragMode = mode
                     }
                 }
             },
