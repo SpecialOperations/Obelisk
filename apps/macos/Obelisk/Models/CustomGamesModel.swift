@@ -691,15 +691,21 @@ final class CustomGamesModel {
             .path
         let prefix = (game.winePrefixPath?.isEmpty == false) ? game.winePrefixPath! : defaultPrefix
 
-        do {
-            try stopCustomExecutable(
-                pid: state.pid,
-                prefix: prefix,
-                runner: (game.runnerPath?.isEmpty == false) ? game.runnerPath : nil,
-                locations: locations
-            )
-        } catch {
-            customLog.error("Failed to stop custom game \(game.title): \(error.localizedDescription)")
+        let pid = state.pid
+        let runner = (game.runnerPath?.isEmpty == false) ? game.runnerPath : nil
+        let locations = self.locations
+        let title = game.title
+        Task.detached(priority: .userInitiated) {
+            do {
+                try stopCustomExecutable(
+                    pid: pid,
+                    prefix: prefix,
+                    runner: runner,
+                    locations: locations
+                )
+            } catch {
+                customLog.error("Failed to stop custom game \(title): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -717,16 +723,21 @@ final class CustomGamesModel {
             .appendingPathComponent(game.id)
             .path
         let prefix = (game.winePrefixPath?.isEmpty == false) ? game.winePrefixPath! : defaultPrefix
-
-        try? forceQuitCustomExecutable(
-            pid: state.pid,
-            prefix: prefix,
-            runner: (game.runnerPath?.isEmpty == false) ? game.runnerPath : nil,
-            locations: locations
-        )
+        let pid = state.pid
+        let runner = (game.runnerPath?.isEmpty == false) ? game.runnerPath : nil
+        let locations = self.locations
 
         recordExit(for: game.id, startedAt: state.startedAt)
         runningProcesses.removeValue(forKey: game.id)
+
+        Task.detached(priority: .userInitiated) {
+            try? forceQuitCustomExecutable(
+                pid: pid,
+                prefix: prefix,
+                runner: runner,
+                locations: locations
+            )
+        }
     }
 
     /// Kills every process of the game, as the Force Quit window does, and the

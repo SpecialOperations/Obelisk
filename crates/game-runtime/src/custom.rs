@@ -42,6 +42,39 @@ fn linux_engine_prefix(base: &Path, engine: Engine) -> PathBuf {
     base.join(subdir).join("prefix")
 }
 
+/// Spawns `command`, returns its PID, and reaps the child on a background thread
+/// so exited custom games never linger as `<defunct>` zombies.
+fn spawn_reaped(mut command: Command) -> Result<u32, CustomError> {
+    let mut child = command.spawn().map_err(|_| CustomError::StartFailed)?;
+    let pid = child.id();
+    let _ = std::thread::Builder::new()
+        .name(format!("custom-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(pid)
+}
+
+/// The private socket folder `launch.sh` creates for a Linux-engine custom game.
+fn linux_engine_sockets(locations: &Locations, pid: u32) -> PathBuf {
+    let env = crate::native::environment(&locations.home);
+    let root = env
+        .get("TMPDIR")
+        .filter(|root| !root.is_empty())
+        .map_or("/tmp", String::as_str);
+    Path::new(root).join(format!("obelisk-engine-{pid}"))
+}
+
+/// `(wsdctl, wsd.sock)` when `pid` is a running Voile Linux Engine launcher.
+fn linux_engine_window_server(locations: &Locations, pid: u32) -> Option<(PathBuf, PathBuf)> {
+    let sock = linux_engine_sockets(locations, pid).join("wsd.sock");
+    if !sock.exists() {
+        return None;
+    }
+    let wsdctl = voile::linux_runtime(&locations.voile)?.join("engine/wsdctl");
+    wsdctl.is_file().then_some((wsdctl, sock))
+}
+
 /// Configuration for launching a custom executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomLaunchConfig {
@@ -248,8 +281,7 @@ pub fn launch_custom(
             command.stdout(log_file.try_clone()?);
             command.stderr(log_file);
 
-            let child = command.spawn().map_err(|_| CustomError::StartFailed)?;
-            return Ok(child.id());
+            return spawn_reaped(command);
         }
 
         // Native Linux ELF / script executable
@@ -326,8 +358,7 @@ pub fn launch_custom(
         command.stdout(log_file.try_clone()?);
         command.stderr(log_file);
 
-        let child = command.spawn().map_err(|_| CustomError::StartFailed)?;
-        return Ok(child.id());
+        return spawn_reaped(command);
     }
 
     // Determine runtime path: either from custom runner parent or Voile runtime
@@ -490,8 +521,7 @@ pub fn launch_custom(
     command.stdout(log_file.try_clone()?);
     command.stderr(log_file);
 
-    let child = command.spawn().map_err(|_| CustomError::StartFailed)?;
-    Ok(child.id())
+    spawn_reaped(command)
 }
 
 /// Gracefully stops a running custom executable process.
@@ -501,6 +531,36 @@ pub fn stop_custom(
     runner: Option<&Path>,
     locations: &Locations,
 ) -> Result<(), String> {
+    if pid > 0
+        && let Some((wsdctl, sock)) = linux_engine_window_server(locations, pid)
+    {
+        // Ask the Linux engine's window server to close the game's windows cleanly,
+        // matching Steam/Epic/GOG Quit behaviour. Fall back to SIGTERM on the launcher
+        // if no window is open yet.
+        let asked = Command::new(wsdctl)
+            .arg(sock)
+            .args(["window", "quit"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !asked {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+        return Ok(());
+    }
+
+    if pid > 0 && linux_engine_sockets(locations, pid).is_dir() {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        return Ok(());
+    }
+
     let wineserver_bin = if let Some(runner) = runner {
         runner.parent().map(|p| p.join("wineserver"))
     } else {
@@ -532,6 +592,40 @@ pub fn force_quit_custom(
     runner: Option<&Path>,
     locations: &Locations,
 ) -> Result<(), String> {
+    let sockets_dir = (pid > 0).then(|| linux_engine_sockets(locations, pid));
+    let is_linux_engine = sockets_dir.as_ref().is_some_and(|dir| dir.is_dir());
+
+    if pid > 0 && is_linux_engine {
+        // Record descendants while the launcher is still alive (once it dies,
+        // orphaned helpers reparent to launchd). Give launch.sh a brief SIGTERM
+        // grace window to stop wsd, virgl_test_server, and obelisk-input cleanly
+        // before sending SIGKILL to any survivors.
+        let descendants = crate::supervisor::quit::started_by(pid);
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while is_custom_process_running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if is_custom_process_running(pid) {
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+        crate::supervisor::quit::kill(&descendants);
+        if let Some(dir) = sockets_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Ok(());
+    }
+
+    let descendants = if pid > 0 {
+        crate::supervisor::quit::started_by(pid)
+    } else {
+        Vec::new()
+    };
+
     let wineserver_bin = if let Some(runner) = runner {
         runner.parent().map(|p| p.join("wineserver"))
     } else {
@@ -553,18 +647,29 @@ pub fn force_quit_custom(
             .args(["-KILL", &pid.to_string()])
             .status();
     }
+    crate::supervisor::quit::kill(&descendants);
     Ok(())
 }
 
-/// Checks whether a process with `pid` is currently running.
+/// Checks whether a process with `pid` is currently running (excluding zombies).
 pub fn is_custom_process_running(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .is_ok_and(|s| s.success())
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stat = String::from_utf8_lossy(&output.stdout);
+    let trimmed = stat.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('Z')
 }
 
 #[cfg(test)]
@@ -617,5 +722,19 @@ mod tests {
             linux_engine_prefix(base, Engine::ProtonGe),
             PathBuf::from("/library/Prefixes/Custom/abc/proton-ge/prefix")
         );
+    }
+
+    #[test]
+    fn spawn_reaped_child_exits_without_becoming_zombie() {
+        let mut cmd = Command::new("/usr/bin/true");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let pid = spawn_reaped(cmd).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while is_custom_process_running(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!is_custom_process_running(pid));
     }
 }
