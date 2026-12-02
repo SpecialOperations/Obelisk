@@ -1063,6 +1063,7 @@ final class VRModel {
                 customSteamvrPath: savedSteamVRPath.isEmpty ? nil : savedSteamVRPath
             )
             persistSteamVRPath()
+            terminateOrphanedRenderers()
             clearRendererPidFile()
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
@@ -1343,6 +1344,7 @@ final class VRModel {
         }
 
         lastError = nil
+        terminateOrphanedRenderers()
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
 
         let process = Process()
@@ -1429,7 +1431,7 @@ final class VRModel {
             writeRendererPidFile(process.processIdentifier)
             runningSignature = currentSignature
             networkBridge?.setServerRunning(true)
-            appendLog("VR renderer started (\(eye)x\(eye) @ \(fps) Hz · \(mbps) Mbps · \(codec.rawValue.uppercased()))")
+            appendLog("VR renderer started (\(eye)x\(eyeH) @ \(fps) Hz · \(mbps) Mbps · \(codec.rawValue.uppercased()))")
         } catch {
             lastError = error.localizedDescription
         }
@@ -2079,6 +2081,56 @@ final class VRModel {
         try? FileManager.default.removeItem(at: file)
     }
 
+    /// Terminates any stale `ObeliskVRRenderer` left behind by a previous crashed or force-quit
+    /// Obelisk instance so the new renderer can bind TCP 9100 / 9002 and report live Quest status.
+    private func terminateOrphanedRenderers() {
+        guard !AppIdentity.isTestHost, rendererProcess == nil else { return }
+        var signaled = false
+
+        let pidFile = dataDirectory.appendingPathComponent("renderer.pid")
+        if let raw = try? String(contentsOf: pidFile, encoding: .utf8),
+           let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           pid > 1,
+           kill(pid, 0) == 0 {
+            _ = kill(pid, SIGTERM)
+            signaled = true
+        }
+
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-TERM", "-x", "ObeliskVRRenderer"]
+        pkill.standardOutput = FileHandle.nullDevice
+        pkill.standardError = FileHandle.nullDevice
+        if (try? pkill.run()) != nil {
+            pkill.waitUntilExit()
+            if pkill.terminationStatus == 0 {
+                signaled = true
+            }
+        }
+
+        guard signaled else { return }
+        for _ in 0..<10 {
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+            check.arguments = ["-x", "ObeliskVRRenderer"]
+            check.standardOutput = FileHandle.nullDevice
+            check.standardError = FileHandle.nullDevice
+            if (try? check.run()) != nil {
+                check.waitUntilExit()
+                if check.terminationStatus != 0 { return }
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        let kill9 = Process()
+        kill9.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        kill9.arguments = ["-KILL", "-x", "ObeliskVRRenderer"]
+        kill9.standardOutput = FileHandle.nullDevice
+        kill9.standardError = FileHandle.nullDevice
+        if (try? kill9.run()) != nil {
+            kill9.waitUntilExit()
+        }
+    }
+
     private func persistSteamVRPath() {
         guard !AppIdentity.isTestHost else { return }
         let file = dataDirectory.appendingPathComponent("steamvr-path.txt")
@@ -2424,6 +2476,9 @@ final class VRModel {
             onQuestPeer: { [weak self] ip, deviceName, isUsb in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if self.isRunning && !self.questConnected {
+                        self.questConnected = true
+                    }
                     if !isUsb && !ip.isEmpty && !ip.hasPrefix("fe80") {
                         self.defaults.set(ip, forKey: Keys.lastQuestWiFiIP)
                     }
@@ -2438,6 +2493,9 @@ final class VRModel {
             onQuestHello: { [weak self] ver, code, model in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if self.isRunning && !self.questConnected {
+                        self.questConnected = true
+                    }
                     let pretty = Self.prettyModelName(model)
                     self.liveWiFiQuestDevice = VRminHeadsetDevice(
                         serial: "wifi-app",
@@ -2533,6 +2591,7 @@ final class VRModel {
         } else if line.contains("[juego] Primer cuadro recibido") {
             gameStreaming = true
         } else if line.hasPrefix("Quest ") && line.contains("poses/s") {
+            if !questConnected { questConnected = true }
             statsLine = line
             audioOK = line.contains("sonido OK")
             return

@@ -6921,6 +6921,23 @@ if env["OBELISK_VR_HOST"] != "1" || env["RENDER_PORT"] != nil {
         }
     }
 } else {
+    // Exit automatically if the parent Obelisk process crashes or is force-quit,
+    // so an orphaned renderer never lingers on TCP 9100 / 9002 after a relaunch.
+    let parentPid = getppid()
+    if parentPid > 1 {
+        let parentWatch = DispatchSource.makeProcessSource(
+            identifier: parentPid,
+            eventMask: .exit,
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        parentWatch.setEventHandler {
+            print("[obelisk] Parent Obelisk process exited; stopping VR renderer")
+            fflush(stdout)
+            _exit(0)
+        }
+        parentWatch.resume()
+        _ = Unmanaged.passRetained(parentWatch as AnyObject)
+    }
     print("[obelisk] VR renderer ready (native Quest TCP 9100 · game bridge TCP \(GAME_PORT))")
 }
 
