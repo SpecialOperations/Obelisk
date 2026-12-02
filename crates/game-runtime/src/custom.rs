@@ -1,15 +1,46 @@
 //! Launching and process supervision of custom/non-store Windows executables in Obelisk.
 
 use crate::{
-    Locations, pe, voile,
-    wine::{Engine, Graphics},
+    Locations, launch, launch_settings, pe, voile,
+    vr::VrMode,
+    wine::{self, Engine, Graphics, GraphicsOptions},
 };
+use obelisk_core::launch::LaunchTarget;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+struct PlainCustom;
+
+impl wine::Storefront for PlainCustom {
+    fn prerequisites(&self) -> Result<Vec<wine::Prerequisite>, launch::Error> {
+        Ok(Vec::new())
+    }
+}
+
+fn map_launch_error(error: launch::Error) -> CustomError {
+    match error {
+        launch::Error::WineUnavailable | launch::Error::WineIncomplete => {
+            CustomError::WineUnavailable
+        }
+        launch::Error::NotExecutable => CustomError::NotExecutable,
+        launch::Error::Storage => CustomError::Storage,
+        launch::Error::StartFailed => CustomError::StartFailed,
+        other => CustomError::Failed(other.to_string()),
+    }
+}
+
+fn linux_engine_prefix(base: &Path, engine: Engine) -> PathBuf {
+    let subdir = match engine {
+        Engine::ProtonExperimental => "proton-experimental",
+        Engine::ProtonGe => "proton-ge",
+        _ => "linux",
+    };
+    base.join(subdir).join("prefix")
+}
 
 /// Configuration for launching a custom executable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,31 +145,11 @@ pub fn launch_custom(
     {
         let linux_runtime = voile::linux_runtime(&locations.voile)
             .ok_or(CustomError::WineUnavailable)?;
-        let wine_dir = match config.engine {
-            Engine::ProtonExperimental => {
-                let proton_wine = linux_runtime.join("wine-proton-experimental");
-                if !proton_wine.join("bin/wine").is_file() {
-                    return Err(CustomError::WineUnavailable);
-                }
-                Some(proton_wine)
-            }
-            Engine::ProtonGe => {
-                let proton_wine = linux_runtime.join("wine-proton-ge");
-                if !proton_wine.join("bin/wine").is_file() {
-                    return Err(CustomError::WineUnavailable);
-                }
-                Some(proton_wine)
-            }
-            _ => None,
-        };
 
         let working_dir = config.executable.parent().unwrap_or(&config.prefix);
-        let install_dir = working_dir.canonicalize().unwrap_or_else(|_| working_dir.to_path_buf());
-
-        // Ensure prefix and home directories exist
-        fs::create_dir_all(&config.prefix)?;
-        let home_dir = config.prefix.join("home");
-        fs::create_dir_all(&home_dir)?;
+        let install_dir = working_dir
+            .canonicalize()
+            .unwrap_or_else(|_| working_dir.to_path_buf());
 
         // Set up logs in <library>/Logs/Custom/<game_stem>.log
         let logs_dir = locations.library.join("Logs/Custom");
@@ -149,6 +160,103 @@ pub fn launch_custom(
             .unwrap_or_default()
             .to_string_lossy();
         let log_path = logs_dir.join(format!("{exe_stem}.log"));
+
+        if !is_linux_binary(&config.executable) {
+            // Windows PE executable: reuse the full LinuxEngine / Proton prepare & target
+            // pipeline so the Wine prefix is booted (wineboot --init), Wine Mono is bound,
+            // Neptune Direct3D DLLs (d3d11/dxgi/d3d12/nptunix) are installed, and all
+            // required guest variables (HOME, WINEPREFIX, WINEDLLOVERRIDES, VTEST_SOCKET_NAME)
+            // are passed to launch.sh.
+            let engine_prefix = linux_engine_prefix(&config.prefix, config.engine);
+            let wine_config = wine::Config {
+                runtime: linux_runtime,
+                prefix: engine_prefix,
+                log: log_path.clone(),
+                settings: launch_settings::Settings {
+                    engine: config.engine,
+                    graphics: config.graphics,
+                    options: GraphicsOptions {
+                        ray_tracing: config.ray_tracing,
+                    },
+                    executable: None,
+                    bootstrapper: None,
+                    profile_arguments: Vec::new(),
+                    arguments: Vec::new(),
+                    variables: config
+                        .environment
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<BTreeMap<_, _>>(),
+                    dll_overrides: BTreeMap::new(),
+                    performance_hud: config.performance_hud,
+                    render_percent: config.render_percent.clamp(1, 100),
+                    metalfx_spatial: false,
+                    metalfx_framegen: false,
+                    voice_processing: false,
+                    game_mode: true,
+                    locale: None,
+                    vr_mode: VrMode::Off,
+                    vr_headless: false,
+                },
+            };
+
+            let launch_target = LaunchTarget {
+                executable: config.executable.to_string_lossy().into_owned(),
+                arguments: config.arguments.clone(),
+                working_directory: install_dir.to_string_lossy().into_owned(),
+                is_application_bundle: false,
+            };
+            let wine_game = wine::Game {
+                install: &install_dir,
+                title: exe_stem.as_ref(),
+            };
+
+            wine::prepare(
+                &wine_config,
+                locations,
+                &install_dir,
+                &launch_target,
+                &PlainCustom,
+            )
+            .map_err(map_launch_error)?;
+
+            let mut host_env = crate::native::environment(&locations.home);
+            if config.performance_hud {
+                host_env.insert(crate::metal_hud::ENABLED.to_owned(), "1".to_owned());
+            }
+
+            let target = wine::target::<PlainCustom>(
+                &wine_config,
+                &wine_game,
+                &launch_target,
+                host_env,
+            )
+            .map_err(map_launch_error)?;
+
+            let log_file = fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)?;
+
+            let mut command = Command::new(&target.executable);
+            command.args(&target.arguments);
+            command.current_dir(&target.working_directory);
+            command.env_clear();
+            command.envs(&target.environment);
+            command.stdin(Stdio::null());
+            command.stdout(log_file.try_clone()?);
+            command.stderr(log_file);
+
+            let child = command.spawn().map_err(|_| CustomError::StartFailed)?;
+            return Ok(child.id());
+        }
+
+        // Native Linux ELF / script executable
+        fs::create_dir_all(&config.prefix)?;
+        let home_dir = config.prefix.join("home");
+        fs::create_dir_all(&home_dir)?;
+
         let log_file = fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -174,14 +282,21 @@ pub fn launch_custom(
             config.graphics.name().to_owned(),
         ];
 
-        if let Some(ref proton_wine) = wine_dir {
-            arguments.push("--wine".to_owned());
-            arguments.push(proton_wine.to_string_lossy().into_owned());
-        }
-
         if config.render_percent != 100 {
             arguments.push("--render-percent".to_owned());
             arguments.push(config.render_percent.to_string());
+        }
+
+        for (k, v) in [
+            ("HOME", "/home/user"),
+            ("USER", "user"),
+            ("LOGNAME", "user"),
+            ("PATH", "/usr/bin:/bin"),
+            ("LANG", "en_US.UTF-8"),
+            ("VTEST_SOCKET_NAME", "/run/obelisk/vtest.sock"),
+        ] {
+            arguments.push("--env".to_owned());
+            arguments.push(format!("{k}={v}"));
         }
 
         for (k, v) in &config.environment {
@@ -200,9 +315,12 @@ pub fn launch_custom(
         command.current_dir(&install_dir);
         command.env_clear();
         command.envs(crate::native::environment(&locations.home));
+        if config.performance_hud {
+            command.env(crate::metal_hud::ENABLED, "1");
+        }
         command.env(
             crate::wine::linux_engine::APP_NAME,
-            config.executable.file_stem().unwrap_or_default().to_string_lossy().as_ref(),
+            exe_stem.as_ref(),
         );
         command.stdin(Stdio::null());
         command.stdout(log_file.try_clone()?);
@@ -482,5 +600,22 @@ mod tests {
         let locations = Locations::new(Path::new("/tmp"), Path::new("/tmp"), Path::new("/tmp"));
         let result = launch_custom(&config, &locations);
         assert_eq!(result, Err(CustomError::NotExecutable));
+    }
+
+    #[test]
+    fn linux_engine_prefixes_are_isolated_inside_custom_prefix() {
+        let base = Path::new("/library/Prefixes/Custom/abc");
+        assert_eq!(
+            linux_engine_prefix(base, Engine::Linux),
+            PathBuf::from("/library/Prefixes/Custom/abc/linux/prefix")
+        );
+        assert_eq!(
+            linux_engine_prefix(base, Engine::ProtonExperimental),
+            PathBuf::from("/library/Prefixes/Custom/abc/proton-experimental/prefix")
+        );
+        assert_eq!(
+            linux_engine_prefix(base, Engine::ProtonGe),
+            PathBuf::from("/library/Prefixes/Custom/abc/proton-ge/prefix")
+        );
     }
 }

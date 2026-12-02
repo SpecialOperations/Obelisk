@@ -502,13 +502,26 @@ final class CustomGamesModel {
             environment: game.environmentVariables
         )
 
-        do {
-            let pid = try launchCustomExecutable(config: config, locations: locations)
-            runningProcesses[game.id] = CustomGameRunningState(pid: pid, startedAt: .now, isStopping: false)
-            customLog.info("Launched custom game \(game.title) with PID \(pid)")
-        } catch {
-            launchFailure = Self.launchFailureMessage(error)
-            customLog.error("Failed to launch custom game \(game.title): \(String(describing: error))")
+        let startedAt = Date.now
+        runningProcesses[game.id] = CustomGameRunningState(pid: 0, startedAt: startedAt, isStopping: false, isLaunching: true)
+        let locations = self.locations
+        let gameId = game.id
+        let gameTitle = game.title
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try launchCustomExecutable(config: config, locations: locations) }
+            }.value
+            guard let self else { return }
+            switch result {
+            case .success(let pid):
+                self.runningProcesses[gameId] = CustomGameRunningState(pid: pid, startedAt: startedAt, isStopping: false)
+                customLog.info("Launched custom game \(gameTitle) with PID \(pid)")
+            case .failure(let error):
+                self.runningProcesses.removeValue(forKey: gameId)
+                self.launchFailure = Self.launchFailureMessage(error)
+                customLog.error("Failed to launch custom game \(gameTitle): \(String(describing: error))")
+            }
         }
     }
 

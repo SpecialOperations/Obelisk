@@ -469,7 +469,7 @@ pub(crate) struct Game<'a> {
 /// `target`: the game must be a Windows program inside the installation; then
 /// its engine readies the prefix. Nothing touches the prefix for a game that
 /// cannot start.
-fn prepare<S: Storefront>(
+pub(crate) fn prepare<S: Storefront>(
     config: &Config,
     locations: &crate::Locations,
     install: &Path,
