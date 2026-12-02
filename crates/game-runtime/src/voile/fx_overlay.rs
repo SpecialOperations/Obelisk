@@ -71,18 +71,18 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.12-metalfx` so Obelisk FX can download
+/// Built-in pinned fallback for `v0.1.13-metalfx` so Obelisk FX can download
 /// and verify the runtime overlay directly from GitHub release assets even if
 /// GitHub's REST API is rate-limited.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.12-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.13-metalfx";
     OverlayRelease {
-        tag: "v0.1.12-metalfx".into(),
+        tag: "v0.1.13-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 250_624,
-            sha256: "2a56b17fc7664ccd3e43e8e00fa07b388041f63f3d6c8bad47865269a1b51eb8".into(),
+            size: 250_656,
+            sha256: "a5734388729987c25f58b2d217571a24450d0fd449eb5ee0d89239c47e1012fb".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
@@ -1310,7 +1310,7 @@ mod tests {
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
         assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.12-metalfx");
+        assert_eq!(rel.tag, "v0.1.13-metalfx");
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
         assert!(rel.proton_experimental.is_some());
