@@ -851,6 +851,20 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
+                ObeliskRow(title: "Hide Desktop Window in VR") {
+                    SymbolTile(name: "macwindow.badge.minus", colors: vr.hideDesktopWindowInVR ? TileColors.violet : TileColors.graphite)
+                } detail: {
+                    Text("Skips creating a 2D macOS mirror window for Linux Engine VR games (like VRChat) to maximize FPS. Takes effect on next game launch; turn off if you need to use a 2D login screen.")
+                } accessory: {
+                    Toggle("Hide Desktop Window in VR",
+                           isOn: Binding(get: { vr.hideDesktopWindowInVR }, set: { vr.hideDesktopWindowInVR = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
                 ObeliskRow(title: L10n.string("ui.vr.streaming.cable_only")) {
                     SymbolTile(name: "cable.connector", colors: TileColors.graphite)
                 } detail: {

@@ -89,6 +89,10 @@ pub struct Settings {
     /// Virtual reality runtime mode (OpenXR, OpenComposite, or real SteamVR).
     #[serde(default)]
     pub vr_mode: VrMode,
+    /// Suppress the 2D macOS mirror window (`wsd --headless`) when launching a
+    /// Linux-engine game in VR for maximum VR performance.
+    #[serde(default)]
+    pub vr_headless: bool,
 }
 
 /// How a game no profile names runs without choices: in Rosetta's Wine,
@@ -473,6 +477,7 @@ impl Choices {
                 .unwrap_or(default_game_mode(profile, engine)),
             locale: None,
             vr_mode,
+            vr_headless: false,
         }
     }
 

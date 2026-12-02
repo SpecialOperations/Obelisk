@@ -1004,3 +1004,31 @@ fn wine_mono_from_voile_release_is_bound_and_enables_mscoree() {
         .unwrap();
     assert_eq!(overrides, "mshtml=;winemenubuilder.exe=d;d3d11,dxgi,d3d12=n");
 }
+
+#[test]
+fn vr_headless_passes_headless_flag_only_in_vr_mode() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("VRChat.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    let mut flat = linux_config(&root);
+    flat.settings.vr_headless = true;
+    let flat_target = wine::target::<Plain>(&flat, &game(&install), &launched, HashMap::new()).unwrap();
+    assert!(options(&flat_target, "--headless").is_empty());
+
+    let mut vr = linux_config(&root);
+    vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
+    vr.settings.vr_headless = true;
+    let vr_target = wine::target::<Plain>(&vr, &game(&install), &launched, HashMap::new()).unwrap();
+    assert_eq!(options(&vr_target, "--headless"), vec!["on"]);
+
+    let mut vr_visible = linux_config(&root);
+    vr_visible.settings.vr_mode = crate::vr::VrMode::OpenXr;
+    vr_visible.settings.vr_headless = false;
+    let visible_target =
+        wine::target::<Plain>(&vr_visible, &game(&install), &launched, HashMap::new()).unwrap();
+    assert!(options(&visible_target, "--headless").is_empty());
+}

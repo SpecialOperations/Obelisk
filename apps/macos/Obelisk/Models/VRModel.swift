@@ -840,6 +840,15 @@ final class VRModel {
         }
     }
 
+    /// Suppress the 2D macOS mirror window (`wsd --headless`) when launching Linux-engine VR games
+    /// (such as VRChat) so macOS spends zero GPU/WindowServer time compositing a flat window.
+    var hideDesktopWindowInVR: Bool {
+        didSet {
+            defaults.set(hideDesktopWindowInVR, forKey: Keys.hideDesktopWindowInVR)
+            persistHideDesktopWindowToggle(hideDesktopWindowInVR)
+        }
+    }
+
     var faceTrackingOSC: Bool {
         didSet {
             defaults.set(faceTrackingOSC, forKey: Keys.faceTrackingOSC)
@@ -967,6 +976,7 @@ final class VRModel {
         static let cableOnlyRev = "obelisk.vr.cableOnlyRev"
         static let showHeadsetHud = "obelisk.vr.showHeadsetHud"
         static let hudToggleRev = "obelisk.vr.hudToggleRev"
+        static let hideDesktopWindowInVR = "obelisk.vr.hideDesktopWindowInVR"
         static let faceTrackingOSC = "obelisk.vr.faceTrackingOSC"
         static let slimeVRFeeder = "obelisk.vr.slimeVRFeeder"
         static let frameGenMode = "obelisk.vr.frameGenMode"
@@ -1025,6 +1035,7 @@ final class VRModel {
         audioRouting = VRAudioRouting(rawValue: defaults.string(forKey: Keys.audioRouting) ?? "") ?? .quest
         cableOnly = defaults.bool(forKey: Keys.cableOnly)
         showHeadsetHud = defaults.bool(forKey: Keys.showHeadsetHud)
+        hideDesktopWindowInVR = defaults.bool(forKey: Keys.hideDesktopWindowInVR)
         faceTrackingOSC = defaults.object(forKey: Keys.faceTrackingOSC) as? Bool ?? true
         slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
@@ -1055,6 +1066,7 @@ final class VRModel {
             clearRendererPidFile()
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
+            persistHideDesktopWindowToggle(hideDesktopWindowInVR)
             persistCableOnlyToggle(cableOnly, bumpRev: false)
             persistPlayHeight(playHeightM, bumpRev: false)
             persistSpaceDrag(spaceDragMode, bumpRev: false)
@@ -2178,6 +2190,13 @@ final class VRModel {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("mic-toggle.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistHideDesktopWindowToggle(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("hide-desktop-window.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 

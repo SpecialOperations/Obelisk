@@ -552,6 +552,16 @@ fn upsert_reg_section(text: &str, section_prefix: &str, value_line: &str, now: u
     out
 }
 
+/// Returns `true` when the player enabled "Hide Desktop Window in VR" in the
+/// VR hub (written to `<vr_data>/hide-desktop-window.txt`).
+pub(crate) fn hide_desktop_window_in_vr(vr_data: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(vr_data.join("hide-desktop-window.txt")) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+}
+
 /// Returns `true` when `ObeliskVRRenderer` is currently running, verified by
 /// reading `<vr_data>/renderer.pid` and checking that the process is still alive.
 pub(crate) fn is_renderer_active(vr_data: &Path) -> bool {
@@ -1051,5 +1061,17 @@ mod tests {
         remove_openxr_system_reg(&system_reg).unwrap();
         let after_remove = fs::read_to_string(&system_reg).unwrap();
         assert!(!after_remove.contains("questvrbridge_openxr.json"));
+    }
+
+    #[test]
+    fn reads_hide_desktop_window_in_vr_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!hide_desktop_window_in_vr(dir.path()));
+
+        fs::write(dir.path().join("hide-desktop-window.txt"), "0\n").unwrap();
+        assert!(!hide_desktop_window_in_vr(dir.path()));
+
+        fs::write(dir.path().join("hide-desktop-window.txt"), "1\n").unwrap();
+        assert!(hide_desktop_window_in_vr(dir.path()));
     }
 }

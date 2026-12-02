@@ -16,6 +16,7 @@
 #                             wsd keeps it from 1 to 100): macOS scales the picture up to the screen
 #   --metalfx-spatial on|off  whether wsd upscales lowered frames with MetalFX Spatial (default off)
 #   --metalfx-framegen on|off whether wsd inserts interpolated frames with MetalFX Frame Generation (default off)
+#   --headless on|off         whether wsd runs without creating a visible macOS window (default off, VR only)
 #   --game-mode on|off        whether macOS turns Game Mode on while the game is full screen (default on)
 #   --bind GUEST=HOST[:ro]    a folder the guest also sees, at GUEST, whose parent exists in the root
 #   --env NAME=VALUE          a variable of the guest
@@ -27,7 +28,7 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off game_mode=on binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on binds= guest_env=()
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -37,6 +38,7 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     --metalfx-spatial) metalfx_spatial=$2 ;;
     --metalfx-framegen) metalfx_framegen=$2 ;;
     --voice-processing) voice_processing=$2 ;;
+    --headless) headless=$2 ;;
     --game-mode) game_mode=$2 ;;
     --bind) binds="$binds;$2" ;;
     --env) guest_env+=(--env "$2") ;;
@@ -110,6 +112,8 @@ xml_name=$(printf '%s' "$app_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e '
 # macOS turns Game Mode on for a full-screen app of the games category, unless the app says it does not support it.
 game_mode_key=
 [ "$game_mode" = off ] && game_mode_key=$'\n  <key>LSSupportsGameMode</key><false/>'
+headless_key=
+[ "$headless" = on ] && headless_key=$'\n  <key>LSUIElement</key><true/>'
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -120,7 +124,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>$xml_name</string>
   <key>CFBundleDisplayName</key><string>$xml_name</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>$game_mode_key
+  <key>LSApplicationCategoryType</key><string>public.app-category.games</string>$game_mode_key$headless_key
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
@@ -175,7 +179,12 @@ wsd_args=(--dir "$sockets")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
-"$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+if [ "$headless" = on ]; then
+    wsd_args+=(--headless)
+    WSD_HEADLESS=1 "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+else
+    "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+fi
 helpers+=($!)
 if [ "$graphics" = d3dmetal ]; then
     # D3DMetal is an Intel library: the Intel render server runs it under Rosetta. d3dmetal-native loads the

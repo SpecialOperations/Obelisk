@@ -499,6 +499,8 @@ impl Adapter for LinuxEngine {
             if config.settings.metalfx_framegen {
                 arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
             }
+        } else if config.settings.vr_headless {
+            arguments.extend(["--headless".to_owned(), "on".to_owned()]);
         }
         if config.settings.voice_processing {
             arguments.extend(["--voice-processing".to_owned(), "on".to_owned()]);
