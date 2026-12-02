@@ -15,6 +15,8 @@ struct CustomLaunchSettingsSheet: View {
     @State private var rayTracing: Bool
     @State private var performanceHud: Bool
     @State private var renderPercent: UInt32
+    @State private var metalfxSpatial: Bool
+    @State private var metalfxFramegen: Bool
 
     @Environment(\.dismiss) private var dismiss
 
@@ -29,7 +31,13 @@ struct CustomLaunchSettingsSheet: View {
         _graphics = State(initialValue: game.graphics)
         _rayTracing = State(initialValue: game.rayTracing)
         _performanceHud = State(initialValue: game.performanceHud)
-        _renderPercent = State(initialValue: game.renderPercent)
+        _renderPercent = State(initialValue: min(100, max(25, game.renderPercent)))
+        _metalfxSpatial = State(initialValue: game.metalfxSpatial)
+        _metalfxFramegen = State(initialValue: game.metalfxFramegen)
+    }
+
+    private var offersMetalFX: Bool {
+        engine != .rosetta && runnerPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -187,14 +195,46 @@ struct CustomLaunchSettingsSheet: View {
                     .font(.system(size: 13, weight: .semibold))
                 Slider(
                     value: Binding(
-                        get: { Double(renderPercent) },
+                        get: { Double(min(100, max(25, renderPercent))) },
                         set: { renderPercent = UInt32($0) }
                     ),
-                    in: 50...200,
+                    in: 25...100,
                     step: 5
                 )
             }
             .padding(14)
+
+            if offersMetalFX {
+                ObeliskCardDivider()
+
+                ObeliskRow(title: L10n.string("ui.launch_settings.metalfx_spatial")) {
+                    SymbolTile(name: "wand.and.sparkles", colors: TileColors.blue)
+                } detail: {
+                    Text(L10n.string("ui.launch_settings.metalfx_spatial_detail"))
+                } accessory: {
+                    Toggle(L10n.string("ui.launch_settings.metalfx_spatial"), isOn: $metalfxSpatial)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("custom-launch-settings-metalfx-spatial")
+                }
+
+                if #available(macOS 26.0, *) {
+                    ObeliskCardDivider()
+
+                    ObeliskRow(title: L10n.string("ui.launch_settings.metalfx_framegen")) {
+                        SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
+                    } detail: {
+                        Text(L10n.string("ui.launch_settings.metalfx_framegen_detail"))
+                    } accessory: {
+                        Toggle(L10n.string("ui.launch_settings.metalfx_framegen"), isOn: $metalfxFramegen)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .pointerCursor()
+                            .accessibilityIdentifier("custom-launch-settings-metalfx-framegen")
+                    }
+                }
+            }
         }
     }
 
@@ -300,7 +340,9 @@ struct CustomLaunchSettingsSheet: View {
         updated.graphics = graphics
         updated.rayTracing = rayTracing
         updated.performanceHud = performanceHud
-        updated.renderPercent = renderPercent
+        updated.renderPercent = min(100, max(25, renderPercent))
+        updated.metalfxSpatial = offersMetalFX && metalfxSpatial
+        updated.metalfxFramegen = offersMetalFX && metalfxFramegen
 
         model.saveEdits(updated)
         dismiss()

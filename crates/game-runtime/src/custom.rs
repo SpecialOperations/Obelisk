@@ -87,6 +87,8 @@ pub struct CustomLaunchConfig {
     pub ray_tracing: bool,
     pub performance_hud: bool,
     pub render_percent: u32,
+    pub metalfx_spatial: bool,
+    pub metalfx_framegen: bool,
     pub environment: HashMap<String, String>,
 }
 
@@ -223,8 +225,8 @@ pub fn launch_custom(
                     dll_overrides: BTreeMap::new(),
                     performance_hud: config.performance_hud,
                     render_percent: config.render_percent.clamp(1, 100),
-                    metalfx_spatial: false,
-                    metalfx_framegen: false,
+                    metalfx_spatial: config.metalfx_spatial,
+                    metalfx_framegen: config.metalfx_framegen,
                     voice_processing: false,
                     game_mode: true,
                     locale: None,
@@ -314,9 +316,16 @@ pub fn launch_custom(
             config.graphics.name().to_owned(),
         ];
 
-        if config.render_percent != 100 {
+        let clamped_render = config.render_percent.clamp(1, 100);
+        if clamped_render != 100 {
             arguments.push("--render-percent".to_owned());
-            arguments.push(config.render_percent.to_string());
+            arguments.push(clamped_render.to_string());
+        }
+        if config.metalfx_spatial {
+            arguments.extend(["--metalfx-spatial".to_owned(), "on".to_owned()]);
+        }
+        if config.metalfx_framegen {
+            arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
         }
 
         for (k, v) in [
@@ -700,6 +709,8 @@ mod tests {
             ray_tracing: false,
             performance_hud: false,
             render_percent: 100,
+            metalfx_spatial: false,
+            metalfx_framegen: false,
             environment: HashMap::new(),
         };
         let locations = Locations::new(Path::new("/tmp"), Path::new("/tmp"), Path::new("/tmp"));

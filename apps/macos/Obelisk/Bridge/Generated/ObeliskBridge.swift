@@ -4712,11 +4712,13 @@ public struct CustomGameLaunchConfig: Equatable, Hashable {
     public var rayTracing: Bool
     public var performanceHud: Bool
     public var renderPercent: UInt32
+    public var metalfxSpatial: Bool
+    public var metalfxFramegen: Bool
     public var environment: [String: String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(executable: String, arguments: [String], prefix: String, runner: String?, engine: LaunchEngine, graphics: LaunchGraphics, rayTracing: Bool, performanceHud: Bool, renderPercent: UInt32, environment: [String: String]) {
+    public init(executable: String, arguments: [String], prefix: String, runner: String?, engine: LaunchEngine, graphics: LaunchGraphics, rayTracing: Bool, performanceHud: Bool, renderPercent: UInt32, metalfxSpatial: Bool, metalfxFramegen: Bool, environment: [String: String]) {
         self.executable = executable
         self.arguments = arguments
         self.prefix = prefix
@@ -4726,6 +4728,8 @@ public struct CustomGameLaunchConfig: Equatable, Hashable {
         self.rayTracing = rayTracing
         self.performanceHud = performanceHud
         self.renderPercent = renderPercent
+        self.metalfxSpatial = metalfxSpatial
+        self.metalfxFramegen = metalfxFramegen
         self.environment = environment
     }
 
@@ -4754,6 +4758,8 @@ public struct FfiConverterTypeCustomGameLaunchConfig: FfiConverterRustBuffer {
                 rayTracing: FfiConverterBool.read(from: &buf), 
                 performanceHud: FfiConverterBool.read(from: &buf), 
                 renderPercent: FfiConverterUInt32.read(from: &buf), 
+                metalfxSpatial: FfiConverterBool.read(from: &buf), 
+                metalfxFramegen: FfiConverterBool.read(from: &buf), 
                 environment: FfiConverterDictionaryStringString.read(from: &buf)
         )
     }
@@ -4768,6 +4774,8 @@ public struct FfiConverterTypeCustomGameLaunchConfig: FfiConverterRustBuffer {
         FfiConverterBool.write(value.rayTracing, into: &buf)
         FfiConverterBool.write(value.performanceHud, into: &buf)
         FfiConverterUInt32.write(value.renderPercent, into: &buf)
+        FfiConverterBool.write(value.metalfxSpatial, into: &buf)
+        FfiConverterBool.write(value.metalfxFramegen, into: &buf)
         FfiConverterDictionaryStringString.write(value.environment, into: &buf)
     }
 }

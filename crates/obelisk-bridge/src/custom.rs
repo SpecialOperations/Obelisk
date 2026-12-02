@@ -19,6 +19,8 @@ pub struct CustomGameLaunchConfig {
     pub ray_tracing: bool,
     pub performance_hud: bool,
     pub render_percent: u32,
+    pub metalfx_spatial: bool,
+    pub metalfx_framegen: bool,
     pub environment: HashMap<String, String>,
 }
 
@@ -77,6 +79,8 @@ pub fn launch_custom_executable(
         ray_tracing: config.ray_tracing,
         performance_hud: config.performance_hud,
         render_percent: config.render_percent,
+        metalfx_spatial: config.metalfx_spatial,
+        metalfx_framegen: config.metalfx_framegen,
         environment: config.environment,
     };
     Ok(custom::launch_custom(&launch_config, &locations)?)

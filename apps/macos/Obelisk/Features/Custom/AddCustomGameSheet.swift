@@ -20,6 +20,8 @@ struct AddCustomGameSheet: View {
     @State private var rayTracing: Bool
     @State private var performanceHud: Bool
     @State private var renderPercent: UInt32
+    @State private var metalfxSpatial: Bool
+    @State private var metalfxFramegen: Bool
     @State private var showsAdvanced: Bool = false
     @State private var cropTarget: ArtworkCropTarget?
 
@@ -41,7 +43,13 @@ struct AddCustomGameSheet: View {
         _graphics = State(initialValue: editingGame?.graphics ?? .d3dMetal)
         _rayTracing = State(initialValue: editingGame?.rayTracing ?? true)
         _performanceHud = State(initialValue: editingGame?.performanceHud ?? false)
-        _renderPercent = State(initialValue: editingGame?.renderPercent ?? 100)
+        _renderPercent = State(initialValue: min(100, max(25, editingGame?.renderPercent ?? 100)))
+        _metalfxSpatial = State(initialValue: editingGame?.metalfxSpatial ?? false)
+        _metalfxFramegen = State(initialValue: editingGame?.metalfxFramegen ?? false)
+    }
+
+    private var offersMetalFX: Bool {
+        engine != .rosetta && runnerPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var isValid: Bool {
@@ -498,14 +506,44 @@ struct AddCustomGameSheet: View {
                         .font(.system(size: 13, weight: .semibold))
                     Slider(
                         value: Binding(
-                            get: { Double(renderPercent) },
+                            get: { Double(min(100, max(25, renderPercent))) },
                             set: { renderPercent = UInt32($0) }
                         ),
-                        in: 50...200,
+                        in: 25...100,
                         step: 5
                     )
                 }
                 .padding(14)
+
+                if offersMetalFX {
+                    ObeliskCardDivider()
+
+                    ObeliskRow(title: L10n.string("ui.launch_settings.metalfx_spatial")) {
+                        SymbolTile(name: "wand.and.sparkles", colors: TileColors.blue)
+                    } detail: {
+                        Text(L10n.string("ui.launch_settings.metalfx_spatial_detail"))
+                    } accessory: {
+                        Toggle(L10n.string("ui.launch_settings.metalfx_spatial"), isOn: $metalfxSpatial)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                            .pointerCursor()
+                    }
+
+                    if #available(macOS 26.0, *) {
+                        ObeliskCardDivider()
+
+                        ObeliskRow(title: L10n.string("ui.launch_settings.metalfx_framegen")) {
+                            SymbolTile(name: "bolt.horizontal.fill", colors: TileColors.gold)
+                        } detail: {
+                            Text(L10n.string("ui.launch_settings.metalfx_framegen_detail"))
+                        } accessory: {
+                            Toggle(L10n.string("ui.launch_settings.metalfx_framegen"), isOn: $metalfxFramegen)
+                                .toggleStyle(.switch)
+                                .labelsHidden()
+                                .pointerCursor()
+                        }
+                    }
+                }
             }
         }
     }
@@ -676,7 +714,9 @@ struct AddCustomGameSheet: View {
             game.graphics = graphics
             game.rayTracing = rayTracing
             game.performanceHud = performanceHud
-            game.renderPercent = renderPercent
+            game.renderPercent = min(100, max(25, renderPercent))
+            game.metalfxSpatial = offersMetalFX && metalfxSpatial
+            game.metalfxFramegen = offersMetalFX && metalfxFramegen
             model.saveEdits(game)
         } else {
             _ = model.addGame(
@@ -692,7 +732,9 @@ struct AddCustomGameSheet: View {
                 graphics: graphics,
                 rayTracing: rayTracing,
                 performanceHud: performanceHud,
-                renderPercent: renderPercent
+                renderPercent: min(100, max(25, renderPercent)),
+                metalfxSpatial: offersMetalFX && metalfxSpatial,
+                metalfxFramegen: offersMetalFX && metalfxFramegen
             )
         }
 

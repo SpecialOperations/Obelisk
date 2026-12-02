@@ -365,6 +365,8 @@ final class CustomGamesModel {
                  rayTracing: Bool = true,
                  performanceHud: Bool = false,
                  renderPercent: UInt32 = 100,
+                 metalfxSpatial: Bool = false,
+                 metalfxFramegen: Bool = false,
                  environmentVariables: [String: String] = [:]) -> CustomGame {
         let game = CustomGame(
             title: title,
@@ -380,6 +382,8 @@ final class CustomGamesModel {
             rayTracing: rayTracing,
             performanceHud: performanceHud,
             renderPercent: renderPercent,
+            metalfxSpatial: metalfxSpatial,
+            metalfxFramegen: metalfxFramegen,
             environmentVariables: environmentVariables
         ).forgettingProgramSettings()
         games.append(game)
@@ -499,6 +503,8 @@ final class CustomGamesModel {
             rayTracing: game.rayTracing,
             performanceHud: game.performanceHud,
             renderPercent: game.renderPercent,
+            metalfxSpatial: game.metalfxSpatial,
+            metalfxFramegen: game.metalfxFramegen,
             environment: game.environmentVariables
         )
 

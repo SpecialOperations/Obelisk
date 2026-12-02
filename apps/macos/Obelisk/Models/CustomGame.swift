@@ -20,6 +20,8 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
     var rayTracing: Bool
     var performanceHud: Bool
     var renderPercent: UInt32
+    var metalfxSpatial: Bool
+    var metalfxFramegen: Bool
     var environmentVariables: [String: String]
     var dateAdded: Date
     var lastPlayed: Date?
@@ -39,6 +41,8 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
          rayTracing: Bool = true,
          performanceHud: Bool = false,
          renderPercent: UInt32 = 100,
+         metalfxSpatial: Bool = false,
+         metalfxFramegen: Bool = false,
          environmentVariables: [String: String] = [:],
          dateAdded: Date = .now,
          lastPlayed: Date? = nil,
@@ -57,10 +61,36 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         self.rayTracing = rayTracing
         self.performanceHud = performanceHud
         self.renderPercent = renderPercent
+        self.metalfxSpatial = metalfxSpatial
+        self.metalfxFramegen = metalfxFramegen
         self.environmentVariables = environmentVariables
         self.dateAdded = dateAdded
         self.lastPlayed = lastPlayed
         self.playtimeSeconds = playtimeSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        executablePath = try c.decode(String.self, forKey: .executablePath)
+        launchArguments = try c.decodeIfPresent(String.self, forKey: .launchArguments) ?? ""
+        documentPath = try c.decodeIfPresent(String.self, forKey: .documentPath)
+        customCoverPath = try c.decodeIfPresent(String.self, forKey: .customCoverPath)
+        customBannerPath = try c.decodeIfPresent(String.self, forKey: .customBannerPath)
+        winePrefixPath = try c.decodeIfPresent(String.self, forKey: .winePrefixPath)
+        runnerPath = try c.decodeIfPresent(String.self, forKey: .runnerPath)
+        engine = try c.decodeIfPresent(LaunchEngine.self, forKey: .engine) ?? .rosetta
+        graphics = try c.decodeIfPresent(LaunchGraphics.self, forKey: .graphics) ?? .d3dMetal
+        rayTracing = try c.decodeIfPresent(Bool.self, forKey: .rayTracing) ?? true
+        performanceHud = try c.decodeIfPresent(Bool.self, forKey: .performanceHud) ?? false
+        renderPercent = try c.decodeIfPresent(UInt32.self, forKey: .renderPercent) ?? 100
+        metalfxSpatial = try c.decodeIfPresent(Bool.self, forKey: .metalfxSpatial) ?? false
+        metalfxFramegen = try c.decodeIfPresent(Bool.self, forKey: .metalfxFramegen) ?? false
+        environmentVariables = try c.decodeIfPresent([String: String].self, forKey: .environmentVariables) ?? [:]
+        dateAdded = try c.decodeIfPresent(Date.self, forKey: .dateAdded) ?? .now
+        lastPlayed = try c.decodeIfPresent(Date.self, forKey: .lastPlayed)
+        playtimeSeconds = try c.decodeIfPresent(UInt64.self, forKey: .playtimeSeconds) ?? 0
     }
 
     /// Formatted playtime string (e.g. "2 hrs 15 mins" or "35 mins" or "Not played yet").
@@ -116,6 +146,8 @@ struct CustomGame: Identifiable, Codable, Equatable, Sendable {
         game.rayTracing = fresh.rayTracing
         game.performanceHud = fresh.performanceHud
         game.renderPercent = fresh.renderPercent
+        game.metalfxSpatial = fresh.metalfxSpatial
+        game.metalfxFramegen = fresh.metalfxFramegen
         game.environmentVariables = fresh.environmentVariables
         return game
     }

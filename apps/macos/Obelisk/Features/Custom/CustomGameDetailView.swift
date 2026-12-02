@@ -305,12 +305,7 @@ struct CustomGameDetailView: View {
                 ObeliskRow(title: L10n.string("ui.custom.compatibility_section")) {
                     SymbolTile(name: "gearshape.2.fill", colors: TileColors.violet)
                 } detail: {
-                    let engineText = engineLabel(currentGame.engine)
-                    let graphicsText = currentGame.graphics == .d3dMetal ? L10n.string("ui.custom.graphics_d3dmetal") : L10n.string("ui.custom.graphics_dxmt")
-                    let rtText = currentGame.rayTracing ? "RT: On" : "RT: Off"
-                    let hudText = currentGame.performanceHud ? "HUD: On" : "HUD: Off"
-                    let summaryText = "\(engineText) · \(graphicsText) · \(rtText) · \(hudText) · \(currentGame.renderPercent)%"
-                    Text(verbatim: summaryText)
+                    Text(verbatim: compatibilitySummary)
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } accessory: {
@@ -327,6 +322,19 @@ struct CustomGameDetailView: View {
     }
 
     /// A program's Wine prefix and settings. An app has neither: macOS opens it.
+    private var compatibilitySummary: String {
+        let engineText = engineLabel(currentGame.engine)
+        let graphicsText = currentGame.graphics == .d3dMetal ? L10n.string("ui.custom.graphics_d3dmetal") : L10n.string("ui.custom.graphics_dxmt")
+        let rtText = currentGame.rayTracing ? "RT: On" : "RT: Off"
+        let hudText = currentGame.performanceHud ? "HUD: On" : "HUD: Off"
+        var parts = [engineText, graphicsText, rtText, hudText, "\(currentGame.renderPercent)%"]
+        if currentGame.engine != .rosetta && (currentGame.runnerPath?.isEmpty ?? true) {
+            if currentGame.metalfxSpatial { parts.append("MetalFX Spatial") }
+            if currentGame.metalfxFramegen { parts.append("MetalFX FrameGen") }
+        }
+        return parts.joined(separator: " · ")
+    }
+
     @ViewBuilder
     private func wineCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         if !currentGame.isApp {
