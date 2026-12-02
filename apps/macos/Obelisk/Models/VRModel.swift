@@ -5,14 +5,24 @@ import Foundation
 import Observation
 import os
 
+/// Per-eye streaming resolution (supports both square and headset-native panel aspect ratios).
+struct VREyeResolution: Hashable, Identifiable, Sendable {
+    let width: Int
+    let height: Int
+
+    var id: String { "\(width)x\(height)" }
+    var label: String { "\(width) × \(height)" }
+}
+
 /// Quality preset for VR video streaming to a Meta Quest headset.
 enum VRQualityPreset: String, CaseIterable, Identifiable, Sendable {
-    case low, medium, high, ultra, custom
+    case native, low, medium, high, ultra, custom
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
+        case .native: "Native (Headset)"
         case .low: L10n.string("ui.vr.preset.low")
         case .medium: L10n.string("ui.vr.preset.medium")
         case .high: L10n.string("ui.vr.preset.high")
@@ -21,12 +31,13 @@ enum VRQualityPreset: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    var parameters: (eye: Int, fps: Int, mbps: Int, foveation: VRFoveation)? {
+    func parameters(native: VREyeResolution) -> (eye: Int, eyeH: Int, fps: Int, mbps: Int, foveation: VRFoveation)? {
         switch self {
-        case .low: (1024, 72, 60, .off)
-        case .medium: (1440, 90, 100, .off)
-        case .high: (1832, 90, 150, .off)
-        case .ultra: (2048, 90, 200, .off)
+        case .native: (native.width, native.height, 90, 150, .off)
+        case .low: (1024, 1024, 72, 60, .off)
+        case .medium: (1440, 1440, 90, 100, .off)
+        case .high: (1832, 1920, 90, 150, .off)
+        case .ultra: (2048, 2048, 90, 200, .off)
         case .custom: nil
         }
     }
@@ -277,10 +288,10 @@ struct VRTongueCalibration: Codable, Equatable, Sendable {
 private final class VRNetworkBridge: @unchecked Sendable {
     struct Handlers: Sendable {
         let onWakeRequest: @Sendable () -> Void
-        let onSettingsUpdate: @Sendable (Int?, Int?, Int?, String?, String?, String?) -> Void
+        let onSettingsUpdate: @Sendable (Int?, Int?, Int?, Int?, String?, String?, String?) -> Void
         let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?, Int?) -> Void
         let onGameConfigUpdate: @Sendable (Int?) -> Void
-        let onPlayGameWithQuality: @Sendable (String?, Int, Int, Int, String) -> Void
+        let onPlayGameWithQuality: @Sendable (String?, Int, Int?, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
         let onQuitGame: @Sendable () -> Void
         let onQuestPeer: @Sendable (String, String, Bool) -> Void
@@ -455,6 +466,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
                     case "settings":
                         self.handlers.onSettingsUpdate(
                             obj["eye"] as? Int,
+                            obj["eyeH"] as? Int,
                             obj["fps"] as? Int,
                             obj["mbps"] as? Int,
                             obj["codec"] as? String,
@@ -475,7 +487,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
                     case "playgame":
                         if let eye = obj["eye"] as? Int, let fps = obj["fps"] as? Int,
                            let mbps = obj["mbps"] as? Int, let fov = obj["fov"] as? String {
-                            self.handlers.onPlayGameWithQuality(obj["id"] as? String, eye, fps, mbps, fov)
+                            self.handlers.onPlayGameWithQuality(obj["id"] as? String, eye, obj["eyeH"] as? Int, fps, mbps, fov)
                         }
                     case "obelisk_launch":
                         if let id = obj["id"] as? String {
@@ -541,8 +553,42 @@ final class VRModel {
     nonisolated static let expandedTongueModelsURL = URL(string: "https://github.com/SpecialOperations/voile-lkd/releases/download/qpro-tongue-models-v15/qpro-tongue-models-v15-arm64.tar.gz")!
     nonisolated static let expandedTongueModelsSHA256 = "a170835a85a17b1db2b1302a293e457156d5e228eb9173e54bd60b3fa64794a5"
     nonisolated static let expandedTongueModelsSizeBytes: Int64 = 14_455_790
-    static let eyeOptions = [1024, 1280, 1440, 1536, 1832, 2048, 2304, 2560]
+    static let eyeResolutions: [VREyeResolution] = [
+        VREyeResolution(width: 1024, height: 1024),
+        VREyeResolution(width: 1280, height: 1280),
+        VREyeResolution(width: 1440, height: 1440),
+        VREyeResolution(width: 1440, height: 1600),
+        VREyeResolution(width: 1536, height: 1536),
+        VREyeResolution(width: 1800, height: 1920),
+        VREyeResolution(width: 1832, height: 1920),
+        VREyeResolution(width: 2048, height: 2048),
+        VREyeResolution(width: 2064, height: 2208),
+        VREyeResolution(width: 2304, height: 2304),
+        VREyeResolution(width: 2560, height: 2560),
+    ]
+    static let eyeOptions = [1024, 1280, 1440, 1536, 1800, 1832, 2048, 2064, 2304, 2560]
     static let fpsOptions = [72, 80, 90, 120]
+
+    /// Maps a Meta Quest headset model string or Android codename to its native per-eye display resolution.
+    nonisolated static func nativeResolution(forModel raw: String) -> (resolution: VREyeResolution, label: String)? {
+        let lower = raw.lowercased()
+        if lower.contains("quest 3s") || lower.contains("quest_3s") || lower.contains("panther") {
+            return (VREyeResolution(width: 1832, height: 1920), "Quest 3S Native")
+        }
+        if lower.contains("quest 3") || lower.contains("quest_3") || lower.contains("eureka") {
+            return (VREyeResolution(width: 2064, height: 2208), "Quest 3 Native")
+        }
+        if lower.contains("quest pro") || lower.contains("quest_pro") || lower.contains("seacliff") {
+            return (VREyeResolution(width: 1800, height: 1920), "Quest Pro Native")
+        }
+        if lower.contains("quest 2") || lower.contains("quest_2") || lower.contains("hollywood") {
+            return (VREyeResolution(width: 1832, height: 1920), "Quest 2 Native")
+        }
+        if lower.contains("quest") || lower.contains("monterey") {
+            return (VREyeResolution(width: 1440, height: 1600), "Quest Native")
+        }
+        return nil
+    }
     static let playHeightOptions: [Double] = [0.0, 1.60, 1.70, 1.75, 1.80, 1.90]
 
     static func playHeightTitle(_ meters: Double) -> String {
@@ -599,6 +645,7 @@ final class VRModel {
     private(set) var isInstallingMicDriver = false
     private(set) var micDriverError: String?
     private(set) var liveWiFiQuestDevice: VRminHeadsetDevice?
+    private(set) var detectedHeadsetModel: String = ""
     private(set) var latestVRminRelease: VRminReleaseInfo?
     private(set) var vrminUpdatePhase: VRminUpdatePhase = .idle
     private(set) var dismissedVRminTag: String = ""
@@ -631,12 +678,46 @@ final class VRModel {
         return device.transport.usesADB ? adbAvailable : questConnected
     }
 
+    /// Detected Meta Quest headset's native per-eye display resolution (if known).
+    var detectedHeadsetNative: (resolution: VREyeResolution, label: String)? {
+        let model = detectedQuestDevice?.modelName ?? detectedHeadsetModel
+        return Self.nativeResolution(forModel: model)
+    }
+
+    var effectiveNativeResolution: VREyeResolution {
+        detectedHeadsetNative?.resolution ?? VREyeResolution(width: 1832, height: 1920)
+    }
+
+    /// Available per-eye resolutions in the picker, always including the current resolution if non-standard.
+    var availableEyeResolutions: [VREyeResolution] {
+        var list = Self.eyeResolutions
+        let cur = eyeResolution
+        if !list.contains(cur) {
+            list.append(cur)
+            list.sort { ($0.width, $0.height) < ($1.width, $1.height) }
+        }
+        return list
+    }
+
+    func eyeResolutionDisplayLabel(_ res: VREyeResolution) -> String {
+        if let native = detectedHeadsetNative, native.resolution == res {
+            return "\(res.label) (\(native.label))"
+        }
+        return res.label
+    }
+
     var preset: VRQualityPreset {
         didSet {
             defaults.set(preset.rawValue, forKey: Keys.preset)
-            if let p = preset.parameters {
+            if preset == .native {
+                defaults.set(false, forKey: Keys.userChoseEyeResolution)
+            } else if preset != .custom && !applyingPreset {
+                defaults.set(true, forKey: Keys.userChoseEyeResolution)
+            }
+            if let p = preset.parameters(native: effectiveNativeResolution) {
                 applyingPreset = true
                 eye = p.eye
+                eyeH = p.eyeH
                 fps = p.fps
                 mbps = p.mbps
                 foveation = p.foveation
@@ -648,7 +729,40 @@ final class VRModel {
     var eye: Int {
         didSet {
             defaults.set(eye, forKey: Keys.eye)
-            if !applyingPreset { preset = .custom }
+            if !applyingPreset {
+                defaults.set(true, forKey: Keys.userChoseEyeResolution)
+                preset = .custom
+            }
+        }
+    }
+
+    var eyeH: Int {
+        didSet {
+            defaults.set(eyeH, forKey: Keys.eyeH)
+            if !applyingPreset {
+                defaults.set(true, forKey: Keys.userChoseEyeResolution)
+                preset = .custom
+            }
+        }
+    }
+
+    var eyeResolution: VREyeResolution {
+        get { VREyeResolution(width: eye, height: eyeH) }
+        set {
+            let matchesNative = newValue == detectedHeadsetNative?.resolution
+            applyingPreset = true
+            eye = newValue.width
+            eyeH = newValue.height
+            applyingPreset = false
+            defaults.set(!matchesNative, forKey: Keys.userChoseEyeResolution)
+            let matched = VRQualityPreset.allCases.first { p in
+                guard let params = p.parameters(native: effectiveNativeResolution) else { return false }
+                return params.eye == eye && params.eyeH == eyeH && params.fps == fps
+                    && params.mbps == mbps && params.foveation == foveation
+            } ?? .custom
+            applyingPreset = true
+            preset = matched
+            applyingPreset = false
         }
     }
 
@@ -697,10 +811,16 @@ final class VRModel {
         }
     }
 
-    /// Effective per-eye resolution the game will render before MetalFX Spatial upscaling.
-    var scaledEyeResolution: Int {
+    /// Effective per-eye width & height the game renders before MetalFX Spatial upscaling.
+    var scaledEyeWidth: Int {
         max(256, Int((Double(eye) * Double(renderScale) / 100.0 / 8.0).rounded()) * 8)
     }
+
+    var scaledEyeHeight: Int {
+        max(256, Int((Double(eyeH) * Double(renderScale) / 100.0 / 8.0).rounded()) * 8)
+    }
+
+    var scaledEyeResolution: Int { scaledEyeWidth }
 
     var audioRouting: VRAudioRouting {
         didSet { defaults.set(audioRouting.rawValue, forKey: Keys.audioRouting) }
@@ -833,6 +953,9 @@ final class VRModel {
     private enum Keys {
         static let preset = "obelisk.vr.preset"
         static let eye = "obelisk.vr.eye"
+        static let eyeH = "obelisk.vr.eyeH"
+        static let userChoseEyeResolution = "obelisk.vr.userChoseEyeResolution"
+        static let lastDetectedHeadsetModel = "obelisk.vr.lastDetectedHeadsetModel"
         static let fps = "obelisk.vr.fps"
         static let mbps = "obelisk.vr.mbps"
         static let codec = "obelisk.vr.codec"
@@ -863,7 +986,7 @@ final class VRModel {
     }
 
     private var currentSignature: String {
-        "\(eye)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)"
+        "\(eye)x\(eyeH)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)"
     }
 
     var dataDirectory: URL { URL(fileURLWithPath: locations.vrData) }
@@ -871,11 +994,23 @@ final class VRModel {
     init(locations: ObeliskLocations = .live, defaults: UserDefaults = .standard) {
         self.locations = locations
         self.defaults = defaults
-        let savedPreset = VRQualityPreset(rawValue: defaults.string(forKey: Keys.preset) ?? "") ?? .medium
+        let savedModel = defaults.string(forKey: Keys.lastDetectedHeadsetModel) ?? ""
+        detectedHeadsetModel = savedModel
+        let initialNative = Self.nativeResolution(forModel: savedModel)?.resolution ?? VREyeResolution(width: 1832, height: 1920)
+        let userChoseEye = defaults.bool(forKey: Keys.userChoseEyeResolution)
+        let rawPreset = VRQualityPreset(rawValue: defaults.string(forKey: Keys.preset) ?? "")
+        let savedPreset: VRQualityPreset = userChoseEye ? (rawPreset ?? .native) : .native
         preset = savedPreset
-        let defaultParams = savedPreset.parameters ?? (1440, 90, 80, .light)
+        let defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
         let storedEye = defaults.integer(forKey: Keys.eye)
-        eye = storedEye > 0 ? storedEye : defaultParams.eye
+        let storedEyeH = defaults.integer(forKey: Keys.eyeH)
+        if userChoseEye && storedEye > 0 {
+            eye = storedEye
+            eyeH = storedEyeH > 0 ? storedEyeH : storedEye
+        } else {
+            eye = defaultParams.eye
+            eyeH = defaultParams.eyeH
+        }
         let storedFps = defaults.integer(forKey: Keys.fps)
         fps = storedFps > 0 ? storedFps : defaultParams.fps
         let storedMbps = defaults.integer(forKey: Keys.mbps)
@@ -1205,12 +1340,14 @@ final class VRModel {
         env["OBELISK_VR_HOST"] = "1"
         env["QVB_DATA"] = dataDirectory.path
         env["VR_EYE"] = String(eye)
+        env["VR_EYE_H"] = String(eyeH)
         env["VR_FPS"] = String(fps)
         env["VR_MBPS"] = String(mbps)
         let fovEnv = foveation.envValue(centerSuffix: foveationCenterSuffix)
         env["VR_CODEC"] = codec.rawValue
         env["VR_FOV"] = fovEnv
         env["VR_GEN_EYE"] = String(eye)
+        env["VR_GEN_EYE_H"] = String(eyeH)
         env["VR_GEN_FPS"] = String(fps)
         env["VR_GEN_MBPS"] = String(mbps)
         env["VR_GEN_FOV"] = fovEnv
@@ -1379,6 +1516,9 @@ final class VRModel {
             adbAvailable = result.adbFound
             adbQuestDevice = result.device
             usbQuestUnauthorized = result.unauthorized
+            if let dev = result.device {
+                handleDetectedHeadsetModel(dev.modelName)
+            }
             if let ip = result.detectedWiFiIP, !ip.isEmpty {
                 defaults.set(ip, forKey: Keys.lastQuestWiFiIP)
             }
@@ -2134,6 +2274,32 @@ final class VRModel {
         foveation = VRFoveation.from(envValue: envValue)
     }
 
+    /// Records the detected Meta Quest headset model and automatically applies its native per-eye display
+    /// resolution when the user has not explicitly picked a custom override (or has selected the Native preset).
+    private func handleDetectedHeadsetModel(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let pretty = Self.prettyModelName(trimmed)
+        guard let native = Self.nativeResolution(forModel: trimmed) ?? Self.nativeResolution(forModel: pretty) else { return }
+        if detectedHeadsetModel != pretty {
+            detectedHeadsetModel = pretty
+            defaults.set(pretty, forKey: Keys.lastDetectedHeadsetModel)
+        }
+        let userChose = defaults.bool(forKey: Keys.userChoseEyeResolution)
+        guard !userChose || preset == .native else { return }
+        if eye != native.resolution.width || eyeH != native.resolution.height {
+            applyingPreset = true
+            eye = native.resolution.width
+            eyeH = native.resolution.height
+            if !userChose { preset = .native }
+            applyingPreset = false
+            appendLog("[vr] Detected \(pretty) — using native resolution \(native.resolution.label) per eye")
+            if isRunning && !gameStreaming {
+                restartServer()
+            }
+        }
+    }
+
     private func startNetworkBridge() {
         let hostName = (Host.current().localizedName ?? "Mac").replacingOccurrences(of: "\"", with: "")
         let handlers = VRNetworkBridge.Handlers(
@@ -2144,12 +2310,18 @@ final class VRModel {
                     self.startServer()
                 }
             },
-            onSettingsUpdate: { [weak self] eye, fps, mbps, codec, audio, fov in
+            onSettingsUpdate: { [weak self] eye, eyeH, fps, mbps, codec, audio, fov in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.applyingPreset = true
                     if let codec, let c = VRCodec(rawValue: codec) { self.codec = c }
-                    if let eye, (512...2560).contains(eye) { self.eye = eye }
+                    if let eye, (512...2560).contains(eye) {
+                        self.eye = eye
+                        let resolvedH = eyeH.flatMap { (512...2560).contains($0) ? $0 : nil } ?? eye
+                        self.eyeH = resolvedH
+                        let matchesNative = VREyeResolution(width: eye, height: resolvedH) == self.detectedHeadsetNative?.resolution
+                        self.defaults.set(!matchesNative, forKey: Keys.userChoseEyeResolution)
+                    }
                     if let fps, Self.fpsOptions.contains(fps) { self.fps = fps }
                     if let mbps, (10...500).contains(mbps) {
                         if mbps > self.codec.maxBitrateMbps && codec == nil {
@@ -2159,9 +2331,10 @@ final class VRModel {
                     }
                     if let audio, let a = VRAudioRouting(rawValue: audio) { self.audioRouting = a }
                     if let fov { self.updateFoveation(from: fov) }
+                    let native = self.effectiveNativeResolution
                     let matched = VRQualityPreset.allCases.first { p in
-                        guard let params = p.parameters else { return false }
-                        return params.eye == self.eye && params.fps == self.fps
+                        guard let params = p.parameters(native: native) else { return false }
+                        return params.eye == self.eye && params.eyeH == self.eyeH && params.fps == self.fps
                             && params.mbps == self.mbps && params.foveation == self.foveation
                     } ?? .custom
                     self.preset = matched
@@ -2205,13 +2378,16 @@ final class VRModel {
                     }
                 }
             },
-            onPlayGameWithQuality: { [weak self] id, eye, fps, mbps, fov in
+            onPlayGameWithQuality: { [weak self] id, eye, eyeH, fps, mbps, fov in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    self.applyingPreset = true
                     self.eye = eye
+                    self.eyeH = eyeH.flatMap { (512...2560).contains($0) ? $0 : nil } ?? eye
                     self.fps = fps
                     self.mbps = mbps
                     self.updateFoveation(from: fov, ignorePlaceholderWhenOff: true)
+                    self.applyingPreset = false
                     self.pendingLaunchAfterRestart = id
                     self.restartServer()
                 }
@@ -2232,10 +2408,12 @@ final class VRModel {
                     if !isUsb && !ip.isEmpty && !ip.hasPrefix("fe80") {
                         self.defaults.set(ip, forKey: Keys.lastQuestWiFiIP)
                     }
+                    if !deviceName.isEmpty {
+                        self.handleDetectedHeadsetModel(deviceName)
+                    }
                     if self.adbQuestDevice == nil {
                         self.refreshVRminStatus()
                     }
-                    _ = deviceName
                 }
             },
             onQuestHello: { [weak self] ver, code, model in
@@ -2249,6 +2427,7 @@ final class VRModel {
                         installedVersionCode: code > 0 ? code : nil,
                         installedVersionName: ver
                     )
+                    self.handleDetectedHeadsetModel(model)
                     // If a Wi-Fi self-update was in progress and the headset just reconnected on the new version, mark succeeded!
                     if let latest = self.latestVRminRelease,
                        !Self.isNewerVRminVersion(latest.versionName, thanInstalledName: ver, installedCode: code > 0 ? code : nil) {

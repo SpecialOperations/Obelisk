@@ -38,7 +38,8 @@ signal(SIGPIPE, SIG_IGN)
 
 // MARK: - Configuración (se puede cambiar con variables de entorno)
 let env = ProcessInfo.processInfo.environment
-let EYE = Int(env["VR_EYE"] ?? "") ?? 1024          // resolución por ojo (cuadrada)
+let EYE = Int(env["VR_EYE"] ?? "") ?? 1832          // ancho por ojo
+let EYE_H = Int(env["VR_EYE_H"] ?? "") ?? EYE       // alto por ojo (p.ej. 1800×1920 Quest Pro, 2064×2208 Quest 3)
 // Foveated encoding (VR_FOV = "nivel,centro,cx izq,cx der,cy"; nivel 0 = apagado): antes de codificar, el borde de
 // cada ojo se achica y el centro queda igual; el Quest lo vuelve a estirar. Se codifica una imagen más chica:
 // menos demora y más calidad en el centro con los mismos Mbps. El juego dibuja igual (EYE por ojo).
@@ -88,9 +89,9 @@ struct Fovea {
 let FOVEA = Fovea(env["VR_FOV"] ?? "0")
 /// (de a 64 píxeles: los tamaños «redondos» son los que el codificador por hardware acepta siempre)
 func round16(_ v: Double) -> Int { max(256, Int((v / 64).rounded()) * 64) }
-let SW = EYE * 2, SH = EYE                            // lo que dibuja el juego (los dos ojos, lado a lado)
+let SW = EYE * 2, SH = EYE_H                          // lo que dibuja el juego (los dos ojos, lado a lado)
 let W = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(0.5)) * 2 : SW   // lo que se codifica y se manda
-let H = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(FOVEA.cy)) : SH
+let H = FOVEA.on ? round16(Double(EYE_H) * FOVEA.ratio(FOVEA.cy)) : SH
 
 /// Achica el borde de cada ojo (foveated encoding) en la GPU: de la imagen completa (con mipmaps, para que lo
 /// achicado no titile) a la imagen codificada
@@ -627,7 +628,8 @@ let BITRATE = (Int(env["VR_MBPS"] ?? "") ?? 25) * 1_000_000
 /// Códec del video de los juegos: HEVC (H.265, por defecto) o H.264 (VR_CODEC=h264). Si la Mac no puede HEVC, se usa H.264.
 var CODEC_HEVC = (env["VR_CODEC"] ?? "hevc") != "h264"
 /// Los ajustes generales de los juegos (los de «Todos los juegos»). Los que corren ahora (VR_EYE…) pueden ser los de un juego.
-let GEN_EYE = Int(env["VR_GEN_EYE"] ?? "") ?? Int(env["VR_EYE"] ?? "") ?? 1024
+let GEN_EYE = Int(env["VR_GEN_EYE"] ?? "") ?? Int(env["VR_EYE"] ?? "") ?? 1832
+let GEN_EYE_H = Int(env["VR_GEN_EYE_H"] ?? "") ?? Int(env["VR_EYE_H"] ?? "") ?? GEN_EYE
 let GEN_FPS = Int(env["VR_GEN_FPS"] ?? "") ?? Int(env["VR_FPS"] ?? "") ?? 72
 let GEN_MBPS = Int(env["VR_GEN_MBPS"] ?? "") ?? Int(env["VR_MBPS"] ?? "") ?? 25
 let GEN_FOV = env["VR_GEN_FOV"] ?? env["VR_FOV"] ?? "0"
@@ -1205,7 +1207,7 @@ enum QuestModel {
 final class GameProfiles {
     static let shared = GameProfiles()
     struct P: Codable { var scale: Double?; var auto: Bool?; var fovk: Double?; var index: Bool?; var vive: Bool?
-                        var eye: Int?; var fps: Int?; var mbps: Int?; var fov: String? }   // (calidad propia del juego)
+                        var eye: Int?; var eyeH: Int?; var fps: Int?; var mbps: Int?; var fov: String? }   // (calidad propia del juego)
     private let lock = NSLock()
     private var data: [String: P] = [:]
     private let file = URL(fileURLWithPath: "perfiles_juegos.json")
@@ -1252,14 +1254,15 @@ final class GameProfiles {
     func configLine(fps: Int, hello: Bool) -> String {
         let e = effective(current)
         let eye = max(256, Int((Double(EYE) * e.scale * e.fovk / 8).rounded()) * 8)
+        let eyeH = max(256, Int((Double(EYE_H) * e.scale * e.fovk / 8).rounded()) * 8)
         let native = QuestModel.nativeEye.map { ",\"nw\":\($0.w),\"nh\":\($0.h)" } ?? ""
         // «vg»: Modo Centinela (el runtime adelanta las poses al momento en que se ve el cuadro: no hay reproyección)
-        return "{\"type\":\"config\",\"eye\":\(eye),\"fps\":\(fps),\"fovk\":\(String(format: "%.3f", e.fovk)),\"index\":\(e.index ? 1 : 0),\"vive\":\(e.vive ? 1 : 0),\"vg\":\(Vigia.shared.on ? 1 : 0)\(native),\"ctl\":\"\(QuestModel.controllers)\"\(FileManager.default.fileExists(atPath: "steamvr_resolucion") ? ",\"sres\":1" : "")\(hello ? ",\"pv\":1" : "")}"
+        return "{\"type\":\"config\",\"eye\":\(eye),\"eyeH\":\(eyeH),\"fps\":\(fps),\"fovk\":\(String(format: "%.3f", e.fovk)),\"index\":\(e.index ? 1 : 0),\"vive\":\(e.vive ? 1 : 0),\"vg\":\(Vigia.shared.on ? 1 : 0)\(native),\"ctl\":\"\(QuestModel.controllers)\"\(FileManager.default.fileExists(atPath: "steamvr_resolucion") ? ",\"sres\":1" : "")\(hello ? ",\"pv\":1" : "")}"
     }
     /// Desde el Quest: cambiar lo de un juego ("game": el abierto; "key:<carpeta>": cualquiera) o lo de todos ("all"),
     /// o volver a lo de todos
     func apply(scope: String, scale: Double?, auto: Bool?, fovk: Double?, index: Bool?, vive: Bool? = nil, reset: Bool,
-               eye: Int? = nil, fps: Int? = nil, mbps: Int? = nil, fov: String? = nil) {
+               eye: Int? = nil, eyeH: Int? = nil, fps: Int? = nil, mbps: Int? = nil, fov: String? = nil) {
         lock.lock()
         reload()
         let key = scope == "game" ? current : scope.hasPrefix("key:") ? String(scope.dropFirst(4)) : ""
@@ -1273,8 +1276,11 @@ final class GameProfiles {
             if let v = index { p.index = v }
             if let v = vive { p.vive = v }
             if !key.isEmpty {   // (la calidad de «todos» es la general de VRmin Host, no va acá)
-                if eye == 0 { p.eye = nil; p.fps = nil; p.mbps = nil; p.fov = nil }   // («Como todos los juegos»: su calidad vuelve a la general)
-                if let v = eye, (512...2560).contains(v) { p.eye = v }
+                if eye == 0 { p.eye = nil; p.eyeH = nil; p.fps = nil; p.mbps = nil; p.fov = nil }   // («Como todos los juegos»: su calidad vuelve a la general)
+                if let v = eye, (512...2560).contains(v) {
+                    p.eye = v
+                    p.eyeH = (eyeH.flatMap { (512...2560).contains($0) ? $0 : nil }) ?? v
+                }
                 if let v = fps, [72, 80, 90, 120].contains(v) { p.fps = v }
                 if let v = mbps, (10...500).contains(v) { p.mbps = v }
                 if let v = fov, v.count < 80 { p.fov = v }
@@ -1297,7 +1303,7 @@ final class GameProfiles {
             var g: [String: Any] = [:]
             if let v = p.scale { g["scale"] = v }; if let v = p.auto { g["auto"] = v }
             if let v = p.fovk { g["fovk"] = v }; if let v = p.index { g["index"] = v }; if let v = p.vive { g["vive"] = v }
-            if let v = p.eye { g["eye"] = v }; if let v = p.fps { g["fps"] = v }; if let v = p.mbps { g["mbps"] = v }; if let v = p.fov { g["fov"] = v }
+            if let v = p.eye { g["eye"] = v }; if let v = p.eyeH { g["eyeH"] = v }; if let v = p.fps { g["fps"] = v }; if let v = p.mbps { g["mbps"] = v }; if let v = p.fov { g["fov"] = v }
             own[k] = g
         }
         lock.unlock()
@@ -1311,12 +1317,12 @@ final class GameProfiles {
     }
     func end() { lock.lock(); current = ""; activeK = 1; lock.unlock() }
     /// La calidad que quiere un juego (la suya o la general) y si es distinta de la que corre ahora
-    func quality(for key: String) -> (eye: Int, fps: Int, mbps: Int, fov: String, differs: Bool) {
+    func quality(for key: String) -> (eye: Int, eyeH: Int, fps: Int, mbps: Int, fov: String, differs: Bool) {
         lock.lock(); reload(); let p = key.isEmpty ? P() : (data[key] ?? P()); lock.unlock()
-        let eye = p.eye ?? GEN_EYE, fps = p.fps ?? GEN_FPS, mbps = p.mbps ?? GEN_MBPS, fov = p.fov ?? GEN_FOV
+        let eye = p.eye ?? GEN_EYE, eyeH = p.eyeH ?? (p.eye ?? GEN_EYE_H), fps = p.fps ?? GEN_FPS, mbps = p.mbps ?? GEN_MBPS, fov = p.fov ?? GEN_FOV
         let fv = Fovea(fov)   // (solo nivel y tamaño: el centro se ajusta solo)
-        let differs = eye != EYE || fps != FPS || mbps * 1_000_000 != BITRATE || fv.level != FOVEA.level || (fv.on && fv.size != FOVEA.size)
-        return (eye, fps, mbps, fov, differs)
+        let differs = eye != EYE || eyeH != EYE_H || fps != FPS || mbps * 1_000_000 != BITRATE || fv.level != FOVEA.level || (fv.on && fv.size != FOVEA.size)
+        return (eye, eyeH, fps, mbps, fov, differs)
     }
     /// Escala automática: cada 20 s mira si el juego llega a los cuadros por segundo del visor. Si no llega, baja la escala
     /// un 5 %; si sobra (el juego tarda menos del 70 % del tiempo de un cuadro), la sube. Queda para la próxima vez.
@@ -3282,8 +3288,8 @@ final class Lobby {
                                   "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
                                   "launching": launchingInfo(gameActive) ?? NSNull(), "game": gameActive, "gameName": gameName, "macModel": macModel, "macChip": macChip, "busy": b, "status": st, "desk": desktopOn, "deskErr": err,
                                   "depth3d": depth3D.enabled, "depthStatus": depth3D.statusText,
-                                  "cfg": ["eye": GEN_EYE, "fps": GEN_FPS, "mbps": GEN_MBPS, "audioMac": env["VR_AUDIO_MAC"] == "1", "fov": GEN_FOV,   // (los generales)
-                                          "codec": env["VR_CODEC"] ?? "hevc", "run": "\(EYE) · \(FPS) Hz · \(BITRATE / 1_000_000) Mbps",
+                                  "cfg": ["eye": GEN_EYE, "eyeH": GEN_EYE_H, "fps": GEN_FPS, "mbps": GEN_MBPS, "audioMac": env["VR_AUDIO_MAC"] == "1", "fov": GEN_FOV,   // (los generales)
+                                          "codec": env["VR_CODEC"] ?? "hevc", "run": "\(EYE == EYE_H ? "\(EYE)" : "\(EYE)×\(EYE_H)") · \(FPS) Hz · \(BITRATE / 1_000_000) Mbps",
                                           "audio": env["VR_AUDIO"] == "0" ? "mac" : env["VR_AUDIO_MAC"] == "1" ? "both" : "quest",
                                           "deskMaxW": DESK_MAX_W, "deskFps": DESK_FPS, "deskMbps": DESK_MBPS,
                                           "deskAudio": DESK_AUDIO == 1 ? "quest" : DESK_AUDIO == 2 ? "both" : "mac"] as [String: Any],
@@ -3554,6 +3560,7 @@ final class Lobby {
             // Juegos VR: se aplican reiniciando el servidor, eso lo hace la app de la Mac
             var o: [String: Any] = ["qvb": "settings"]
             if let v = m.eye { o["eye"] = v }
+            if let v = m.eyeH { o["eyeH"] = v }
             if let v = m.fps { o["fps"] = v }
             if let v = m.mbps { o["mbps"] = v }
             if let v = m.audioMac { o["audioMac"] = v }
@@ -3790,7 +3797,7 @@ final class Lobby {
             let q = GameProfiles.shared.quality(for: g.dir)
             if g.vr && q.differs {
                 setStatus(tr("Cambiando la calidad para \(g.name)… (se corta unos segundos)", "Switching quality for \(g.name)… (a few seconds' cut)"))
-                toHost(["qvb": "playgame", "id": g.id, "name": g.name, "eye": q.eye, "fps": q.fps, "mbps": q.mbps, "fov": q.fov])
+                toHost(["qvb": "playgame", "id": g.id, "name": g.name, "eye": q.eye, "eyeH": q.eyeH, "fps": q.fps, "mbps": q.mbps, "fov": q.fov])
                 lock.lock(); busy = false; lock.unlock()
                 return
             }
@@ -3826,7 +3833,7 @@ final class Lobby {
             let q = GameProfiles.shared.quality(for: g.dir)
             if g.vr && q.differs {
                 setStatus(tr("Cambiando la calidad para \(g.name)… (se corta unos segundos)", "Switching quality for \(g.name)… (a few seconds' cut)"))
-                toHost(["qvb": "playgame", "id": g.id, "name": g.name, "eye": q.eye, "fps": q.fps, "mbps": q.mbps, "fov": q.fov])
+                toHost(["qvb": "playgame", "id": g.id, "name": g.name, "eye": q.eye, "eyeH": q.eyeH, "fps": q.fps, "mbps": q.mbps, "fov": q.fov])
                 lock.lock(); busy = false; lock.unlock()   // (launchingQ sigue: la app de la Mac lo abre)
                 print("[sala] \(g.name) usa otra calidad (\(q.eye) · \(q.fps) Hz · \(q.mbps) Mbps): la app de la Mac reinicia y lo abre")
                 return
@@ -4801,7 +4808,7 @@ struct InMsg: Decodable {
     // Ventana 2D del Quest
     let mode: String?; let game: String?; let on: Bool?; let u: Float?; let v: Float?; let down: Bool?; let scroll: Float?
     let w: Int?; let h: Int?
-    let eye: Int?; let fps: Int?; let mbps: Int?; let maxw: Int?; let audioMac: Bool?; let audio: String?
+    let eye: Int?; let eyeH: Int?; let fps: Int?; let mbps: Int?; let maxw: Int?; let audioMac: Bool?; let audio: String?
     let fov: String?   // foveated encoding: "nivel,centro,cx izq,cx der,cy"
     let codec: String?   // "hevc" o "h264"
     // Ajustes avanzados de los juegos
@@ -6750,7 +6757,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     } else if m.type == "gamecfg" {   // Ajustes › Avanzado (desde el Quest)
         let scope = m.scope ?? "all"
         GameProfiles.shared.apply(scope: scope, scale: m.scale, auto: m.auto, fovk: m.fovk, index: m.index, vive: m.vive, reset: m.reset ?? false,
-                                  eye: m.eye, fps: m.fps, mbps: m.mbps, fov: m.fov)
+                                  eye: m.eye, eyeH: m.eyeH, fps: m.fps, mbps: m.mbps, fov: m.fov)
         if scope == "all", let sc = m.scale {
             toHost(["qvb": "gamecfg", "scale": Int((sc * 100.0).rounded())])
         }
@@ -6758,7 +6765,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         let cur = GameProfiles.shared.current
         if m.scope == "game" && !cur.isEmpty && (m.eye != nil || m.fps != nil || m.mbps != nil || m.fov != nil || m.reset == true) {
             let q = GameProfiles.shared.quality(for: cur)
-            if q.differs { toHost(["qvb": "playgame", "name": cur, "eye": q.eye, "fps": q.fps, "mbps": q.mbps, "fov": q.fov]) }
+            if q.differs { toHost(["qvb": "playgame", "name": cur, "eye": q.eye, "eyeH": q.eyeH, "fps": q.fps, "mbps": q.mbps, "fov": q.fov]) }
         }
     } else if m.type == "pref" {
         var o: [String: Any] = ["qvb": "pref"]

@@ -499,16 +499,20 @@ struct VRView: View {
                 ObeliskRow(title: L10n.string("ui.vr.streaming.resolution")) {
                     SymbolTile(name: "viewfinder", colors: TileColors.blue)
                 } detail: {
-                    Text(L10n.string("ui.vr.streaming.resolution_detail"))
+                    if let native = vr.detectedHeadsetNative {
+                        Text("Automatically defaults to your headset's native display (\(native.label): \(native.resolution.label)). Use Render Scale below to adjust GPU load with MetalFX upscaling.")
+                    } else {
+                        Text(L10n.string("ui.vr.streaming.resolution_detail"))
+                    }
                 } accessory: {
                     GlassMenuPicker(
                         title: L10n.string("ui.vr.streaming.resolution"),
-                        value: L10n.string("ui.vr.format.resolution", vr.eye, vr.eye),
-                        selection: Binding(get: { vr.eye }, set: { vr.eye = $0 }),
+                        value: vr.eyeResolutionDisplayLabel(vr.eyeResolution),
+                        selection: Binding(get: { vr.eyeResolution }, set: { vr.eyeResolution = $0 }),
                         identifier: "vr-eye"
                     ) {
-                        ForEach(VRModel.eyeOptions, id: \.self) { size in
-                            Text(L10n.string("ui.vr.format.resolution", size, size)).tag(size)
+                        ForEach(vr.availableEyeResolutions) { res in
+                            Text(vr.eyeResolutionDisplayLabel(res)).tag(res)
                         }
                     }
                 }
@@ -521,10 +525,10 @@ struct VRView: View {
                     Text(L10n.string(
                         "ui.vr.streaming.render_scale_detail",
                         vr.renderScale,
-                        vr.scaledEyeResolution,
-                        vr.scaledEyeResolution,
+                        vr.scaledEyeWidth,
+                        vr.scaledEyeHeight,
                         vr.eye,
-                        vr.eye
+                        vr.eyeH
                     ))
                 } accessory: {
                     HStack(spacing: 10) {

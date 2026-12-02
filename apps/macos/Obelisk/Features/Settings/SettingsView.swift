@@ -32,6 +32,32 @@ struct SettingsView: View {
                         ObeliskCardDivider()
                         support
                     }
+                    GamePageSection(title: L10n.string("ui.settings.updates")) {
+                        ObeliskCard {
+                            version
+                            ObeliskCardDivider()
+                            installUpdates
+                            ObeliskCardDivider()
+                            autoUpdateVRmin
+                            ObeliskCardDivider()
+                            rootedVRminWiFiInstall
+                            ObeliskCardDivider()
+                            betaReleases
+                            switch model.updates.returnStanding {
+                            case .ready(let release):
+                                ObeliskCardDivider()
+                                releaseReturn(release.displayVersion)
+                                    .transition(.opacity)
+                            case .unreachable(let release):
+                                ObeliskCardDivider()
+                                releaseUnreachable(release)
+                                    .transition(.opacity)
+                            case nil:
+                                EmptyView()
+                            }
+                        }
+                        .animation(.easeInOut(duration: 0.2), value: model.updates.returnStanding)
+                    }
                     GamePageSection(title: L10n.string("ui.settings.appearance")) {
                         ObeliskCard {
                             AppearancePicker(selection: $model.appearance)
@@ -78,32 +104,6 @@ struct SettingsView: View {
                                 }
                             }
                         }
-                    }
-                    GamePageSection(title: L10n.string("ui.settings.updates")) {
-                        ObeliskCard {
-                            installUpdates
-                            ObeliskCardDivider()
-                            autoUpdateVRmin
-                            ObeliskCardDivider()
-                            rootedVRminWiFiInstall
-                            ObeliskCardDivider()
-                            betaReleases
-                            switch model.updates.returnStanding {
-                            case .ready(let release):
-                                ObeliskCardDivider()
-                                releaseReturn(release.displayVersion)
-                                    .transition(.opacity)
-                            case .unreachable(let release):
-                                ObeliskCardDivider()
-                                releaseUnreachable(release)
-                                    .transition(.opacity)
-                            case nil:
-                                EmptyView()
-                            }
-                            ObeliskCardDivider()
-                            version
-                        }
-                        .animation(.easeInOut(duration: 0.2), value: model.updates.returnStanding)
                     }
                     GamePageSection(title: L10n.string("ui.settings.help")) {
                         ObeliskCard {
