@@ -21,13 +21,15 @@ struct HomeView: View {
 
     /// An account's game whose page Home opened.
     private enum OpenGame {
-        case steam(SteamModel, SteamGame), epic(EpicModel, EpicGame), gog(GogModel, GogGame), custom(CustomGame)
+        case steam(SteamModel, SteamGame), epic(EpicModel, EpicGame), gog(GogModel, GogGame)
+        case xbox(XboxModel, XboxGame), custom(CustomGame)
 
         var title: String {
             switch self {
             case let .steam(_, game): game.name
             case let .epic(_, game): game.title
             case let .gog(_, game): game.title
+            case let .xbox(_, game): game.title
             case let .custom(game): game.title
             }
         }
@@ -37,6 +39,7 @@ struct HomeView: View {
             case let .steam(account, _): account.slot
             case let .epic(account, _): account.slot
             case let .gog(account, _): account.slot
+            case let .xbox(account, _): account.slot
             case .custom: AccountSlot(.custom)
             }
         }
@@ -52,6 +55,7 @@ struct HomeView: View {
         case .steam: return model.steam[id.slot].flatMap { account in opened(account.selectedGame).map { .steam(account, $0) } }
         case .epic: return model.epic[id.slot].flatMap { account in opened(account.selectedGame).map { .epic(account, $0) } }
         case .gog: return model.gog[id.slot].flatMap { account in opened(account.selectedGame).map { .gog(account, $0) } }
+        case .xbox: return model.xbox[id.slot].flatMap { account in opened(account.selectedGame).map { .xbox(account, $0) } }
         case .custom: return model.custom.games.first(where: { $0.id == id.game }).map(OpenGame.custom)
         default: return nil
         }
@@ -72,6 +76,7 @@ struct HomeView: View {
         .errorAlert(L10n.string("ui.store.steam"), message: errorMessage(of: .steam))
         .errorAlert(L10n.string("ui.store.epic"), message: errorMessage(of: .epic))
         .errorAlert(L10n.string("ui.store.gog"), message: errorMessage(of: .gog))
+        .errorAlert(L10n.string("ui.store.xbox"), message: errorMessage(of: .xbox))
         // Home plays and opens games added by hand too.
         .customGamePresentations(model.custom)
     }
@@ -125,6 +130,11 @@ struct HomeView: View {
         case let .gog(account, game):
             GogGameDetailView(model: account, game: game, context: GamePageContext(
                 heroArtwork: GogView.heroArtwork(game), cover: GogView.cover(game)
+            ))
+            .id(game.id)
+        case let .xbox(account, game):
+            XboxGameDetailView(model: account, game: game, context: GamePageContext(
+                heroArtwork: XboxView.heroArtwork(game), cover: XboxView.cover(game)
             ))
             .id(game.id)
         case let .custom(game):
@@ -227,7 +237,7 @@ private struct HomePage: View {
         [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 16, alignment: .top)]
     }
 
-    /// Whether the library tiles fit in one row.
+    /// Whether the library tiles have room for three to a row.
     private static func tilesInOneRow(width: CGFloat) -> Bool {
         width >= 3 * 280 + 2 * 16
     }
@@ -263,7 +273,11 @@ private struct HomePage: View {
             AccountHome(slot: account.slot, library: account.homeLibrary(
                 cover: GogView.cover, heroArtwork: GogView.heroArtwork, heroLogo: GogView.heroLogo))
         }
-        return steam + epic + gog
+        let xbox = model.xbox.accounts.map { account in
+            AccountHome(slot: account.slot, library: account.homeLibrary(
+                cover: XboxView.cover, heroArtwork: XboxView.heroArtwork, heroLogo: XboxView.heroLogo))
+        }
+        return steam + epic + gog + xbox
     }
 
     /// What every library finds for `query`, by name.
@@ -280,8 +294,12 @@ private struct HomePage: View {
             account.homeResults(matching: query, cover: GogView.cover, heroArtwork: GogView.heroArtwork,
                                 heroLogo: GogView.heroLogo)
         }
+        let xbox = model.xbox.accounts.map { account in
+            account.homeResults(matching: query, cover: XboxView.cover, heroArtwork: XboxView.heroArtwork,
+                                heroLogo: XboxView.heroLogo)
+        }
         let custom = [model.custom.homeResults(matching: query)]
-        return LibraryOrder.merge(steam + epic + gog + custom, title: \.title, rank: { _ in nil }).oncePerStorefront
+        return LibraryOrder.merge(steam + epic + gog + xbox + custom, title: \.title, rank: { _ in nil }).oncePerStorefront
     }
 
     var body: some View {
@@ -452,7 +470,7 @@ private struct HomePage: View {
 }
 
 /// Home while no storefront is signed in: a sign-in page whose cards lead to
-/// each storefront's own sign-in, Steam and Epic side by side over GOG.
+/// each storefront's own sign-in, two to a row.
 private struct HomeSignIn: View {
     @Bindable var model: AppModel
 

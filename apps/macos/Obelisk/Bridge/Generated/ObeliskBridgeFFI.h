@@ -517,7 +517,7 @@ void uniffi_obelisk_bridge_fn_method_accountinstallations_discard(uint64_t ptr, 
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_ACCOUNTINSTALLATIONS_INSTALL
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_ACCOUNTINSTALLATIONS_INSTALL
-void uniffi_obelisk_bridge_fn_method_accountinstallations_install(uint64_t ptr, RustBuffer offer, RustBuffer build, RustCallStatus *_Nonnull out_status
+void uniffi_obelisk_bridge_fn_method_accountinstallations_install(uint64_t ptr, RustBuffer offer, RustBuffer build, RustBuffer version, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_ACCOUNTINSTALLATIONS_JOIN
@@ -630,6 +630,11 @@ void uniffi_obelisk_bridge_fn_method_librarycache_record_launch(uint64_t ptr, Ru
 RustBuffer uniffi_obelisk_bridge_fn_method_librarycache_steam_library(uint64_t ptr, uint64_t steam_id, RustBuffer language, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_LIBRARYCACHE_XBOX_LIBRARY
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_LIBRARYCACHE_XBOX_LIBRARY
+RustBuffer uniffi_obelisk_bridge_fn_method_librarycache_xbox_library(uint64_t ptr, RustBuffer xuid, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CLONE_STEAMLOGIN
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CLONE_STEAMLOGIN
 uint64_t uniffi_obelisk_bridge_fn_clone_steamlogin(uint64_t handle, RustCallStatus *_Nonnull out_status
@@ -739,6 +744,11 @@ void uniffi_obelisk_bridge_fn_method_steamsession_reconnect(uint64_t ptr, RustCa
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_STEAMSESSION_SHUTDOWN
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_STEAMSESSION_SHUTDOWN
 void uniffi_obelisk_bridge_fn_method_steamsession_shutdown(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_STEAMSESSION_VERSIONS
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_STEAMSESSION_VERSIONS
+uint64_t uniffi_obelisk_bridge_fn_method_steamsession_versions(uint64_t ptr, uint32_t app_id, RustBuffer language, RustBuffer platform
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_STEAMSESSION_WEB_COOKIES
@@ -877,9 +887,14 @@ uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_disconnect(uint64_t p
 uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_game_details(uint64_t ptr, RustBuffer offer, RustBuffer language
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_GAME_VERSIONS
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_GAME_VERSIONS
+uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_game_versions(uint64_t ptr, RustBuffer offer, RustBuffer platform
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_GAMES
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_GAMES
-uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_games(uint64_t ptr
+uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_games(uint64_t ptr, RustBuffer language
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_NEXT_CREDENTIALS_REVISION
@@ -930,6 +945,46 @@ void uniffi_obelisk_bridge_fn_method_webaccountsession_stop_friends(uint64_t ptr
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_WEB_SIGN_IN_URL
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_WEBACCOUNTSESSION_WEB_SIGN_IN_URL
 uint64_t uniffi_obelisk_bridge_fn_method_webaccountsession_web_sign_in_url(uint64_t ptr, RustBuffer redirect_url
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CLONE_XBOXSIGNIN
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CLONE_XBOXSIGNIN
+uint64_t uniffi_obelisk_bridge_fn_clone_xboxsignin(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FREE_XBOXSIGNIN
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FREE_XBOXSIGNIN
+void uniffi_obelisk_bridge_fn_free_xboxsignin(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CONSTRUCTOR_XBOXSIGNIN_BEGIN
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_CONSTRUCTOR_XBOXSIGNIN_BEGIN
+uint64_t uniffi_obelisk_bridge_fn_constructor_xboxsignin_begin(RustBuffer language, RustBuffer device
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_DEVICE
+RustBuffer uniffi_obelisk_bridge_fn_method_xboxsignin_device(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_LOADED
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_LOADED
+RustBuffer uniffi_obelisk_bridge_fn_method_xboxsignin_loaded(uint64_t ptr, RustBuffer url, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_PAGE
+RustBuffer uniffi_obelisk_bridge_fn_method_xboxsignin_page(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_POSTED
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_POSTED
+uint64_t uniffi_obelisk_bridge_fn_method_xboxsignin_posted(uint64_t ptr, RustBuffer origin, RustBuffer message
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_USER_AGENT
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_METHOD_XBOXSIGNIN_USER_AGENT
+RustBuffer uniffi_obelisk_bridge_fn_method_xboxsignin_user_agent(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FUNC_DOWNLOAD_DEFAULT_WINE_ENGINE
@@ -1027,6 +1082,11 @@ int8_t uniffi_obelisk_bridge_fn_func_gog_is_login_redirect(RustBuffer url, RustC
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FUNC_GOG_LOGIN_URL
 RustBuffer uniffi_obelisk_bridge_fn_func_gog_login_url(RustCallStatus *_Nonnull out_status
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FUNC_SET_DISPLAY_REFRESH_RATE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FUNC_SET_DISPLAY_REFRESH_RATE
+void uniffi_obelisk_bridge_fn_func_set_display_refresh_rate(uint32_t hertz, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_FN_FUNC_END_ORPHANED_WINDOWS_GAMES
@@ -1488,6 +1548,12 @@ uint16_t uniffi_obelisk_bridge_checksum_func_gog_login_url(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_FUNC_SET_DISPLAY_REFRESH_RATE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_FUNC_SET_DISPLAY_REFRESH_RATE
+uint16_t uniffi_obelisk_bridge_checksum_func_set_display_refresh_rate(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_FUNC_END_ORPHANED_WINDOWS_GAMES
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_FUNC_END_ORPHANED_WINDOWS_GAMES
 uint16_t uniffi_obelisk_bridge_checksum_func_end_orphaned_windows_games(void
@@ -1920,6 +1986,12 @@ uint16_t uniffi_obelisk_bridge_checksum_method_librarycache_steam_library(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_LIBRARYCACHE_XBOX_LIBRARY
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_LIBRARYCACHE_XBOX_LIBRARY
+uint16_t uniffi_obelisk_bridge_checksum_method_librarycache_xbox_library(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMLOGIN_CHALLENGE
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMLOGIN_CHALLENGE
 uint16_t uniffi_obelisk_bridge_checksum_method_steamlogin_challenge(void
@@ -2007,6 +2079,12 @@ uint16_t uniffi_obelisk_bridge_checksum_method_steamsession_reconnect(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMSESSION_SHUTDOWN
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMSESSION_SHUTDOWN
 uint16_t uniffi_obelisk_bridge_checksum_method_steamsession_shutdown(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMSESSION_VERSIONS
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_STEAMSESSION_VERSIONS
+uint16_t uniffi_obelisk_bridge_checksum_method_steamsession_versions(void
     
 );
 #endif
@@ -2130,6 +2208,12 @@ uint16_t uniffi_obelisk_bridge_checksum_method_webaccountsession_game_details(vo
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_GAME_VERSIONS
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_GAME_VERSIONS
+uint16_t uniffi_obelisk_bridge_checksum_method_webaccountsession_game_versions(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_GAMES
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_GAMES
 uint16_t uniffi_obelisk_bridge_checksum_method_webaccountsession_games(void
@@ -2193,6 +2277,36 @@ uint16_t uniffi_obelisk_bridge_checksum_method_webaccountsession_stop_friends(vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_WEB_SIGN_IN_URL
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_WEBACCOUNTSESSION_WEB_SIGN_IN_URL
 uint16_t uniffi_obelisk_bridge_checksum_method_webaccountsession_web_sign_in_url(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_DEVICE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_DEVICE
+uint16_t uniffi_obelisk_bridge_checksum_method_xboxsignin_device(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_LOADED
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_LOADED
+uint16_t uniffi_obelisk_bridge_checksum_method_xboxsignin_loaded(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_PAGE
+uint16_t uniffi_obelisk_bridge_checksum_method_xboxsignin_page(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_POSTED
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_POSTED
+uint16_t uniffi_obelisk_bridge_checksum_method_xboxsignin_posted(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_USER_AGENT
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_METHOD_XBOXSIGNIN_USER_AGENT
+uint16_t uniffi_obelisk_bridge_checksum_method_xboxsignin_user_agent(void
     
 );
 #endif
@@ -2265,6 +2379,12 @@ uint16_t uniffi_obelisk_bridge_checksum_constructor_webaccountsession_restore(vo
 #ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_CONSTRUCTOR_WEBACCOUNTSESSION_SIGN_IN
 #define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_CONSTRUCTOR_WEBACCOUNTSESSION_SIGN_IN
 uint16_t uniffi_obelisk_bridge_checksum_constructor_webaccountsession_sign_in(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_CONSTRUCTOR_XBOXSIGNIN_BEGIN
+#define UNIFFI_FFIDEF_UNIFFI_OBELISK_BRIDGE_CHECKSUM_CONSTRUCTOR_XBOXSIGNIN_BEGIN
+uint16_t uniffi_obelisk_bridge_checksum_constructor_xboxsignin_begin(void
     
 );
 #endif

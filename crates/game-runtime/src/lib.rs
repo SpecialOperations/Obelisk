@@ -31,6 +31,7 @@ pub mod valve;
 pub mod voile;
 pub mod vr;
 pub mod wine;
+pub mod xbox;
 pub use locations::Locations;
 use std::time::Duration;
 

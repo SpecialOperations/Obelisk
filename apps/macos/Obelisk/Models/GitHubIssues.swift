@@ -62,6 +62,7 @@ enum GitHubIssues {
         case "steam": "Steam"
         case "epic": "Epic Games"
         case "gog": "GOG"
+        case "xbox": "Xbox"
         default: store
         }
     }

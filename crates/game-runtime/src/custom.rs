@@ -213,6 +213,7 @@ pub fn launch_custom(
                     options: GraphicsOptions {
                         ray_tracing: config.ray_tracing,
                     },
+                    compatibility: false,
                     executable: None,
                     bootstrapper: None,
                     profile_arguments: Vec::new(),
@@ -228,7 +229,11 @@ pub fn launch_custom(
                     metalfx_spatial: config.metalfx_spatial,
                     metalfx_framegen: config.metalfx_framegen,
                     voice_processing: false,
+                    low_latency: false,
+                    emulate_modes: false,
+                    scroll_percent: launch_settings::NORMAL_SCROLL_PERCENT,
                     game_mode: true,
+                    frame_cap: None,
                     locale: None,
                     vr_mode: VrMode::Off,
                     vr_headless: false,
@@ -265,6 +270,7 @@ pub fn launch_custom(
                 &wine_game,
                 &launch_target,
                 host_env,
+                None,
             )
             .map_err(map_launch_error)?;
 

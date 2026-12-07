@@ -986,6 +986,13 @@ final class SteamModel {
         }
     }
 
+    /// The branches of `game`'s `platform` build the account may install,
+    /// `public` first, with the depots of the account's language.
+    func versions(of game: SteamGame, platform: GamePlatform) async throws -> [OfferedVersion] {
+        guard let session else { throw SteamError.Failure(reason: "backend.steam.runtime.invalidSession") }
+        return try await session.versions(appId: game.appId, language: language, platform: platform)
+    }
+
     /// The library downloads a game without opening its page: Steam picks the
     /// build the account can install, the native one first, as the Transfer
     /// starts. It needs the session's CM connection to.
@@ -1061,8 +1068,17 @@ final class SteamModel {
             return L10n.string("backend.steam.friends.authenticationRequired")
         }
         if case SteamError.Cancelled = error { return L10n.string("backend.steam.content.cancelled") }
-        if case let SteamError.Failure(reason) = error { return L10n.message(reason) }
+        if case let SteamError.Failure(reason) = error {
+            let message = L10n.message(reason)
+            return didNotAnswer(reason) ? NetworkPath.blocked(message) : message
+        }
         return error.localizedDescription
+    }
+
+    /// Whether `reason` says a Steam service did not answer.
+    static func didNotAnswer(_ reason: String) -> Bool {
+        ["backend.steam.auth.network", "backend.steam.cm.timeout", "backend.steam.cm.directory"]
+            .contains(LocalizedStrings.key(of: reason))
     }
 }
 

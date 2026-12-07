@@ -1,7 +1,7 @@
 import Foundation
 
 enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
-    case home, steam, epic, gog, custom, vr, settings
+    case home, steam, epic, gog, xbox, custom, vr, settings
 
     var id: String { rawValue }
 
@@ -11,6 +11,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .steam: L10n.string("model.section.steam.title")
         case .epic: L10n.string("model.section.epic.title")
         case .gog: L10n.string("model.section.gog.title")
+        case .xbox: L10n.string("model.section.xbox.title")
         case .custom: L10n.string("model.section.custom.title")
         case .vr: L10n.string("model.section.vr.title")
         case .settings: L10n.string("model.section.settings.title")
@@ -23,6 +24,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .steam: "gearshape.2"
         case .epic: "shield.lefthalf.filled"
         case .gog: "square.stack.3d.up"
+        case .xbox: "xbox.logo"
         case .custom: "gamecontroller"
         case .vr: "visionpro"
         case .settings: "gearshape"
@@ -34,6 +36,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .steam: "SteamLogo"
         case .epic: "EpicGamesLogo"
         case .gog: "GOGLogo"
+        case .xbox: "XboxLogo"
         default: nil
         }
     }
@@ -44,6 +47,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .steam: L10n.string("model.section.steam.subtitle")
         case .epic: L10n.string("model.section.epic.subtitle")
         case .gog: L10n.string("model.section.gog.subtitle")
+        case .xbox: L10n.string("model.section.xbox.subtitle")
         case .custom: L10n.string("model.section.custom.subtitle")
         default: nil
         }
@@ -55,6 +59,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
         case .steam: L10n.string("ui.store.steam")
         case .epic: L10n.string("ui.store.epic")
         case .gog: L10n.string("ui.store.gog")
+        case .xbox: L10n.string("ui.store.xbox")
         case .custom: L10n.string("ui.store.custom")
         default: nil
         }
@@ -64,7 +69,7 @@ enum LibrarySection: String, CaseIterable, Identifiable, Sendable {
     /// name, else the section's own title.
     var storeTitle: String { storeName ?? title }
 
-    var isStorefront: Bool { self == .steam || self == .epic || self == .gog }
+    var isStorefront: Bool { self == .steam || self == .epic || self == .gog || self == .xbox }
 
     /// Store tabs in sidebar order; the single source for every storefront list.
     static let storefronts: [LibrarySection] = allCases.filter(\.isStorefront)
@@ -77,6 +82,7 @@ extension SessionStorefront {
         case .steam: .steam
         case .epic: .epic
         case .gog: .gog
+        case .xbox: .xbox
         }
     }
 
@@ -87,6 +93,7 @@ extension SessionStorefront {
         case .steam: "steam"
         case .epic: "epic"
         case .gog: "gog"
+        case .xbox: "xbox"
         }
     }
 }
