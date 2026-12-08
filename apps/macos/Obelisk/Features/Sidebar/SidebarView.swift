@@ -58,17 +58,58 @@ struct SidebarView: View {
         withAnimation(animation) { model.show(tab) }
     }
 
+    private var hasVRminUpdate: Bool {
+        model.vr.isVRminUpdateAvailable && model.vr.canUpdateDetectedQuest
+    }
+
+    private var hasAppUpdate: Bool {
+        model.updates.isUpdateAvailable
+    }
+
     private func row(_ tab: LibraryTab, title: String) -> some View {
-        Label {
+        let showBadge = (tab == .vr && hasVRminUpdate) || (tab == .settings && hasAppUpdate)
+        let updateHint: String = {
+            if tab == .vr, hasVRminUpdate, let ver = model.vr.latestVRminRelease?.versionName {
+                return "\(title) — VRmin \(ver) update available"
+            }
+            if tab == .settings, hasAppUpdate {
+                if let ver = model.updates.availableUpdateVersion {
+                    return "\(title) — \(AppIdentity.name) \(ver) update available"
+                }
+                return "\(title) — \(AppIdentity.name) update available"
+            }
+            return title
+        }()
+        return Label {
             Text(title)
                 .lineLimit(1)
-                .help(title)
+                .help(updateHint)
         } icon: {
             sidebarIcon(tab.section)
+                .overlay(alignment: .topTrailing) {
+                    if showBadge {
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: TileColors.blue,
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 8, height: 8)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color(nsColor: .windowBackgroundColor).opacity(0.9), lineWidth: 1.2)
+                            )
+                            .offset(x: 3, y: -2)
+                            .accessibilityHidden(true)
+                    }
+                }
         }
         .listItemTint(tab == .settings ? .monochrome : .fixed(ObeliskStyle.accent))
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+        .help(updateHint)
         // The list does not tell a click on the row already selected. A click
         // on another row comes through both.
         .simultaneousGesture(TapGesture().onEnded { show(tab) })

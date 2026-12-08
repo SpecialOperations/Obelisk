@@ -58,6 +58,13 @@ struct RootView: View {
         .environment(model)
         // A store belongs to the library it opened from.
         .onChange(of: model.selection) { model.presentedStore = nil }
+        .task {
+            // Keep VRmin update badge & VR game-page update pill fresh even before visiting the VR tab.
+            while !Task.isCancelled {
+                model.vr.refreshVRminStatus()
+                try? await Task.sleep(for: .seconds(20))
+            }
+        }
         .onChange(of: model.presentedFriends?.account, initial: true) { _, account in
             friendsAvatars.activate(account: account)
             if let friends = model.presentedFriends { shownFriends = friends }

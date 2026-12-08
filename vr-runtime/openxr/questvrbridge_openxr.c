@@ -418,6 +418,8 @@ static void send_packet(uint8_t type, const void *a, uint32_t alen, const void *
     LeaveCriticalSection(&g_sendlock);
 }
 
+static volatile LONG g_dlShiftUs = 0;
+
 static DWORD WINAPI net_thread(LPVOID arg) {
     (void)arg;
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
@@ -445,6 +447,13 @@ static DWORD WINAPI net_thread(LPVOID arg) {
             while ((nl = strchr(start, '\n'))) {
                 *nl = 0;
                 if (strstr(start, "\"resetimg\"")) { g_resetImages = 1; logmsg("La Mac pidió rearmar la imagen (volver al juego)"); }
+                else if (strstr(start, "\"dlPhaseMs\"")) {
+                    char *cp = strstr(start, ":");
+                    if (cp) {
+                        double ms = atof(cp + 1);
+                        if (ms > -5.0 && ms < 5.0) InterlockedExchange(&g_dlShiftUs, (LONG)(ms * 1000.0));
+                    }
+                }
                 else if (strstr(start, "\"xr\":")) parse_pose_line(start);
                 else if (strstr(start, "\"config\"")) parse_config_line(start);
                 start = nl + 1;
@@ -789,6 +798,11 @@ static int g_gpuShmGen = -1;        /* conexión de imágenes donde se ofreciero
  * recién en el cuadro siguiente (~14 ms más tarde). g_gpuLock ordena a los dos hilos. */
 static CRITICAL_SECTION g_gpuLock;
 static ID3D11DeviceContext *g_gpuCtx;
+static HANDLE g_gpuEvent;
+static int64_t g_gpuSubmitAt[SHM_SLOTS];
+static double g_gpuWaitSum, g_gpuCapWaitSum, g_gpuWaitEmaMs, g_framePeriodEmaMs, g_reflexDelayMs;
+static long g_gpuWaitN, g_gpuWaitEarly, g_gpuWaitAsync, g_gpuWaitLate, g_gpuCapWaitN;
+static volatile LONG g_startedFrames, g_endedFrames;
 static const GUID IID_Multithread_ = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };   /* ID3D11Multithread */
 static int64_t g_gpuAsked;
 
@@ -799,7 +813,7 @@ static void gpu_release(void) {
         if (g_gpuPending[i] && g_shm) { MemoryBarrier(); ((ShmHdr *)g_shm)->state[i] = 0; }
         if (g_gpuTex[i]) ID3D11Texture2D_Release(g_gpuTex[i]);
         if (g_gpuQ[i]) ID3D11Query_Release(g_gpuQ[i]);
-        g_gpuTex[i] = NULL; g_gpuQ[i] = NULL; g_gpuPending[i] = 0;
+        g_gpuTex[i] = NULL; g_gpuQ[i] = NULL; g_gpuPending[i] = 0; g_gpuSubmitAt[i] = 0;
     }
     g_gpuW = g_gpuH = 0;
 }
@@ -912,17 +926,76 @@ static int gpu_setup(ID3D11Device *dev, uint32_t ew, uint32_t eh, DXGI_FORMAT fm
     return 1;
 }
 
-/* ¿Terminó la GPU la copia de este lugar? Entonces avisarle a la Mac */
-static int gpu_done(ID3D11DeviceContext *ctx, int i) {   /* (con g_gpuLock tomado) */
+/* ¿Terminó la GPU la copia de este lugar? Entonces avisarle a la Mac
+ * src: 0 = inmediato en xrEndFrame · 1 = hilo/poll asíncrono · 2 = cuadro siguiente */
+static int gpu_done(ID3D11DeviceContext *ctx, int i, int src) {   /* (con g_gpuLock tomado) */
     if (!g_gpuPending[i]) return 1;
     BOOL done = FALSE;
     if (ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)g_gpuQ[i], &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return 0;
     g_gpuPending[i] = 0;
+    if (g_gpuSubmitAt[i]) {
+        double ms = (now_ns() - g_gpuSubmitAt[i]) / 1e6;
+        g_gpuWaitSum += ms;
+        g_gpuWaitN++;
+        if (ms > 0.0 && ms < 250.0) {
+            g_gpuWaitEmaMs = (g_gpuWaitEmaMs <= 0.0) ? ms : (g_gpuWaitEmaMs * 0.85 + ms * 0.15);
+            /* Closed-loop Reflex delay controller:
+             * backlog = espera GPU - framePeriod is the idle queue time a frame sits behind the
+             * previous frame on the GPU. Target a ~6-8 ms safety cushion so the GPU never starves
+             * (0 FPS loss) while shifting excess queue wait BEFORE xrWaitFrame for fresher poses. */
+            if (g_framePeriodEmaMs > 5.0) {
+                double backlog = g_gpuWaitEmaMs - g_framePeriodEmaMs;
+                if (backlog > 8.5) {
+                    double step = (backlog - 7.0) * 0.20;
+                    if (step > 2.0) step = 2.0;
+                    double maxDelay = g_framePeriodEmaMs - 6.0;
+                    if (maxDelay > 55.0) maxDelay = 55.0;
+                    if (maxDelay < 0.0) maxDelay = 0.0;
+                    g_reflexDelayMs += step;
+                    if (g_reflexDelayMs > maxDelay) g_reflexDelayMs = maxDelay;
+                } else if (backlog < 5.0) {
+                    g_reflexDelayMs -= 2.0;
+                    if (g_reflexDelayMs < 0.0) g_reflexDelayMs = 0.0;
+                }
+            }
+        }
+        if (src == 0) g_gpuWaitEarly++;
+        else if (src == 1) g_gpuWaitAsync++;
+        else g_gpuWaitLate++;
+        g_gpuSubmitAt[i] = 0;
+    }
     MemoryBarrier();
     ((ShmHdr *)g_shm)->state[i] = 1;
     if (g_gpuNq[i]) shm_notify_quads_t(13, i, g_gpuPose[i], fmt_code(g_gpuFmt), g_gpuEW[i], g_gpuEH[i], g_gpuNq[i]);
     else shm_notify_t(11, i, g_gpuPose[i], fmt_code(g_gpuFmt), g_gpuEW[i], g_gpuEH[i]);
     return 1;
+}
+
+/* Hilo liviano que vigila copias directas pendientes: cuando el juego va por debajo de los Hz del visor,
+ * xrWaitFrame no duerme y nunca llamaba a gpu_poll(), reteniendo cada cuadro un cuadro entero (~18–22 ms). */
+static DWORD WINAPI gpu_poll_thread(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        WaitForSingleObject(g_gpuEvent, INFINITE);
+        for (;;) {
+            int any = 0;
+            if (g_gpuState == 2 && g_gpuCtx) {
+                if (TryEnterCriticalSection(&g_gpuLock)) {
+                    if (g_gpuState == 2 && g_gpuCtx) {
+                        for (int i = 0; i < SHM_SLOTS; i++) {
+                            if (g_gpuPending[i] && !gpu_done(g_gpuCtx, i, 1)) any = 1;
+                        }
+                    }
+                    LeaveCriticalSection(&g_gpuLock);
+                } else {
+                    any = 1;
+                }
+            }
+            if (!any) break;
+            Sleep(1);
+        }
+    }
+    return 0;
 }
 #endif
 
@@ -2568,7 +2641,7 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrDestroySession(XrSession session) {
 #endif
     for (int j = 0; j < NQ; j++) free(s->dQc[j].px);
 #ifdef _WIN32
-    EnterCriticalSection(&g_gpuLock); gpu_release(); g_gpuShmGen = -1; g_gpuCtx = NULL; LeaveCriticalSection(&g_gpuLock);
+    EnterCriticalSection(&g_gpuLock); gpu_release(); g_gpuShmGen = -1; g_gpuCtx = NULL; g_gpuWaitEmaMs = 0; g_framePeriodEmaMs = 0; g_reflexDelayMs = 0; g_startedFrames = g_endedFrames = 0; LeaveCriticalSection(&g_gpuLock);
     /* La copia directa, solo en la primera sesión que la usó: en juegos que abren otra sesión al cambiar de nivel
        (The Lab y sus experiencias) las texturas compartidas nuevas se veían negras en el visor. Sigue la memoria
        compartida, que funciona igual (un poco más de trabajo para la Mac). */
@@ -3047,36 +3120,94 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrReleaseSwapchainImage(XrSwapchain h, const X
 /* --- Frames --- */
 static int64_t g_nextFrame;
 
-/* Copia directa: ¿terminó la GPU alguna copia pendiente? Entonces se le avisa a la Mac ya (no en el próximo cuadro) */
+/* Copia directa: ¿terminó la GPU alguna copia pendiente? Devuelve cuántos cuadros siguen pendientes en la GPU. */
 #ifdef _WIN32
-static void gpu_poll(void) {
-    if (g_gpuState != 2 || !g_gpuCtx) return;
-    if (!TryEnterCriticalSection(&g_gpuLock)) return;   /* (xrEndFrame está trabajando: se revisa en un momento) */
-    if (g_gpuState == 2 && g_gpuCtx)
-        for (int i = 0; i < SHM_SLOTS; i++) gpu_done(g_gpuCtx, i);
+static int gpu_poll(void) {
+    if (g_gpuState != 2 || !g_gpuCtx) return 0;
+    if (!TryEnterCriticalSection(&g_gpuLock)) {   /* (xrEndFrame está trabajando: contar pendientes sin bloquear) */
+        int n = 0;
+        for (int i = 0; i < SHM_SLOTS; i++) if (g_gpuPending[i]) n++;
+        return n;
+    }
+    int rem = 0;
+    if (g_gpuState == 2 && g_gpuCtx) {
+        for (int i = 0; i < SHM_SLOTS; i++) {
+            if (g_gpuPending[i] && !gpu_done(g_gpuCtx, i, 1)) rem++;
+        }
+    }
     LeaveCriticalSection(&g_gpuLock);
+    return rem;
 }
 #else
-static void gpu_poll(void) {}   /* (la copia directa es de D3D11) */
+static int gpu_poll(void) { return 0; }   /* (la copia directa es de D3D11) */
 #endif
 
 static void vk_flush_deferred(void);
 XRAPI_ATTR XrResult XRAPI_CALL rt_xrWaitFrame(XrSession session, const XrFrameWaitInfo *i, XrFrameState *st) {
     g_inside = "xrWaitFrame";
     vk_flush_deferred();   /* (Vulkan: la copia del cuadro anterior, ahora que el juego ya mandó su dibujo) */
+    (void)gpu_poll();      /* (revisar aunque no haya espera cuando el juego corre por debajo de los Hz) */
     (void)i;
     Session *s = (Session *)session;
     int64_t period = 1000000000LL / g_fps;
     int64_t now = now_ns();
     if (g_nextFrame == 0 || g_nextFrame < now - period) g_nextFrame = now;
-    else g_nextFrame += period;
-    while (now_ns() < g_nextFrame - 1500000) { gpu_poll(); Sleep(1); }
-    while (now_ns() < g_nextFrame) { gpu_poll(); /* espera activa breve */ }
-    { int64_t e = now_ns(); g_sumWait += (e - now) / 1e6; g_nWait++; g_waitEnd = e; }
+    else {
+        g_nextFrame += period;
+        /* Gentle pre-render Display Lock phase alignment (<= +-0.5 ms/frame), ONLY when hitting target refresh rate */
+        if (g_nextFrame > now) {
+            LONG us = InterlockedExchange(&g_dlShiftUs, 0);
+            if (us != 0) {
+                LONG clamped = us > 500 ? 500 : (us < -500 ? -500 : us);
+                g_nextFrame += (int64_t)clamped * 1000LL;
+            }
+        }
+    }
+    while (now_ns() < g_nextFrame - 1500000) { (void)gpu_poll(); Sleep(1); }
+    while (now_ns() < g_nextFrame) { (void)gpu_poll(); /* espera activa breve */ }
+    { int64_t e = now_ns(); g_sumWait += (e - now) / 1e6; g_nWait++; }
+    /* Closed-loop Reflex GPU pacing:
+     * 1) Never allow >= 2 raw pending GPU copies ahead of us.
+     * 2) When GPU queue backlog (espera GPU - framePeriod) exceeds ~8 ms (e.g. heavy 20 FPS
+     *    GPU-bound worlds where DXMT/virgl already holds 1 full frame on the GPU when
+     *    xrWaitFrame runs), shift g_reflexDelayMs of that queue wait BEFORE xrWaitFrame so
+     *    the game grabs a fresher pose while keeping a ~6-8 ms GPU cushion (0 FPS loss).
+     *    Breaks immediately if gpu_poll() drops to 0 so light/60 FPS scenes wait 0.00 ms. */
+#ifdef _WIN32
+    int64_t q0 = now_ns();
+    if (!g_lastEndFrame || q0 - g_lastEndFrame > 250000000LL) {
+        InterlockedExchange(&g_startedFrames, g_endedFrames);
+        g_reflexDelayMs = 0.0;
+    }
+    while (gpu_poll() >= 2) {
+        if (now_ns() - q0 > 120000000LL) break;
+        Sleep(1);
+    }
+    double rDelay = g_reflexDelayMs;
+    if (rDelay >= 1.0) {
+        int64_t targetNs = q0 + (int64_t)(rDelay * 1000000.0);
+        while (now_ns() < targetNs && gpu_poll() >= 1) {
+            if (now_ns() - q0 > 120000000LL) break;
+            Sleep(1);
+        }
+    }
+    int64_t q1 = now_ns();
+    if (q1 > g_nextFrame) g_nextFrame = q1;
+    g_waitEnd = q1;
+    if (q1 - q0 > 200000LL) {
+        g_gpuCapWaitSum += (q1 - q0) / 1e6;
+        g_gpuCapWaitN++;
+    }
+#else
+    g_waitEnd = now_ns();
+#endif
     st->predictedDisplayTime = g_nextFrame + period;
     { static int q; g_frameTimes[q] = st->predictedDisplayTime; q = (q + 1) % 4; }
     st->predictedDisplayPeriod = period;
     st->shouldRender = (s->state == XR_SESSION_STATE_VISIBLE || s->state == XR_SESSION_STATE_FOCUSED) ? XR_TRUE : XR_FALSE;
+#ifdef _WIN32
+    if (st->shouldRender) InterlockedIncrement(&g_startedFrames);
+#endif
     return XR_SUCCESS;
 }
 
@@ -3232,7 +3363,7 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
             }
         }
         if (g_gpuState == 2) {
-            for (int i = 0; i < SHM_SLOTS; i++) gpu_done(s->ctx, i);   /* (los que terminaron desde el cuadro anterior) */
+            for (int i = 0; i < SHM_SLOTS; i++) gpu_done(s->ctx, i, 2);   /* (los que terminaron desde el cuadro anterior) */
             ShmHdr *sh = (ShmHdr *)g_shm;
             int ss = -1;
             for (int i = 0; i < SHM_SLOTS; i++) if (!g_gpuPending[i] && InterlockedCompareExchange(&sh->state[i], 2, 0) == 0) { ss = i; break; }
@@ -3266,10 +3397,11 @@ static void readback(Session *s, const XrCompositionLayerProjection *pl, const X
                 }
             }
             g_gpuPose[ss] = pid; g_gpuEW[ss] = ew; g_gpuEH[ss] = eh; g_gpuPending[ss] = 1;
+            g_gpuSubmitAt[ss] = now_ns();
             ID3D11DeviceContext_End(s->ctx, (ID3D11Asynchronous *)g_gpuQ[ss]);
             ID3D11DeviceContext_Flush(s->ctx);
             g_gpuCtx = s->ctx;
-            gpu_done(s->ctx, ss);   /* (si ya terminó, se avisa ahora; si no, lo avisa gpu_poll mientras el juego espera) */
+            if (!gpu_done(s->ctx, ss, 0) && g_gpuEvent) SetEvent(g_gpuEvent);   /* (si aún no terminó, gpu_poll_thread avisa apenas termine) */
             g_sumMap += (now_ns() - c0) / 1e6; g_sumCopy += (now_ns() - c0) / 1e6; g_nCopy++;
             return;
         }
@@ -4347,7 +4479,22 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrEndFrame(XrSession session, const XrFrameEnd
         if (nq) d3d_black_frame(s, qls, nq, info->displayTime);
     }
 #endif
+    int64_t prevEnd = g_lastEndFrame;
     g_lastEndFrame = now_ns();
+#ifdef _WIN32
+    {
+        LONG e = InterlockedIncrement(&g_endedFrames);
+        if (e > g_startedFrames) InterlockedExchange(&g_startedFrames, e);
+        if (prevEnd > 0) {
+            double dt = (g_lastEndFrame - prevEnd) / 1e6;
+            if (dt >= 4.0 && dt <= 200.0) {
+                g_framePeriodEmaMs = (g_framePeriodEmaMs <= 0.0) ? dt : (g_framePeriodEmaMs * 0.85 + dt * 0.15);
+            }
+        }
+    }
+#else
+    (void)prevEnd;
+#endif
     if (g_waitEnd) { g_sumGame += (g_lastEndFrame - g_waitEnd) / 1e6; g_nGame++; }
     g_inside = "fuera del runtime (en el juego)";
     InterlockedIncrement(&g_perfFrames);
@@ -4375,6 +4522,20 @@ XRAPI_ATTR XrResult XRAPI_CALL rt_xrEndFrame(XrSession session, const XrFrameEnd
         if (g_dgPoseHit + g_dgPoseMiss) logmsg("Diagnóstico poses: %ld cuadros con su pose, %ld sin ella · %ld corregidos con la pose de la capa · %ld con un cuadro posterior ya pedido · espera de la copia %.1f ms promedio",
                                                g_dgPoseHit, g_dgPoseMiss, g_dgPoseFix, g_dgAhead, g_nCopy ? g_sumMap / g_nCopy : 0.0);
         if (g_dgQuadN) { logmsg("Paneles flotantes: %ld cuadros, %.1f ms promedio pegándolos", g_dgQuadN, g_dgQuadMs / g_dgQuadN); g_dgQuadN = 0; g_dgQuadMs = 0; }
+#ifdef _WIN32
+        if (g_gpuWaitN) {
+            EnterCriticalSection(&g_gpuLock);
+            double wavg = g_gpuWaitN ? g_gpuWaitSum / g_gpuWaitN : 0.0;
+            long we = g_gpuWaitEarly, wa = g_gpuWaitAsync, wl = g_gpuWaitLate;
+            double cavg = g_gpuCapWaitN ? g_gpuCapWaitSum / g_gpuCapWaitN : 0.0;
+            long cn = g_gpuCapWaitN;
+            double rcur = g_reflexDelayMs, pcur = g_framePeriodEmaMs;
+            g_gpuWaitSum = 0; g_gpuWaitN = g_gpuWaitEarly = g_gpuWaitAsync = g_gpuWaitLate = 0;
+            g_gpuCapWaitSum = 0; g_gpuCapWaitN = 0;
+            LeaveCriticalSection(&g_gpuLock);
+            logmsg("Copia directa: %.2f ms espera GPU promedio (periodo %.1f ms · reflex %.1f ms · freno %.1f ms x%ld · fondo %ld, sig %ld)", wavg, pcur, rcur, cavg, cn, wa, wl);
+        }
+#endif
         if (g_dgPoseHit + g_dgPoseMiss) {
             const float r = 57.29578f; const XrFovf a = g_dgLayerFov, b = g_dgOurFov;
             logmsg("Diagnóstico campo de visión (ojo izq., grados): juego %.1f/%.1f/%.1f/%.1f · visor %.1f/%.1f/%.1f/%.1f · recorte %.2f",
@@ -5537,8 +5698,10 @@ static void init_once(void) {
         }
     }
     g_frameEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+    g_gpuEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
     CreateThread(NULL, 0, net_thread, NULL, 0, NULL);
     CreateThread(NULL, 0, send_thread, NULL, 0, NULL);
+    CreateThread(NULL, 0, gpu_poll_thread, NULL, 0, NULL);
     CreateThread(NULL, 0, watchdog_thread, NULL, 0, NULL);
     /* Dar un momento para conectar y recibir la configuración */
     for (int i = 0; i < 20 && !g_connected; i++) Sleep(25);

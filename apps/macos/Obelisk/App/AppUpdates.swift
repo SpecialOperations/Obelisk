@@ -25,6 +25,14 @@ final class AppUpdates {
         case unreachable(FeedRelease)
     }
     private(set) var returnStanding: ReturnStanding?
+    /// Display version of an Obelisk update Sparkle has found or staged for install.
+    private(set) var availableUpdateVersion: String?
+    /// True once Sparkle has extracted/staged the update and is ready to install.
+    private(set) var isUpdateReadyToInstall = false
+    /// Whether an Obelisk app update (or release-return) is available in Settings.
+    var isUpdateAvailable: Bool {
+        availableUpdateVersion != nil || returnStanding != nil
+    }
     /// Whether Obelisk and Voile take their pre-releases too. Voile's choice
     /// waits beside its runtimes, where the next Windows game launch reads it.
     var takesBetaReleases: Bool {
@@ -77,7 +85,22 @@ final class AppUpdates {
                                                   userDriverDelegate: nil)
         delegate.takesBetaReleases = { [weak self] in self?.takesBetaReleases ?? false }
         delegate.loaded = { [weak self] feed in self?.read(feed) }
-        delegate.foundUpdate = { [weak self] in self?.discardReturn() }
+        delegate.foundUpdate = { [weak self] version in
+            guard let self else { return }
+            self.discardReturn()
+            self.availableUpdateVersion = version
+        }
+        delegate.stagedUpdate = { [weak self] version in
+            guard let self else { return }
+            self.discardReturn()
+            self.availableUpdateVersion = version
+            self.isUpdateReadyToInstall = true
+        }
+        delegate.clearedUpdate = { [weak self] in
+            guard let self else { return }
+            self.availableUpdateVersion = nil
+            self.isUpdateReadyToInstall = false
+        }
         // Sparkle changes it on the main thread, as it does everything.
         observation = controller.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) { [weak self] _, change in
             let canCheck = change.newValue ?? false
@@ -256,7 +279,9 @@ private final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
     /// feed again until then.
     private(set) var updateWaiting = false
     var loaded: ([FeedRelease]) -> Void = { _ in }
-    var foundUpdate: () -> Void = {}
+    var foundUpdate: (String) -> Void = { _ in }
+    var stagedUpdate: (String) -> Void = { _ in }
+    var clearedUpdate: () -> Void = {}
 
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
         takesBetaReleases() ? [ReleaseReturn.betaChannel] : []
@@ -267,22 +292,31 @@ private final class UpdaterDelegate: NSObject, SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
-        foundUpdate()
+        foundUpdate(item.displayVersionString)
+    }
+
+    func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) {
+        if !updateWaiting { clearedUpdate() }
     }
 
     func updater(_ updater: SPUUpdater, didExtractUpdate item: SUAppcastItem) {
         updateWaiting = true
+        stagedUpdate(item.displayVersionString)
     }
 
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                  immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
         updateWaiting = true
+        stagedUpdate(item.displayVersionString)
         return false
     }
 
     func updater(_ updater: SPUUpdater, userDidMake choice: SPUUserUpdateChoice, forUpdate updateItem: SUAppcastItem,
                  state: SPUUserUpdateState) {
-        if choice == .skip { updateWaiting = false }
+        if choice == .skip {
+            updateWaiting = false
+            clearedUpdate()
+        }
     }
 
     func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {

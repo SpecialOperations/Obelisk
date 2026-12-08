@@ -209,6 +209,135 @@ struct GameVRModeSwitch: View {
     }
 }
 
+/// Compact VRmin companion update chip placed to the right of the gear button on VR-capable
+/// game pages, echoing the VR tab's update banner in a 36 pt frosted capsule.
+struct GameVRminUpdatePill: View {
+    @Bindable var vr: VRModel
+    let showNotes: () -> Void
+
+    var body: some View {
+        if let release = vr.latestVRminRelease {
+            HStack(spacing: 8) {
+                Button(action: showNotes) {
+                    HStack(spacing: 7) {
+                        badgeTile
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(titleText(release: release))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if let sub = subtitleText {
+                                Text(sub)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .obeliskButtonStyle(.plain)
+                .pointerCursor()
+                .help(L10n.string("ui.vr.companion.whats_new"))
+
+                trailingAction
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 5)
+            .frame(height: 36)
+            .modifier(StorefrontControlGlass(interactive: false))
+            .accessibilityIdentifier("game-vrmin-update-pill")
+        }
+    }
+
+    @ViewBuilder
+    private var badgeTile: some View {
+        let (symbol, colors): (String, [Color]) = {
+            switch vr.vrminUpdatePhase {
+            case .succeeded: ("checkmark.circle.fill", TileColors.green)
+            case .awaitingHeadsetConfirm: ("visionpro.fill", TileColors.violet)
+            case .failed: ("exclamationmark.triangle.fill", TileColors.red)
+            default: ("arrow.down.circle.fill", TileColors.blue)
+            }
+        }()
+        ZStack {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 24, height: 24)
+        .accessibilityHidden(true)
+    }
+
+    private func titleText(release: VRminReleaseInfo) -> String {
+        switch vr.vrminUpdatePhase {
+        case .downloading(let progress):
+            return "VRmin \(Int((progress * 100).rounded()))%"
+        case .installing:
+            return L10n.string("ui.vr.companion.installing")
+        case .awaitingHeadsetConfirm:
+            return "Confirm in Headset"
+        case .succeeded:
+            return "VRmin Updated"
+        default:
+            return "VRmin \(release.versionName)"
+        }
+    }
+
+    private var subtitleText: String? {
+        switch vr.vrminUpdatePhase {
+        case .downloading, .installing, .awaitingHeadsetConfirm, .succeeded:
+            return nil
+        case .failed:
+            return "Update failed"
+        default:
+            return "Update available"
+        }
+    }
+
+    @ViewBuilder
+    private var trailingAction: some View {
+        switch vr.vrminUpdatePhase {
+        case .downloading(let progress):
+            ProgressView(value: progress)
+                .progressViewStyle(.linear)
+                .frame(width: 48)
+                .padding(.trailing, 4)
+        case .installing:
+            ProgressView()
+                .controlSize(.small)
+                .padding(.trailing, 4)
+        case .awaitingHeadsetConfirm, .succeeded:
+            Button {
+                vr.dismissVRminUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .obeliskButtonStyle(.plain)
+            .pointerCursor()
+        default:
+            Button {
+                vr.installLatestVRmin()
+            } label: {
+                Text(L10n.string("ui.vr.companion.update_action"))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .frame(height: 26)
+                    .background(Capsule().fill(ObeliskStyle.accent))
+            }
+            .obeliskButtonStyle(.plain)
+            .pointerCursor()
+            .accessibilityIdentifier("game-vrmin-update-action")
+        }
+    }
+}
+
 extension View {
     /// Asks before `removal` deletes `gameName`'s files.
     func removalConfirmation(_ removal: GameRemoval, _ gameName: String, isPresented: Binding<Bool>,

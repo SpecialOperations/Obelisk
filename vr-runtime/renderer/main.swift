@@ -103,6 +103,7 @@ final class Foveator {
     /// (siempre: también agranda con MetalFX la imagen del juego dibujada más chica y la ubica si se recortó el campo de visión)
     static let shared: Foveator? = Foveator()
     let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture
+    let eyesNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
     private var src: MTLTexture?
     init?() {
@@ -144,9 +145,7 @@ final class Foveator {
             return c;
         }
         // p: ancho y alto codificados de un ojo, ancho y alto de un ojo en la imagen del juego
-        fragment float4 ffov(FO in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float, access::read> lut [[texture(1)]],
-                             constant float4 &p [[buffer(0)]]) {
-            float2 g = in.pos.xy;
+        static float4 sampleFov(texture2d<float> src, texture2d<float, access::read> lut, float4 p, float2 g) {
             uint eye = g.x >= p.x ? 1u : 0u;
             float ex = (g.x - float(eye) * p.x) / p.x, ey = g.y / p.y;
             float dx, dy;
@@ -173,6 +172,90 @@ final class Foveator {
             }
             return c;
         }
+        fragment float4 ffov(FO in [[stage_in]], texture2d<float> src [[texture(0)]], texture2d<float, access::read> lut [[texture(1)]],
+                             constant float4 &p [[buffer(0)]]) {
+            return sampleFov(src, lut, p, in.pos.xy);
+        }
+        // Rec.709 video-range (limited range: Y in [16,235], Cb/Cr in [16,240]) for zero-conversion VideoToolbox NV12
+        static inline float rgbToY709(float3 c) {
+            return clamp(0.06274510 + dot(c, float3(0.18258588, 0.61423059, 0.06200706)), 0.06274510, 0.92156863);
+        }
+        static inline float2 rgbToUV709(float3 c) {
+            float cb = 0.50196078 + dot(c, float3(-0.10064373, -0.33857195,  0.43921569));
+            float cr = 0.50196078 + dot(c, float3( 0.43921569, -0.39894216, -0.04027352));
+            return clamp(float2(cb, cr), float2(0.06274510), float2(0.94117647));
+        }
+        kernel void eyes_to_nv12(texture2d<float, access::sample> eyeL [[texture(0)]],
+                                 texture2d<float, access::sample> eyeR [[texture(1)]],
+                                 texture2d<float, access::write> dstY [[texture(2)]],
+                                 texture2d<float, access::write> dstUV [[texture(3)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint eyeW = dstY.get_width() / 2u;
+            uint fullH = dstY.get_height();
+            bool rightEye = (x0 >= eyeW);
+            uint ex0 = rightEye ? (x0 - eyeW) : x0;
+            float invW = 1.0 / float(eyeW), invH = 1.0 / float(fullH);
+            constexpr sampler smp(filter::linear, address::clamp_to_edge);
+            float2 u00 = float2((float(ex0) + 0.5) * invW, (float(y0) + 0.5) * invH);
+            float2 u10 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0) + 0.5) * invH);
+            float2 u01 = float2((float(ex0) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
+            float2 u11 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
+            float3 c00, c10, c01, c11;
+            if (rightEye) {
+                c00 = eyeR.sample(smp, u00).rgb; c10 = eyeR.sample(smp, u10).rgb;
+                c01 = eyeR.sample(smp, u01).rgb; c11 = eyeR.sample(smp, u11).rgb;
+            } else {
+                c00 = eyeL.sample(smp, u00).rgb; c10 = eyeL.sample(smp, u10).rgb;
+                c01 = eyeL.sample(smp, u01).rgb; c11 = eyeL.sample(smp, u11).rgb;
+            }
+            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
+            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+        }
+        kernel void bgra_to_nv12(texture2d<float, access::read> src [[texture(0)]],
+                                 texture2d<float, access::write> dstY [[texture(1)]],
+                                 texture2d<float, access::write> dstUV [[texture(2)]],
+                                 uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            float3 c00 = src.read(uint2(x0, y0)).rgb;
+            float3 c10 = src.read(uint2(x0 + 1u, y0)).rgb;
+            float3 c01 = src.read(uint2(x0, y0 + 1u)).rgb;
+            float3 c11 = src.read(uint2(x0 + 1u, y0 + 1u)).rgb;
+            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
+            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+        }
+        kernel void ffov_nv12(texture2d<float> src [[texture(0)]],
+                              texture2d<float, access::read> lut [[texture(1)]],
+                              texture2d<float, access::write> dstY [[texture(2)]],
+                              texture2d<float, access::write> dstUV [[texture(3)]],
+                              constant float4 &p [[buffer(0)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            float3 c00 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0) + 0.5)).rgb;
+            float3 c10 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0) + 0.5)).rgb;
+            float3 c01 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0 + 1u) + 0.5)).rgb;
+            float3 c11 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0 + 1u) + 0.5)).rgb;
+            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
+            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+        }
         """
         do {
             let lib = try d.makeLibrary(source: code, options: nil)
@@ -195,6 +278,9 @@ final class Foveator {
             qd.colorAttachments[0].sourceRGBBlendFactor = .one; qd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             qd.colorAttachments[0].sourceAlphaBlendFactor = .one; qd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             quadPipe = try d.makeRenderPipelineState(descriptor: qd)
+            eyesNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_to_nv12")!)
+            bgraNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "bgra_to_nv12")!)
+            fovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "ffov_nv12")!)
         } catch { print("ERROR (foveated encoding): \(error)"); return nil }
         let ld = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1024, height: 3, mipmapped: false)
         ld.usage = .shaderRead
@@ -301,7 +387,10 @@ final class Foveator {
     private var quadTex: [MTLTexture?] = Array(repeating: nil, count: 8)
     /// Lo mismo, con el cuadro ya en la GPU (copia directa: una textura compartida con el juego, los dos ojos lado a lado)
     /// onSourceRead: se llama cuando la GPU terminó de copiar src (el juego ya puede volver a usar su textura)
-    func warpTexture(_ src: MTLTexture, ew: Int, eh: Int, rects: [SIMD4<Float>], into pb: CVPixelBuffer, quads: [GameQuad] = [], onSourceRead: (() -> Void)? = nil) -> Bool {
+    /// onComplete: si se provee, evita esperar sincrónicamente en la CPU (cb.waitUntilCompleted) y entrega el resultado cuando termina la GPU.
+    @discardableResult
+    func warpTexture(_ src: MTLTexture, ew: Int, eh: Int, rects: [SIMD4<Float>], into pb: CVPixelBuffer, quads: [GameQuad] = [],
+                     onSourceRead: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil) -> Bool {
         // (se lee como colores sin convertir, igual que los píxeles por memoria)
         let view: MTLPixelFormat = src.pixelFormat == .rgba8Unorm_srgb ? .rgba8Unorm : src.pixelFormat == .bgra8Unorm_srgb ? .bgra8Unorm : src.pixelFormat
         var qt: [(MTLTexture, GameQuad)] = []   // (paneles flotantes: los sube el procesador, son chicos)
@@ -312,7 +401,8 @@ final class Foveator {
             tx.replace(region: MTLRegionMake2D(0, 0, q.w, q.h), mipmapLevel: 0, withBytes: q.pixels, bytesPerRow: q.w * 4)
             qt.append((tx, q))
         }
-        return warpCore(ew: ew, eh: eh, store: src.pixelFormat, view: view, inMode: .private, rects: rects, into: pb, quads: qt, onFilled: onSourceRead) { cb, e, inT in
+        return warpCore(ew: ew, eh: eh, store: src.pixelFormat, view: view, inMode: .private, rects: rects, into: pb, quads: qt,
+                        onFilled: onSourceRead, onComplete: onComplete) { cb, e, inT in
             guard let b = cb.makeBlitCommandEncoder() else { return }
             b.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: e * ew, y: 0, z: 0), sourceSize: MTLSize(width: ew, height: eh, depth: 1),
                    to: inT, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
@@ -322,13 +412,49 @@ final class Foveator {
     private var eyeView: [MTLTexture?] = [nil, nil]
     /// store: formato de la imagen de cada ojo · view: cómo se lee (sin pasar de sRGB a lineal) · fill: la llena (en cb)
     /// inMode: memoria de la imagen de cada ojo (compartida si la llena la CPU; privada si la llena la GPU)
+    private func dispatchNv12(_ cb: MTLCommandBuffer, pipe cp: MTLComputePipelineState, w: Int, h: Int, setup: (MTLComputeCommandEncoder) -> Void) {
+        guard let ce = cb.makeComputeCommandEncoder() else { return }
+        ce.setComputePipelineState(cp)
+        setup(ce)
+        let tg = MTLSize(width: 16, height: 16, depth: 1)
+        let grid = MTLSize(width: w / 2, height: h / 2, depth: 1)
+        ce.dispatchThreads(grid, threadsPerThreadgroup: tg)
+        ce.endEncoding()
+    }
     private func warpCore(ew: Int, eh: Int, store: MTLPixelFormat, view: MTLPixelFormat, inMode: MTLStorageMode, rects: [SIMD4<Float>], into pb: CVPixelBuffer,
-                          quads: [(MTLTexture, GameQuad)] = [], onFilled: (() -> Void)? = nil, fill: (MTLCommandBuffer, Int, MTLTexture) -> Void) -> Bool {
+                          quads: [(MTLTexture, GameQuad)] = [], onFilled: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil,
+                          fill: (MTLCommandBuffer, Int, MTLTexture) -> Void) -> Bool {
         let fmt = view
-        guard let full = source(SW, SH, .bgra8Unorm) else { fail("no se pudo crear la imagen completa"); return false }
-        var cvt: CVMetalTexture?
-        let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, W, H, 0, &cvt)
-        guard let c = cvt, let dst = CVMetalTextureGetTexture(c) else { fail("la imagen a codificar no se pudo usar en la GPU (\(cr))"); return false }
+        let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
+        let directEyesNv12 = isNv12 && !FOVEA.on && W == SW && H == SH && quads.isEmpty && fullCoverage && (W % 4 == 0) && (H % 2 == 0)
+        let directToDst = !isNv12 && !FOVEA.on && W == SW && H == SH
+        let fullTex: MTLTexture? = (directToDst || directEyesNv12) ? nil : source(SW, SH, .bgra8Unorm)
+        if !(directToDst || directEyesNv12) && fullTex == nil { fail("no se pudo crear la imagen completa"); return false }
+
+        var keepRefs: [AnyObject] = []
+        var dstBgra: MTLTexture? = nil
+        var dstY: MTLTexture? = nil
+        var dstUV: MTLTexture? = nil
+        if isNv12 {
+            let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+            var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
+            let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, W, H, 0, &cvtY)
+            let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, W / 2, H / 2, 1, &cvtUV)
+            guard let cy = cvtY, let cuv = cvtUV,
+                  let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
+                fail("la imagen NV12 a codificar no se pudo usar en la GPU (\(ry)/\(ruv))"); return false
+            }
+            dstY = ty; dstUV = tuv
+            keepRefs = [cy, cuv]
+        } else {
+            var cvt: CVMetalTexture?
+            let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, W, H, 0, &cvt)
+            guard let c = cvt, let dst = CVMetalTextureGetTexture(c) else { fail("la imagen a codificar no se pudo usar en la GPU (\(cr))"); return false }
+            dstBgra = dst
+            keepRefs = [c]
+        }
+
         // (la copia de cada ojo va en su propio buffer de comandos: al terminar, la imagen del juego queda libre
         // antes de que termine el resto)
         guard let cbFill = queue.makeCommandBuffer(), let cb = queue.makeCommandBuffer() else { fail("sin buffer de comandos"); return false }
@@ -359,47 +485,103 @@ final class Foveator {
         }
         if let onFilled { cbFill.addCompletedHandler { _ in onFilled() } }
         cbFill.commit()   // (antes que cb: la GPU los hace en ese orden)
-        // La imagen completa de los dos ojos (negro donde el campo de visión se recortó)
-        let rp = MTLRenderPassDescriptor()
-        rp.colorAttachments[0].texture = full
-        rp.colorAttachments[0].loadAction = .clear
-        rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-        rp.colorAttachments[0].storeAction = .store
-        if let enc = cb.makeRenderCommandEncoder(descriptor: rp) {
-            enc.setRenderPipelineState(copyPipe)
-            for (t, vp) in draw {
-                enc.setViewport(vp)
-                enc.setFragmentTexture(t, index: 0)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        if directEyesNv12, let ty = dstY, let tuv = dstUV {
+            // Single compute pass: eyeL + eyeR -> Rec.709 video-range NV12 directly (zero intermediate BGRA texture, zero VideoToolbox conversion!)
+            dispatchNv12(cb, pipe: eyesNv12Pipe, w: W, h: H) { ce in
+                ce.setTexture(draw[0].0, index: 0)
+                ce.setTexture(draw[1].0, index: 1)
+                ce.setTexture(ty, index: 2)
+                ce.setTexture(tuv, index: 3)
             }
-            if !quads.isEmpty {   // los paneles flotantes, proyectados en cada ojo (en su rectángulo)
-                enc.setRenderPipelineState(quadPipe)
-                for (e, (_, vp)) in draw.enumerated() {
+        } else {
+            let renderTarget: MTLTexture = directToDst ? dstBgra! : fullTex!
+            let rp = MTLRenderPassDescriptor()
+            rp.colorAttachments[0].texture = renderTarget
+            rp.colorAttachments[0].loadAction = fullCoverage ? .dontCare : .clear
+            rp.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            rp.colorAttachments[0].storeAction = .store
+            if let enc = cb.makeRenderCommandEncoder(descriptor: rp) {
+                enc.setRenderPipelineState(copyPipe)
+                for (t, vp) in draw {
                     enc.setViewport(vp)
-                    for (tx, q) in quads {
-                        let c = q.clip[e]
-                        guard c.allSatisfy({ $0.w > 1e-3 }) else { continue }   // (alguna esquina detrás del ojo)
-                        let v0: Float = q.flags & 4 != 0 ? 0 : 1, v1: Float = 1 - v0
-                        var vs: [QuadVertex] = [QuadVertex(pos: c[0], uv: SIMD2(0, v0), pad: .zero), QuadVertex(pos: c[1], uv: SIMD2(1, v0), pad: .zero),
-                                                QuadVertex(pos: c[2], uv: SIMD2(0, v1), pad: .zero), QuadVertex(pos: c[3], uv: SIMD2(1, v1), pad: .zero)]
-                        var fl = q.flags
-                        enc.setVertexBytes(&vs, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
-                        enc.setFragmentBytes(&fl, length: 4, index: 0)
-                        enc.setFragmentTexture(tx, index: 0)
-                        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    enc.setFragmentTexture(t, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                }
+                if !quads.isEmpty {   // los paneles flotantes, proyectados en cada ojo (en su rectángulo)
+                    enc.setRenderPipelineState(quadPipe)
+                    for (e, (_, vp)) in draw.enumerated() {
+                        enc.setViewport(vp)
+                        for (tx, q) in quads {
+                            let c = q.clip[e]
+                            guard c.allSatisfy({ $0.w > 1e-3 }) else { continue }   // (alguna esquina detrás del ojo)
+                            let v0: Float = q.flags & 4 != 0 ? 0 : 1, v1: Float = 1 - v0
+                            var vs: [QuadVertex] = [QuadVertex(pos: c[0], uv: SIMD2(0, v0), pad: .zero), QuadVertex(pos: c[1], uv: SIMD2(1, v0), pad: .zero),
+                                                    QuadVertex(pos: c[2], uv: SIMD2(0, v1), pad: .zero), QuadVertex(pos: c[3], uv: SIMD2(1, v1), pad: .zero)]
+                            var fl = q.flags
+                            enc.setVertexBytes(&vs, length: MemoryLayout<QuadVertex>.stride * 4, index: 0)
+                            enc.setFragmentBytes(&fl, length: 4, index: 0)
+                            enc.setFragmentTexture(tx, index: 0)
+                            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        }
                     }
                 }
+                enc.endEncoding()
             }
-            enc.endEncoding()
+            if isNv12, let full = fullTex, let ty = dstY, let tuv = dstUV {
+                if FOVEA.on || W != SW || H != SH {
+                    if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
+                    var p = SIMD4<Float>(Float(W / 2), Float(H), Float(full.width / 2), Float(full.height))
+                    dispatchNv12(cb, pipe: fovNv12Pipe, w: W, h: H) { ce in
+                        ce.setTexture(full, index: 0)
+                        ce.setTexture(lut, index: 1)
+                        ce.setTexture(ty, index: 2)
+                        ce.setTexture(tuv, index: 3)
+                        ce.setBytes(&p, length: 16, index: 0)
+                    }
+                } else {
+                    dispatchNv12(cb, pipe: bgraNv12Pipe, w: W, h: H) { ce in
+                        ce.setTexture(full, index: 0)
+                        ce.setTexture(ty, index: 1)
+                        ce.setTexture(tuv, index: 2)
+                    }
+                }
+            } else if !directToDst, let full = fullTex, let dst = dstBgra {
+                warp(cb, full, into: dst)
+            }
         }
-        warp(cb, full, into: dst)
+        let pathDesc = directEyesNv12 ? " (NV12 directo en GPU, sin copia BGRA)" : isNv12 ? " (NV12 en GPU)" : directToDst ? " (directo sin copia intermedia)" : ""
+        if let onComplete {
+            // Retain CVMetalTextures until GPU finishes writing output, then hand off asynchronously to VideoToolbox
+            let fillRef = cbFill
+            cb.addCompletedHandler { [weak self] doneCb in
+                withExtendedLifetime(keepRefs) { }
+                let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime
+                    ? (doneCb.gpuEndTime - min(doneCb.gpuStartTime, fillRef.gpuStartTime > 0 ? fillRef.gpuStartTime : doneCb.gpuStartTime)) * 1000 : 0
+                if let self {
+                    self.lastGpuMs = gpuMs
+                    if doneCb.status == .error {
+                        self.fail("la GPU dio un error: \(doneCb.error.map { "\($0)" } ?? "?")")
+                        onComplete(false, gpuMs)
+                        return
+                    }
+                    self.okFrames += 1
+                    if self.okFrames == 1 {
+                        print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)")
+                    }
+                }
+                onComplete(doneCb.status != .error, gpuMs)
+            }
+            cb.commit()
+            return true
+        }
         cb.commit()
         cb.waitUntilCompleted()
-        withExtendedLifetime(c) { }
+        withExtendedLifetime(keepRefs) { }
         lastGpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - min(cb.gpuStartTime, cbFill.gpuStartTime > 0 ? cbFill.gpuStartTime : cb.gpuStartTime)) * 1000 : 0
         if cb.status == .error { fail("la GPU dio un error: \(cb.error.map { "\($0)" } ?? "?")"); return false }
         okFrames += 1
-        if okFrames == 1 { print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor") }
+        if okFrames == 1 { print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)") }
         return true
     }
     private var okFrames = 0, failCount = 0, lastFail = ""
@@ -625,6 +807,14 @@ enum NeptuneShare {
 }
 let FPS = Int(env["VR_FPS"] ?? "") ?? 72
 let BITRATE = (Int(env["VR_MBPS"] ?? "") ?? 25) * 1_000_000
+/// Video transport mode: "auto" (UDP+FEC+LTR when Quest supports it, TCP fallback), "udp", or "tcp"
+var TRANSPORT_MODE = (env["VR_TRANSPORT"] ?? "auto").lowercased()
+/// Adaptive bitrate controller (1 Hz feedback loop from Quest frame timing; default on)
+var ABR_ENABLED = env["VR_ABR"] != "0"
+/// Compositor-grid Display Lock pacing (times encode start to land right before Quest VSync pick; default on)
+var DISPLAY_LOCK_ENABLED = env["VR_DISPLAY_LOCK"] != "0"
+/// Dedicated UDP media port (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM)
+let UDP_MEDIA_PORT: UInt16 = 9104
 /// Códec del video de los juegos: HEVC (H.265, por defecto) o H.264 (VR_CODEC=h264). Si la Mac no puede HEVC, se usa H.264.
 var CODEC_HEVC = (env["VR_CODEC"] ?? "hevc") != "h264"
 /// Los ajustes generales de los juegos (los de «Todos los juegos»). Los que corren ahora (VR_EYE…) pueden ser los de un juego.
@@ -742,9 +932,10 @@ final class Link {
 
     /// También se manda a la app nativa del Quest (si está conectada)
     static var mirror: ((Data) -> Void)?
+    /// Fast path for VR eye frames: returns true when sent over UDP+FEC so TCP 9100 is bypassed
+    static var videoSink: ((Data, UInt32, Bool, Bool, UInt32, UInt16) -> Bool)?
 
-    func send(_ payload: Data) {
-        Link.mirror?(payload)
+    func sendWebOnly(_ payload: Data) {
         wlock.lock(); defer { wlock.unlock() }
         guard fd >= 0 else { return }
         var len = UInt32(payload.count).bigEndian
@@ -758,6 +949,11 @@ final class Link {
                 off += n
             }
         }
+    }
+
+    func send(_ payload: Data) {
+        Link.mirror?(payload)
+        sendWebOnly(payload)
     }
 
     /// Lee líneas (JSON) hasta que se corta la conexión.
@@ -778,11 +974,558 @@ final class Link {
     }
 }
 
+// MARK: - VideoToolbox Color VUI & Hardware Average Scaler
+/// Explicitly tag VideoToolbox sessions and CVPixelBuffers with Rec.709 VUI color metadata
+/// so Qualcomm MediaCodec on Quest never guesses BT.601 / wrong transfer curves.
+func configureRec709(_ s: VTCompressionSession) {
+    VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+    VTSessionSetProperty(s, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+    VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+}
+
+func tagRec709(_ pb: CVPixelBuffer) {
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+}
+
+/// Hardware-accelerated VTPixelTransferSession scaler using area-averaging downsampling
+/// (far sharper for desktop text than ScreenCaptureKit's built-in bilinear scaling).
+final class VTScaler {
+    private var transfer: VTPixelTransferSession?
+    private var pool: CVPixelBufferPool?
+    private var dstW = 0, dstH = 0
+
+    init() {
+        var s: VTPixelTransferSession?
+        if VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &s) == noErr, let s {
+            VTSessionSetProperty(s, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal)
+            VTSessionSetProperty(s, key: kVTPixelTransferPropertyKey_DownsamplingMode, value: kVTDownsamplingMode_Average)
+            transfer = s
+        }
+    }
+
+    deinit {
+        if let s = transfer { VTPixelTransferSessionInvalidate(s) }
+    }
+
+    func scale(_ src: CVPixelBuffer, to width: Int, height: Int) -> CVPixelBuffer? {
+        guard let transfer else { return nil }
+        if pool == nil || dstW != width || dstH != height {
+            var p: CVPixelBufferPool?
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            ]
+            guard CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p) == kCVReturnSuccess, let p else { return nil }
+            pool = p; dstW = width; dstH = height
+        }
+        guard let pool else { return nil }
+        var dst: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst) == kCVReturnSuccess, let dst else { return nil }
+        guard VTPixelTransferSessionTransferImage(transfer, from: src, to: dst) == noErr else { return nil }
+        return dst
+    }
+}
+
+// MARK: - Tier 2 Transport: GF(256) Cauchy Reed-Solomon FEC, LTR Recovery, Adaptive Bitrate & Display Lock
+
+/// Fast GF(256) Cauchy Reed-Solomon codec (poly 0x11D, 64 KB precomputed mul table).
+/// Matches the Quest C++ decoder byte-for-byte for k <= 200 data shards, m <= 55 parity shards.
+final class RSCodec {
+    static let shared = RSCodec()
+    private let mulTable: [UInt8]   // 256 * 256 flat table: mulTable[(Int(a) << 8) | Int(b)]
+    private let invTable: [UInt8]
+
+    private init() {
+        var exp = [UInt8](repeating: 0, count: 512)
+        var log = [UInt8](repeating: 0, count: 256)
+        var x: Int = 1
+        for i in 0..<255 {
+            exp[i] = UInt8(x)
+            log[x] = UInt8(i)
+            x <<= 1
+            if (x & 0x100) != 0 { x ^= 0x11D }
+        }
+        for i in 255..<512 { exp[i] = exp[i - 255] }
+        var inv = [UInt8](repeating: 0, count: 256)
+        for a in 1..<256 { inv[a] = exp[255 - Int(log[a])] }
+        var tbl = [UInt8](repeating: 0, count: 256 * 256)
+        for a in 1..<256 {
+            let la = Int(log[a])
+            let base = a << 8
+            for b in 1..<256 {
+                tbl[base | b] = exp[la + Int(log[b])]
+            }
+        }
+        self.invTable = inv
+        self.mulTable = tbl
+    }
+
+    @inline(__always)
+    func cauchyCoeff(k: Int, row r: Int, col c: Int) -> UInt8 {
+        invTable[(k + r) ^ c]
+    }
+
+    /// Computes `m` parity shards of length `shardLen` from `payload` split into `k` shards.
+    func encodeParity(payload: UnsafePointer<UInt8>, totalLen: Int, k: Int, m: Int, shardLen: Int) -> [[UInt8]] {
+        guard k > 0, m > 0, k + m <= 255, shardLen > 0 else { return [] }
+        var parity = [[UInt8]](repeating: [UInt8](repeating: 0, count: shardLen), count: m)
+        mulTable.withUnsafeBufferPointer { tblPtr in
+            let tbl = tblPtr.baseAddress!
+            for r in 0..<m {
+                parity[r].withUnsafeMutableBufferPointer { dstBuf in
+                    let dst = dstBuf.baseAddress!
+                    for c in 0..<k {
+                        let off = c * shardLen
+                        if off >= totalLen { break }
+                        let copyLen = min(shardLen, totalLen - off)
+                        let coeff = Int(cauchyCoeff(k: k, row: r, col: c))
+                        if coeff == 0 { continue }
+                        let row = tbl + (coeff << 8)
+                        let src = payload + off
+                        var i = 0
+                        while i + 4 <= copyLen {
+                            dst[i]     ^= row[Int(src[i])]
+                            dst[i + 1] ^= row[Int(src[i + 1])]
+                            dst[i + 2] ^= row[Int(src[i + 2])]
+                            dst[i + 3] ^= row[Int(src[i + 3])]
+                            i += 4
+                        }
+                        while i < copyLen {
+                            dst[i] ^= row[Int(src[i])]
+                            i += 1
+                        }
+                    }
+                }
+            }
+        }
+        return parity
+    }
+}
+
+/// Adaptive Reed-Solomon parity ratio controller driven by Quest loss reports.
+final class ParityController {
+    static let shared = ParityController()
+    private let lock = NSLock()
+    private var ratio: Double = 0.08      // 8% baseline on Wi-Fi, 0% on USB
+    private var calmTicks = 0
+    private var isCable = false
+
+    func reset(isCable: Bool) {
+        lock.lock()
+        self.isCable = isCable
+        self.ratio = isCable ? 0.0 : 0.08
+        self.calmTicks = 0
+        lock.unlock()
+    }
+
+    func noteReport(shown: Int, fecOk: Int, fecBad: Int) {
+        lock.lock(); defer { lock.unlock() }
+        let frames = max(1, shown + fecBad)
+        if fecBad > 0 {
+            let lossShare = Double(fecBad) / Double(frames)
+            ratio = min(0.35, max(ratio + 0.06, lossShare * 2.5 + 0.08))
+            calmTicks = 0
+        } else if fecOk > 0 {
+            let recShare = Double(fecOk) / Double(frames)
+            ratio = min(0.30, max(ratio, recShare * 1.6 + 0.05))
+            calmTicks = 0
+        } else {
+            calmTicks += 1
+            if calmTicks >= 3 {
+                let floor = isCable ? 0.0 : 0.06
+                ratio = max(floor, ratio - 0.02)
+                calmTicks = 0
+            }
+        }
+    }
+
+    func parityCount(for dataShards: Int) -> Int {
+        lock.lock(); let r = ratio; let cable = isCable; lock.unlock()
+        if dataShards <= 0 || r <= 0.001 { return 0 }
+        let want = Int(ceil(Double(dataShards) * r))
+        let minP = cable ? 0 : 1
+        return min(55, min(255 - dataShards, max(minP, want)))
+    }
+
+    var currentPercent: Int {
+        lock.lock(); defer { lock.unlock() }
+        return Int((ratio * 100.0).rounded())
+    }
+}
+
+/// VideoToolbox Long-Term Reference (LTR) tracker for stutter-free packet-loss recovery without IDR spikes.
+final class LtrTracker {
+    enum Recovery { case ltrRefresh, idr }
+    private let lock = NSLock()
+    private var sent: [(wireToken: UInt32, vtToken: NSNumber, at: UInt64)] = []
+    private var nextWireToken: UInt32 = 1
+    private var pendingAcks: [NSNumber] = []
+    private var ackedCount: UInt64 = 0
+    private var lastRefreshNs: UInt64 = 0
+    private var confirmedSinceRefresh = true
+    private(set) var ltrRefreshes: Int = 0
+    private(set) var idrRecoveries: Int = 0
+
+    func reset() {
+        lock.lock()
+        sent.removeAll(); pendingAcks.removeAll()
+        ackedCount = 0; lastRefreshNs = 0; confirmedSinceRefresh = true
+        lock.unlock()
+    }
+
+    func noteSent(vtToken: NSNumber) -> UInt32 {
+        lock.lock(); defer { lock.unlock() }
+        let wt = nextWireToken
+        nextWireToken = nextWireToken == UInt32.max ? 1 : nextWireToken &+ 1
+        if sent.count >= 64 { sent.removeFirst() }
+        sent.append((wt, vtToken, DispatchTime.now().uptimeNanoseconds))
+        return wt
+    }
+
+    func acknowledge(wireToken: UInt32) {
+        guard wireToken != 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        if let idx = sent.firstIndex(where: { $0.wireToken == wireToken }) {
+            let entry = sent[idx]
+            sent.removeSubrange(0...idx)
+            pendingAcks.append(entry.vtToken)
+            if pendingAcks.count > 16 { pendingAcks.removeFirst(pendingAcks.count - 16) }
+            ackedCount += 1
+            if entry.at >= lastRefreshNs { confirmedSinceRefresh = true }
+        }
+    }
+
+    func drainPendingAcks() -> [NSNumber] {
+        lock.lock(); defer { lock.unlock() }
+        guard !pendingAcks.isEmpty else { return [] }
+        let out = pendingAcks
+        pendingAcks.removeAll(keepingCapacity: true)
+        return out
+    }
+
+    func chooseRecovery(ltrEnabled: Bool) -> Recovery {
+        lock.lock(); defer { lock.unlock() }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let withinFallback = !confirmedSinceRefresh && (now &- lastRefreshNs) < 500_000_000
+        if ltrEnabled && ackedCount > 0 && !withinFallback {
+            lastRefreshNs = now
+            confirmedSinceRefresh = false
+            ltrRefreshes += 1
+            return .ltrRefresh
+        }
+        lastRefreshNs = 0
+        confirmedSinceRefresh = true
+        idrRecoveries += 1
+        return .idr
+    }
+
+    func stats() -> (refreshes: Int, idrs: Int) {
+        lock.lock(); defer { lock.unlock() }
+        return (ltrRefreshes, idrRecoveries)
+    }
+}
+
+/// 1 Hz Adaptive Bitrate Controller modeled on cranvr's bitrate.rs:
+/// Starts Wi-Fi conservatively (<=100 Mbps scaled by FPS) to avoid initial bufferbloat stalls,
+/// starts USB at the full user ceiling, cuts fast on congestion bursts, remembers failure ceilings,
+/// and ramps cleanly back toward the user ceiling during calm seconds.
+final class BitrateController {
+    static let shared = BitrateController()
+    private let lock = NSLock()
+    private let floorBps: Int = 15_000_000
+    private var ceilingBps: Int = BITRATE
+    private var currentBps: Int = BITRATE
+    private var appliedBps: Int = BITRATE
+    private var safeCeilingBps: Int = BITRATE
+    private var failedLevelBps: Int = 0
+    private var holdTicks: Int = 0
+    private var calmTicks: Int = 0
+    private var spanBadTicks: Int = 0
+    private var probeWaitTicks: Int = 8
+    private var probeCountdown: Int = 0
+    private var lastTickNs: UInt64 = 0
+    private var accShown = 0, accMissed = 0, accFecBad = 0
+    private var maxNetMs: Double = 0, lastPeriodMs: Double = 1000.0 / Double(max(FPS, 60))
+    var onTargetChange: ((Int) -> Void)?
+
+    func reset(ceilingBps: Int, isCable: Bool, fps: Int) {
+        lock.lock()
+        self.ceilingBps = max(floorBps, ceilingBps)
+        let start: Int
+        if !ABR_ENABLED || isCable {
+            start = self.ceilingBps
+        } else {
+            let wifiStart = max(60_000_000, Int(100_000_000.0 * Double(fps) / 120.0))
+            start = min(self.ceilingBps, wifiStart)
+        }
+        currentBps = start
+        appliedBps = start
+        safeCeilingBps = self.ceilingBps
+        failedLevelBps = 0
+        holdTicks = 2
+        calmTicks = 0
+        spanBadTicks = 0
+        probeWaitTicks = 8
+        probeCountdown = 0
+        lastTickNs = DispatchTime.now().uptimeNanoseconds
+        accShown = 0; accMissed = 0; accFecBad = 0; maxNetMs = 0
+        lastPeriodMs = 1000.0 / Double(max(fps, 60))
+        let cb = onTargetChange
+        lock.unlock()
+        cb?(start)
+    }
+
+    func setEnabled(_ enabled: Bool, isCable: Bool) {
+        ABR_ENABLED = enabled
+        lock.lock()
+        let target = enabled ? currentBps : ceilingBps
+        if !enabled { currentBps = ceilingBps; appliedBps = ceilingBps }
+        let cb = onTargetChange
+        lock.unlock()
+        if !enabled { cb?(target) }
+    }
+
+    func ingest(shown: Int, missed: Int, fecBad: Int, netMs: Double, periodMs: Double) {
+        var nextToApply: Int? = nil
+        var cb: ((Int) -> Void)? = nil
+        lock.lock()
+        accShown += shown
+        accMissed += missed
+        accFecBad += fecBad
+        if netMs > maxNetMs { maxNetMs = netMs }
+        if periodMs > 4.0 && periodMs < 40.0 { lastPeriodMs = periodMs }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now &- lastTickNs >= 1_000_000_000 {
+            lastTickNs = now
+            let s = accShown, m = accMissed, fb = accFecBad, nms = maxNetMs, pms = lastPeriodMs
+            accShown = 0; accMissed = 0; accFecBad = 0; maxNetMs = 0
+            if ABR_ENABLED && (s + m + fb) > 0 {
+                stepLocked(shown: s, missed: m, fecBad: fb, netMs: nms, periodMs: pms)
+                if abs(currentBps - appliedBps) >= 2_000_000 || (currentBps == ceilingBps && appliedBps != ceilingBps) {
+                    appliedBps = currentBps
+                    nextToApply = currentBps
+                    cb = onTargetChange
+                }
+            }
+        }
+        lock.unlock()
+        if let bps = nextToApply { cb?(bps) }
+    }
+
+    private func stepLocked(shown: Int, missed: Int, fecBad: Int, netMs: Double, periodMs: Double) {
+        if holdTicks > 0 { holdTicks -= 1; return }
+        let total = max(1, shown + missed)
+        let missShare = Double(missed) / Double(total)
+        let queuePeriods = netMs / max(4.0, periodMs)
+        let burst = missShare >= 0.20 || fecBad >= 2 || queuePeriods >= 2.2
+        let mildBad = missShare >= 0.10 || fecBad >= 1 || queuePeriods >= 1.7
+        let calm = missShare <= 0.05 && fecBad == 0 && queuePeriods < 1.5
+
+        if burst {
+            recordFailureLocked()
+            currentBps = max(floorBps, Int(Double(currentBps) * 0.75))
+            holdTicks = 2; calmTicks = 0; spanBadTicks = 0
+            return
+        }
+        if mildBad {
+            spanBadTicks += 1
+            calmTicks = 0
+            if spanBadTicks >= 3 {
+                recordFailureLocked()
+                currentBps = max(floorBps, Int(Double(currentBps) * 0.85))
+                holdTicks = 2; spanBadTicks = 0
+            }
+            return
+        }
+        spanBadTicks = 0
+        if calm {
+            calmTicks += 1
+            if probeCountdown > 0 { probeCountdown -= 1 }
+            if calmTicks >= 3 && currentBps < ceilingBps {
+                let cap = probeCountdown == 0 ? ceilingBps : min(ceilingBps, safeCeilingBps)
+                if currentBps < cap {
+                    let step = max(4_000_000, Int(Double(currentBps) * 0.10))
+                    currentBps = min(cap, currentBps + step)
+                    calmTicks = 0
+                }
+            }
+        } else {
+            calmTicks = 0
+        }
+    }
+
+    private func recordFailureLocked() {
+        let sameBand = failedLevelBps > 0 && abs(currentBps - failedLevelBps) <= max(8_000_000, failedLevelBps / 8)
+        failedLevelBps = currentBps
+        safeCeilingBps = max(floorBps, Int(Double(currentBps) * 0.88))
+        probeWaitTicks = sameBand ? min(60, probeWaitTicks * 2) : 8
+        probeCountdown = probeWaitTicks
+    }
+
+    var effectiveMbps: Int {
+        lock.lock(); defer { lock.unlock() }
+        return Int((Double(appliedBps) / 1_000_000.0).rounded())
+    }
+}
+
+/// Compositor-Grid Display Lock pacer modeled on cranvr's display_lock.rs:
+/// Tracks Quest VSync grid phase, lead time, and 90th-percentile encode+net+decode latency
+/// with an adaptive safety margin (~2.4% miss target) and short spin-wait so frames land
+/// right before Quest's compositor pick without queuing an extra VSync.
+final class DisplayLock {
+    static let shared = DisplayLock()
+    private let lock = NSLock()
+    private var periodNs: Double = 1e9 / Double(max(FPS, 60))
+    private var gridAnchorHostNs: UInt64 = 0
+    private var lastUpdateNs: UInt64 = 0
+    private var leadSamples: [Double] = []
+    private var needSamples: [Double] = []
+    private var lastEncMs: Double = 3.5
+    private var marginMs: Double = 1.5
+    private var lastPaceWaitMs: Double = 0.0
+
+    func reset(fps: Int) {
+        lock.lock()
+        periodNs = 1e9 / Double(max(fps, 60))
+        gridAnchorHostNs = 0; lastUpdateNs = 0
+        leadSamples.removeAll(); needSamples.removeAll()
+        marginMs = 1.5; lastPaceWaitMs = 0.0
+        lock.unlock()
+    }
+
+    func noteMacEncode(_ encMs: Double) {
+        lock.lock()
+        lastEncMs = lastEncMs * 0.8 + encMs * 0.2
+        lock.unlock()
+    }
+
+    func notePoseArrival() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        // Quest sends one pose immediately after xrWaitFrame; smooth phase anchor on host clock
+        if gridAnchorHostNs == 0 {
+            gridAnchorHostNs = now
+        } else {
+            let p = max(4_000_000.0, periodNs)
+            let dt = Double(now &- gridAnchorHostNs)
+            let rem = dt.truncatingRemainder(dividingBy: p)
+            let err = rem > p * 0.5 ? rem - p : rem
+            let adj = Int64((err * 0.15).rounded())
+            gridAnchorHostNs = UInt64(bitPattern: Int64(bitPattern: gridAnchorHostNs) &+ adj)
+        }
+        lastUpdateNs = now
+        lock.unlock()
+    }
+
+    func noteReport(shown: Int, missed: Int, leadMs: Double, decMs: Double, netMs: Double, periodMs: Double) {
+        lock.lock(); defer { lock.unlock() }
+        if periodMs > 4.0 && periodMs < 40.0 { periodNs = periodMs * 1e6 }
+        if leadMs > 0.5 && leadMs < 40.0 {
+            leadSamples.append(leadMs)
+            if leadSamples.count > 64 { leadSamples.removeFirst() }
+        }
+        let totalNeed = lastEncMs + max(0.0, netMs) + max(0.0, decMs)
+        if totalNeed > 1.0 && totalNeed < 60.0 {
+            needSamples.append(totalNeed)
+            if needSamples.count > 64 { needSamples.removeFirst() }
+        }
+        let maxMargin = periodNs / 1e6
+        if missed > 0 { marginMs = min(maxMargin, marginMs + 0.2 * Double(min(missed, 4))) }
+        if shown > 0 { marginMs = max(0.3, marginMs - 0.005 * Double(min(shown, 30))) }
+    }
+
+    private func p90(_ arr: [Double], fallback: Double) -> Double {
+        guard !arr.isEmpty else { return fallback }
+        let s = arr.sorted()
+        return s[min(s.count - 1, Int(Double(s.count - 1) * 0.90))]
+    }
+
+    /// Sleeps briefly (and spin-waits the final <=1.5 ms) so the frame submits right before the optimal encode window.
+    func paceBeforeEncode() {
+        guard DISPLAY_LOCK_ENABLED else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        guard gridAnchorHostNs > 0, (now &- lastUpdateNs) < 2_000_000_000 else {
+            lastPaceWaitMs = 0; lock.unlock(); return
+        }
+        let p = periodNs
+        let lead = p90(leadSamples, fallback: 4.0) * 1e6
+        let need = p90(needSamples, fallback: 10.0) * 1e6
+        let margin = marginMs * 1e6
+        let anchor = gridAnchorHostNs
+        lock.unlock()
+
+        // Find next grid point whose ideal encode start (target - lead - need - margin) is ahead of `now`
+        let offset = lead + need + margin
+        let elapsed = Double(now &- anchor)
+        let k0 = floor((elapsed + offset) / p)
+        var target = Double(anchor) + k0 * p
+        while target - offset < Double(now) { target += p }
+        let startNs = target - offset
+        let waitNs = startNs - Double(now)
+
+        // Never stall if we're already close to or past start, or if wait exceeds 75% of a frame period
+        if waitNs < 250_000.0 || waitNs > p * 0.75 {
+            lock.lock(); lastPaceWaitMs = 0; lock.unlock()
+            return
+        }
+        let wakeAt = now &+ UInt64(waitNs)
+        let sleepNs = waitNs - 1_500_000.0
+        if sleepNs > 200_000.0 {
+            usleep(useconds_t(sleepNs / 1000.0))
+        }
+        while DispatchTime.now().uptimeNanoseconds < wakeAt {
+            sched_yield()
+        }
+        lock.lock(); lastPaceWaitMs = waitNs / 1e6; lock.unlock()
+    }
+
+    /// Computes a gentle signed phase-alignment shift (ms, clamped to [-2.5, +2.5]) to nudge
+    /// the OpenXR runtime's pre-render `xrWaitFrame` clock onto the Quest compositor's VSync grid
+    /// without ever sleeping post-render or throttling CPU-bound games.
+    func preRenderPhaseNudgeMs() -> Double {
+        guard DISPLAY_LOCK_ENABLED else { return 0.0 }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        guard gridAnchorHostNs > 0, (now &- lastUpdateNs) < 2_000_000_000 else {
+            lastPaceWaitMs = 0; lock.unlock(); return 0.0
+        }
+        let p = periodNs
+        let lead = p90(leadSamples, fallback: 4.0) * 1e6
+        let need = p90(needSamples, fallback: 10.0) * 1e6
+        let margin = marginMs * 1e6
+        let anchor = gridAnchorHostNs
+        lock.unlock()
+
+        let offset = lead + need + margin
+        let elapsed = Double(now &- anchor)
+        let phase = (elapsed + offset).truncatingRemainder(dividingBy: p)
+        // Signed error in [-p/2, +p/2]: positive = submit slightly later, negative = slightly earlier
+        let errNs = phase > p * 0.5 ? (p - phase) : -phase
+        let nudgeMs = max(-2.5, min(2.5, (errNs / 1e6) * 0.35))
+        lock.lock(); lastPaceWaitMs = abs(nudgeMs); lock.unlock()
+        return abs(nudgeMs) < 0.08 ? 0.0 : nudgeMs
+    }
+
+    var currentWaitMs: Double {
+        lock.lock(); defer { lock.unlock() }
+        return (lastPaceWaitMs * 100.0).rounded() / 100.0
+    }
+}
+
 // MARK: - Codificador H.264 por hardware
 final class Encoder {
     private var session: VTCompressionSession!
     private let link: Link
     private let shared: Shared
+    private let ltrLock = NSLock()
+    private(set) var ltrEnabled = false
+    private var pendingLtrRefresh = false
+    let ltr = LtrTracker()
 
     init?(link: Link, shared: Shared) {
         self.link = link
@@ -856,6 +1599,7 @@ final class Encoder {
         if session == nil { return false }
 
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
+        configureRec709(session)
         if CODEC_HEVC {
             set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel, quiet: true)
         } else if !set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel, quiet: true) {
@@ -866,10 +1610,41 @@ final class Encoder {
         set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, BITRATE < 80_000_000 ? kCFBooleanTrue : kCFBooleanFalse, quiet: true)
         set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, quiet: true)
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: BITRATE))
+        let burstBytesPerSec = max(2_000_000, Int(Double(BITRATE) / 8.0 * 1.25))
+        set(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: burstBytesPerSec), NSNumber(value: 1)] as CFArray, quiet: true)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: FPS))
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: FPS * 2))
+        // Enable VideoToolbox Long-Term Reference (LTR) when low-latency rate control is active
+        // so UDP packet loss past FEC recovers with a small P-frame instead of a huge IDR spike.
+        ltrEnabled = ll && set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue, quiet: true)
+        ltr.reset()
+        if ltrEnabled { print("[mac] VideoToolbox LTR recovery enabled (\(W)x\(H))") }
         VTCompressionSessionPrepareToEncodeFrames(session)
         return true
+    }
+
+    /// Updates AverageBitRate and DataRateLimits live without recreating the VideoToolbox session.
+    func setLiveBitrate(_ bps: Int) {
+        guard let session else { return }
+        let clamped = max(10_000_000, bps)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: clamped))
+        let burstBytes = max(2_000_000, Int(Double(clamped) / 8.0 * 1.25))
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: burstBytes), NSNumber(value: 1)] as CFArray)
+    }
+
+    func acknowledgeLtr(_ wireToken: UInt32) {
+        if ltrEnabled { ltr.acknowledge(wireToken: wireToken) }
+    }
+
+    /// Chooses VideoToolbox LTR refresh when an acknowledged reference frame is available,
+    /// falling back automatically to a full IDR keyframe if recovery stalls (>500 ms) or LTR is off.
+    func requestRecovery(preferLtr: Bool) {
+        if preferLtr, ltrEnabled, ltr.chooseRecovery(ltrEnabled: true) == .ltrRefresh {
+            ltrLock.lock(); pendingLtrRefresh = true; ltrLock.unlock()
+            return
+        }
+        if preferLtr && !ltrEnabled { _ = ltr.chooseRecovery(ltrEnabled: false) }
+        shared.requestKey()
     }
 
     @discardableResult
@@ -879,9 +1654,43 @@ final class Encoder {
         return r == noErr
     }
 
+    private static func extractLtrToken(_ sb: CMSampleBuffer) -> NSNumber? {
+        if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [NSDictionary],
+           let first = arr.first,
+           let tok = first[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken as String] as? NSNumber {
+            return tok
+        }
+        if let raw = CMGetAttachment(sb, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken, attachmentModeOut: nil) {
+            return raw as? NSNumber
+        }
+        return nil
+    }
+
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64) {
-        let props: CFDictionary? = forceKey
-            ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
+        // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
+        // dead latency and throttles game submission rate. Encode & transmit immediately.
+        tagRec709(pb)
+        var propsDict: [String: Any] = [:]
+        var usedLtrRefresh = false
+        if forceKey {
+            propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
+        } else if ltrEnabled {
+            ltrLock.lock()
+            let wantRefresh = pendingLtrRefresh
+            pendingLtrRefresh = false
+            ltrLock.unlock()
+            if wantRefresh {
+                propsDict[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
+                usedLtrRefresh = true
+            }
+        }
+        if ltrEnabled {
+            let acks = ltr.drainPendingAcks()
+            if !acks.isEmpty {
+                propsDict[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acks as CFArray
+            }
+        }
+        let props: CFDictionary? = propsDict.isEmpty ? nil : (propsDict as CFDictionary)
         let pts = CMTime(value: frameNo, timescale: CMTimeScale(FPS))
         let link = self.link, shared = self.shared
         let encT = DispatchTime.now().uptimeNanoseconds
@@ -893,14 +1702,32 @@ final class Encoder {
             defer { shared.endFrame() }
             self?.note(ok: status == noErr && sb != nil, dropped: flags.contains(.frameDropped))
             guard status == noErr, let sb = sb, let res = Encoder.toAnnexB(sb) else { return }
-            Perf.shared.addEnc(Double(DispatchTime.now().uptimeNanoseconds - encT) / 1e6)
+            let encMs = Double(DispatchTime.now().uptimeNanoseconds - encT) / 1e6
+            Perf.shared.addEnc(encMs)
+            DisplayLock.shared.noteMacEncode(encMs)
             let annexB = res.0, isKey = res.1
+            var wireLtrToken: UInt32 = 0
+            if let self, self.ltrEnabled, let vtTok = Encoder.extractLtrToken(sb) {
+                wireLtrToken = self.ltr.noteSent(vtToken: vtTok)
+            }
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 100_000.0 // décimas de ms
+            let elapsedU16 = UInt16(min(65535.0, elapsed))
+            if Link.videoSink?(annexB, poseId, isKey, usedLtrRefresh, wireLtrToken, elapsedU16) == true {
+                if link.isConnected {
+                    var payload = Data([1])
+                    var idBE = poseId.bigEndian; payload.append(Data(bytes: &idBE, count: 4))
+                    payload.append(isKey ? 1 : 0)
+                    var msBE = elapsedU16.bigEndian; payload.append(Data(bytes: &msBE, count: 2))
+                    payload.append(annexB)
+                    link.sendWebOnly(payload)
+                }
+                return
+            }
             var payload = Data([1])
             var idBE = poseId.bigEndian
             payload.append(Data(bytes: &idBE, count: 4))
             payload.append(isKey ? 1 : 0)
-            var msBE = UInt16(min(65535.0, elapsed)).bigEndian
+            var msBE = elapsedU16.bigEndian
             payload.append(Data(bytes: &msBE, count: 2))
             payload.append(annexB)
             link.send(payload)
@@ -1423,6 +2250,7 @@ final class GameLink {
     /// El último cuadro mandado al visor: mientras el juego carga (no manda cuadros pero sigue conectado) se vuelve a
     /// mandar, así el visor muestra el juego quieto y no se va a la sala
     private var pool: CVPixelBufferPool!
+    private var nv12Pool: CVPixelBufferPool?
     private let holdLock = NSLock()
     private var holdPB: CVPixelBuffer?, holdPose: UInt32 = 0, holdAt: UInt64 = 0
     private func hold(_ pb: CVPixelBuffer, _ pose: UInt32) {
@@ -1442,6 +2270,16 @@ final class GameLink {
         var p: CVPixelBufferPool?
         CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
         pool = p
+        if W % 2 == 0 && H % 2 == 0 {
+            let nv12Attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: W,
+                kCVPixelBufferHeightKey as String: H,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            var np: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(nil, nil, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess { nv12Pool = np }
+        }
     }
 
     func start(port: UInt16) {
@@ -1728,9 +2566,9 @@ final class GameLink {
                     // (el lugar se libera apenas la GPU copió la imagen, así el juego no tiene que descartar cuadros
                     // mientras se termina de armar este)
                     let free = SlotRelease(state)
-                    handleTexture(gpuTex[slot], poseId: poseId, ew: ew, eh: eh, quads: quads, release: free.fire)
+                    let scheduled = handleTexture(gpuTex[slot], poseId: poseId, ew: ew, eh: eh, quads: quads, release: free.fire)
                     frameLock.unlock()
-                    free.fire()   // (si no se llegó a copiar; si se copió, la GPU ya terminó: warpTexture espera)
+                    if !scheduled { free.fire() }   // (solo si no se llegó a encolar en la GPU; si se encoló, cbFill lo libera al terminar la copia)
                 } else {
                     OSMemoryBarrier()
                     state.pointee = 0
@@ -1798,7 +2636,7 @@ final class GameLink {
         }
         if let fv = Foveator.shared, FOVEA.on || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
             var po: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po)
+            CVPixelBufferPoolCreatePixelBuffer(nil, nv12Pool ?? pool, &po)
             guard let pb = po, fv.warpPixels(srcPtr, ew: ew, eh: eh, isRGBA: isRGBA, rects: eyeRects(), into: pb, quads: quads, gpu: gpu) else { shared.endFrame(); return }
             Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
             let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
@@ -1855,20 +2693,27 @@ final class GameLink {
         }
         return quads
     }
-    private func handleTexture(_ tex: MTLTexture, poseId: UInt32, ew: Int, eh: Int, quads: [Foveator.GameQuad] = [], release: (() -> Void)? = nil) {
-        guard ew > 0, eh > 0, let fv = Foveator.shared else { return }
+    @discardableResult
+    private func handleTexture(_ tex: MTLTexture, poseId: UInt32, ew: Int, eh: Int, quads: [Foveator.GameQuad] = [], release: (() -> Void)? = nil) -> Bool {
+        guard ew > 0, eh > 0, let fv = Foveator.shared else { return false }
         frames += 1
         if frames == 1 { print("[juego] Primer cuadro recibido: \(ew)x\(eh) por ojo, copia directa en la GPU · se manda \(W)x\(H)") }
         shared.markGameFrame()
-        guard shared.beginFrame() else { Perf.shared.addDrop(); return }   // el codificador está atrasado: descartar
+        guard shared.beginFrame() else { Perf.shared.addDrop(); return false }   // el codificador está atrasado: descartar
         let start = DispatchTime.now().uptimeNanoseconds
         var po: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po)
-        guard let pb = po, fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads, onSourceRead: release) else { shared.endFrame(); return }
-        Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
-        if fv.lastGpuMs > 0 { Perf.shared.addMacGpu(fv.lastGpuMs) }
-        let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
-        hold(pb, poseId); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
+        CVPixelBufferPoolCreatePixelBuffer(nil, nv12Pool ?? pool, &po)
+        guard let pb = po else { shared.endFrame(); return false }
+        let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder, sh = shared, eq = encodeQueue
+        let ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads, onSourceRead: release) { [weak self] gpuOk, gpuMs in
+            guard gpuOk else { sh.endFrame(); return }
+            Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
+            self?.hold(pb, poseId)
+            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
+        }
+        if !ok { sh.endFrame() }
+        return ok
     }
     private var vigiaSkip = 0
     private var vigiaPool: CVPixelBufferPool?, vigiaPoolW = 0, vigiaPoolH = 0
@@ -2532,7 +3377,9 @@ final class AudioTap {
             for i in 0..<frames { put(pl[i], pr[i]) }
         }
         peakLock.lock(); peak = max(peak, localPeak); peakLock.unlock()
-        let chunk = Int(rate / 50) * 2           // 20 ms, 2 canales
+        // Send 5 ms chunks (240 frames @ 48 kHz) instead of 20 ms so Quest's low-latency 20 ms
+        // jitter buffer never starves between bursts.
+        let chunk = max(128, Int(rate / 200)) * 2
         while acc.count >= chunk {
             var payload = Data([2, 0, 0, 0])
             var rBE = UInt32(rate).bigEndian
@@ -2607,12 +3454,13 @@ final class DesktopCapture: NSObject, SCStreamOutput {
                 return
             }
             let cfg = SCStreamConfiguration()
-            // Resolución real de la pantalla (píxeles, no puntos), hasta 2560 de ancho para que el texto se lea bien
+            // Capture native display pixels (up to 4096px wide) and let DeskEncoder's VTPixelTransferSession
+            // average-downscale to DESK_MAX_W — much crisper for 12pt text than ScreenCaptureKit's bilinear scaler.
             let pixW = Double(CGDisplayCopyDisplayMode(d.displayID)?.pixelWidth ?? d.width * 2)
             let pixH = pixW * Double(d.height) / Double(max(d.width, 1))
-            let scale = min(1.0, Double(DESK_MAX_W) / max(pixW, 1))
-            cfg.width = max(2, Int(pixW * scale) & ~1)
-            cfg.height = max(2, Int(pixH * scale) & ~1)
+            let capScale = min(1.0, 4096.0 / max(pixW, 1))
+            cfg.width = max(2, Int(pixW * capScale) & ~1)
+            cfg.height = max(2, Int(pixH * capScale) & ~1)
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(DESK_FPS))
             cfg.showsCursor = true
@@ -2643,7 +3491,26 @@ final class DesktopCapture: NSObject, SCStreamOutput {
 
 /// Codificador aparte para el escritorio (la app del Quest lo muestra como una pantalla nítida)
 final class DeskEncoder {
+    private final class WeakBox { weak var value: DeskEncoder?; init(_ v: DeskEncoder) { value = v } }
+    private static let regLock = NSLock()
+    private static var registry: [WeakBox] = []
+    private static var vrGameActive = false
+
+    /// Yield VideoToolbox hardware scheduling priority to the 90/120 Hz VR eye encoder
+    /// whenever a VR game is actively streaming (RealTime = false on desktop streams).
+    static func setGameActive(_ active: Bool) {
+        regLock.lock()
+        let changed = vrGameActive != active
+        vrGameActive = active
+        registry.removeAll { $0.value == nil }
+        let list = changed ? registry.compactMap(\.value) : []
+        regLock.unlock()
+        guard changed else { return }
+        for enc in list { enc.setRealTime(!active) }
+    }
+
     private var session: VTCompressionSession?
+    private let scaler = VTScaler()
     private var w = 0, h = 0
     private var frameNo: Int64 = 0
     private let lock = NSLock()
@@ -2651,14 +3518,33 @@ final class DeskEncoder {
     private let send: (Data) -> Void
     private let streamId: UInt32?
     private var bitrate: Int
-    /// Cambia la calidad en vivo (sin cortar el video)
+    // Dynamic QP cap: keep still desktop text razor-sharp at QP <= 18, lift temporarily during full-screen video playback
+    private var qpCapped = true
+    private var pendingQpCap: Bool? = nil
+    private var pendingRealTime: Bool? = nil
+    private var pendingBitrate: Int? = nil
+    private var lastFrameNs: UInt64 = 0
+    private var highMotionStreak = 0
+    private var calmStreak = 0
+
+    /// Cambia la calidad en vivo (sin cortar el video) — never calls VTSessionSetProperty under lock.
     func setBitrate(_ b: Int) {
+        lock.lock()
         bitrate = b
-        if let s = session { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: b)) }
+        pendingBitrate = b
+        lock.unlock()
+    }
+    func setRealTime(_ realTime: Bool) {
+        lock.lock()
+        pendingRealTime = realTime
+        lock.unlock()
     }
     /// streamId nil: escritorio completo (paquete 7). Con número: una ventana de la Mac (paquete 8).
     init(send: @escaping (Data) -> Void, streamId: UInt32? = nil, bitrate: Int = 20_000_000) {
         self.send = send; self.streamId = streamId; self.bitrate = bitrate
+        Self.regLock.lock()
+        Self.registry.append(WeakBox(self))
+        Self.regLock.unlock()
     }
     func requestKey() { lock.lock(); forceKey = true; lock.unlock() }
     /// Cada imagen de una ventana (o pantalla) pasa también por acá, para el 3D de esa ventana
@@ -2671,32 +3557,98 @@ final class DeskEncoder {
         guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
                                          encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
                                          outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr, let s else { return }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        Self.regLock.lock(); let rt = !Self.vrGameActive; Self.regLock.unlock()
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: rt ? kCFBooleanTrue : kCFBooleanFalse)
+        configureRec709(s)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         // 60 cuadros por segundo; un escritorio cambia poco entre cuadros, así que 20 Mbps alcanzan
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        lock.lock(); let curBr = bitrate; lock.unlock()
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: curBr))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: DESK_FPS))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: 120))
+        // Crisp text ceiling (QP <= 18) when still; lifts automatically during video playback
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 18))
         VTCompressionSessionPrepareToEncodeFrames(s)
         session = s; w = width; h = height
-        forceKey = true
+        lock.lock()
+        qpCapped = true; pendingQpCap = nil; pendingRealTime = nil; pendingBitrate = nil
+        highMotionStreak = 0; calmStreak = 0; forceKey = true
+        lock.unlock()
         if streamId == nil { print("[escritorio] Enviando el escritorio a la app del Quest: \(width)x\(height)") }
     }
 
-    func encode(_ pb: CVPixelBuffer) {
+    func encode(_ rawPb: CVPixelBuffer) {
+        let srcW = CVPixelBufferGetWidth(rawPb), srcH = CVPixelBufferGetHeight(rawPb)
+        var pb = rawPb
+        var pw = srcW, ph = srcH
+        if max(srcW, srcH) > DESK_MAX_W {
+            let k = Double(DESK_MAX_W) / Double(max(srcW, srcH))
+            let tw = max(64, Int(Double(srcW) * k) & ~1)
+            let th = max(64, Int(Double(srcH) * k) & ~1)
+            if let scaled = scaler.scale(rawPb, to: tw, height: th) {
+                pb = scaled; pw = tw; ph = th
+            }
+        }
         if let sid = streamId { Self.depthHook?(pb, sid) }
-        let pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb)
-        lock.lock()
+        tagRec709(pb)
         if session == nil || pw != w || ph != h { create(pw, ph) }
-        guard let s = session else { lock.unlock(); return }
+        guard let s = session else { return }
         frameNo += 1
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let dtMs = lastFrameNs > 0 ? Double(nowNs &- lastFrameNs) / 1e6 : 1000.0
+        lastFrameNs = nowNs
+
+        // Snapshot & clear pending flags under lock, then ALWAYS unlock before calling VideoToolbox.
+        lock.lock()
+        if !qpCapped && dtMs > 140.0 {
+            pendingQpCap = true
+            forceKey = true
+            highMotionStreak = 0; calmStreak = 0
+        }
+        let applyRt = pendingRealTime; pendingRealTime = nil
+        let applyBr = pendingBitrate; pendingBitrate = nil
+        let applyQp = pendingQpCap; pendingQpCap = nil
+        if let applyQp { qpCapped = applyQp }
         let key = forceKey; forceKey = false
+        let br = bitrate
+        lock.unlock()
+
+        if let applyRt {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: applyRt ? kCFBooleanTrue : kCFBooleanFalse)
+        }
+        if let applyBr {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: applyBr))
+        }
+        if let applyQp {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: applyQp ? 18 : 42))
+        }
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
         let ww = UInt16(pw), hh = UInt16(ph), send = self.send, sid = streamId
         VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-                                        duration: .invalid, frameProperties: props, infoFlagsOut: nil) { st, _, sb in
+                                        duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] st, _, sb in
             guard st == noErr, let sb, let r = Encoder.toAnnexB(sb) else { return }
+            if let self {
+                let budgetBytes = max(4096.0, Double(br) / (8.0 * Double(max(DESK_FPS, 1))))
+                let bigFrame = Double(r.0.count) > budgetBytes * 0.65 && dtMs < 55.0
+                let smallFrame = Double(r.0.count) < budgetBytes * 0.25
+                self.lock.lock()
+                if bigFrame {
+                    self.highMotionStreak += 1
+                    self.calmStreak = 0
+                    if self.qpCapped && self.highMotionStreak >= 12 {
+                        self.pendingQpCap = false
+                    }
+                } else if smallFrame || dtMs > 100.0 {
+                    self.highMotionStreak = 0
+                    self.calmStreak += 1
+                    if !self.qpCapped && self.calmStreak >= 10 {
+                        self.pendingQpCap = true
+                        self.forceKey = true
+                    }
+                }
+                self.lock.unlock()
+            }
             var p: Data
             if let sid {
                 p = Data([8]); var i = sid.bigEndian; p.append(Data(bytes: &i, count: 4)); p.append(r.1 ? 1 : 0)
@@ -2706,7 +3658,6 @@ final class DeskEncoder {
             p.append(r.0)
             send(p)
         }
-        lock.unlock()
     }
 }
 
@@ -2804,7 +3755,8 @@ final class WindowStream: NSObject, SCStreamOutput {
         var scale = 2.0
         if let m = CGDisplayCopyDisplayMode(CGMainDisplayID()), m.width > 0 { scale = Double(m.pixelWidth) / Double(m.width) }
         var pw = Double(w.frame.width) * scale, ph = Double(w.frame.height) * scale
-        let k = min(1.0, Double(DESK_MAX_W) / max(pw, ph, 1))   // a resolución real (Retina), hasta el máximo elegido
+        // Capture native Retina window pixels (capped at 4096) and let DeskEncoder's VTPixelTransferSession average-scale to DESK_MAX_W
+        let k = min(1.0, 4096.0 / max(pw, ph, 1))
         pw *= k; ph *= k
         cfg.width = max(64, Int(pw) & ~1)
         cfg.height = max(64, Int(ph) & ~1)
@@ -3182,6 +4134,7 @@ final class Lobby {
     }
     func tick2D(gameActive: Bool) {
         inGame = gameActive
+        DeskEncoder.setGameActive(gameActive)
         let now = DispatchTime.now().uptimeNanoseconds
         if now - tick2DAt < 200_000_000 { return }
         tick2DAt = now
@@ -3256,6 +4209,32 @@ final class Lobby {
                 remoteSpaceDragResetRev = rrev
             }
         }
+        var remoteTransport: Any = NSNull()
+        var remoteAbr: Any = NSNull()
+        var remoteDisplayLock: Any = NSNull()
+        var remoteDeskSharpen: Any = NSNull()
+        var remoteTuningRev = 0
+        if let tTxt = try? String(contentsOfFile: "stream-tuning.txt", encoding: .utf8) {
+            let parts = tTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+            if parts.count >= 5, let rev = Int(parts[4]), rev > 0 {
+                let tr = parts[0].lowercased()
+                if ["auto", "udp", "tcp"].contains(tr) {
+                    remoteTransport = tr
+                    if TRANSPORT_MODE != tr {
+                        TRANSPORT_MODE = tr
+                        shared.requestKey()
+                    }
+                }
+                let abrOn = parts[1] != "0"
+                remoteAbr = abrOn
+                if ABR_ENABLED != abrOn { BitrateController.shared.setEnabled(abrOn, isCable: false) }
+                let dlOn = parts[2] != "0"
+                remoteDisplayLock = dlOn
+                DISPLAY_LOCK_ENABLED = dlOn
+                remoteDeskSharpen = parts[3] != "0"
+                remoteTuningRev = rev
+            }
+        }
         let remoteMic = MicOut.isEnabled
         let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         var remoteUpdateVer: Any = NSNull()
@@ -3283,6 +4262,9 @@ final class Lobby {
                                   "remoteHeight": remoteHeight, "remoteHeightRev": remoteHeightRev,
                                   "remoteSpaceDrag": remoteSpaceDrag, "remoteSpaceDragRev": remoteSpaceDragRev,
                                   "remoteSpaceDragResetRev": remoteSpaceDragResetRev,
+                                  "remoteTransport": remoteTransport, "remoteAbr": remoteAbr,
+                                  "remoteDisplayLock": remoteDisplayLock, "remoteDeskSharpen": remoteDeskSharpen,
+                                  "remoteTuningRev": remoteTuningRev,
                                   "remoteMic": remoteMic, "micDriver": micDriverInstalled,
                                   "remoteUpdateVer": remoteUpdateVer, "remoteUpdateUrl": remoteUpdateUrl,
                                   "remoteUpdateRev": remoteUpdateRev, "remoteUpdateRoot": remoteUpdateRoot,
@@ -4269,26 +5251,177 @@ final class NativeLink {
     private var needKey = true
     private var keyAsked = false   // (ya se pidió el cuadro completo para cuando la cola baje)
     private let sendQueue = DispatchQueue(label: "native-send", qos: .userInteractive)
+    private let udpSendQueue = DispatchQueue(label: "native-udp-send", qos: .userInteractive)
     private let shared: Shared
-    private var statSent = 0, statDropped = 0, statWaitKey = 0
+    private var statSent = 0, statDropped = 0, statWaitKey = 0, statUdpSent = 0
+    // Tier 2 UDP media transport (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM on port 9104)
+    private var udpFd: Int32 = -1
+    private var udpPeer = sockaddr_storage()
+    private var udpPeerLen: socklen_t = 0
+    private var udpReady = false
+    private var sessionId: UInt32 = UInt32.random(in: 1...UInt32.max)
+    private var frameSeq: UInt32 = 0
+    private(set) var peerIsCable = false
     var onConnect: (() -> Void)?
     var onDeskDrop: ((Data) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onUdpAck: ((UInt32, Bool) -> Void)?
+
+    var isUdpActive: Bool { lock.lock(); defer { lock.unlock() }; return udpReady && TRANSPORT_MODE != "tcp" }
 
     init(shared: Shared) {
         self.shared = shared
+        startUdpSocket()
         Thread.detachNewThread { [self] in
             while true {
                 sleep(5)
-                lock.lock(); let c = fd >= 0; let a = statSent, d = statDropped, w = statWaitKey, pe = pending
-                statSent = 0; statDropped = 0; statWaitKey = 0; lock.unlock()
-                if c { print("[quest] últimos 5 s: \(a) cuadros enviados, \(d) descartados por red, \(w) esperando cuadro completo, \(pe / 1024) KB en cola") }
+                lock.lock(); let c = fd >= 0; let a = statSent, u = statUdpSent, d = statDropped, w = statWaitKey, pe = pending
+                statSent = 0; statUdpSent = 0; statDropped = 0; statWaitKey = 0; lock.unlock()
+                if c {
+                    let modeTag = u > 0 ? "UDP+FEC (\(u))" : "TCP (\(a))"
+                    print("[quest] últimos 5 s: \(a + u) cuadros enviados [\(modeTag)], \(d) descartados por red, \(w) esperando cuadro completo, \(pe / 1024) KB en cola · ABR \(BitrateController.shared.effectiveMbps) Mbps · FEC \(ParityController.shared.currentPercent)%")
+                }
                 // Con un juego abierto: en qué se va el tiempo de cada cuadro (lo mismo que el indicador del visor)
                 let perf = Perf.shared.snapshot()
-                if c && a > 0, JSONSerialization.isValidJSONObject(perf), let j = try? JSONSerialization.data(withJSONObject: perf, options: [.sortedKeys]),
+                if c && (a + u) > 0, JSONSerialization.isValidJSONObject(perf), let j = try? JSONSerialization.data(withJSONObject: perf, options: [.sortedKeys]),
                    let t = String(data: j, encoding: .utf8) { print("[rendimiento] \(t)") }
             }
         }
+    }
+
+    private func startUdpSocket() {
+        let s = socket(AF_INET6, SOCK_DGRAM, 0)
+        guard s >= 0 else { print("[quest] UDP media socket failed"); return }
+        var one: Int32 = 1, zero: Int32 = 0, big: Int32 = 4 << 20
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = UDP_MEDIA_PORT.bigEndian
+        addr.sin6_addr = in6addr_any
+        let ok = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+            }
+        }
+        guard ok else { Darwin.close(s); print("[quest] Failed to bind UDP media port \(UDP_MEDIA_PORT)"); return }
+        udpFd = s
+        print("[quest] UDP media+FEC listener ready on [::]:\(UDP_MEDIA_PORT)")
+        Thread.detachNewThread { [self] in
+            var buf = [UInt8](repeating: 0, count: 128)
+            while true {
+                var from = sockaddr_storage()
+                var flen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+                let n = withUnsafeMutablePointer(to: &from) { fp in
+                    fp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        recvfrom(s, &buf, buf.count, 0, sa, &flen)
+                    }
+                }
+                if n < 8 { continue }
+                // 'QVBU' + sessionId(u32 BE): bind Quest UDP media peer
+                if buf[0] == 0x51 && buf[1] == 0x56 && buf[2] == 0x42 && buf[3] == 0x55 {
+                    let sid = UInt32(buf[4]) << 24 | UInt32(buf[5]) << 16 | UInt32(buf[6]) << 8 | UInt32(buf[7])
+                    var becameReady = false
+                    lock.lock()
+                    if fd >= 0 && sid == sessionId {
+                        udpPeer = from
+                        udpPeerLen = flen
+                        if !udpReady { udpReady = true; becameReady = true }
+                    }
+                    lock.unlock()
+                    if becameReady {
+                        print("[quest] UDP+FEC media link active (port \(UDP_MEDIA_PORT))")
+                        shared.requestKey()
+                    }
+                }
+                // 'QVBA' + ltrToken(u32 BE) + flags(u16 BE): zero-HOL LTR ack / recovery request
+                else if n >= 10 && buf[0] == 0x51 && buf[1] == 0x56 && buf[2] == 0x42 && buf[3] == 0x41 {
+                    let tok = UInt32(buf[4]) << 24 | UInt32(buf[5]) << 16 | UInt32(buf[6]) << 8 | UInt32(buf[7])
+                    let fl = UInt16(buf[8]) << 8 | UInt16(buf[9])
+                    onUdpAck?(tok, (fl & 1) != 0)
+                }
+            }
+        }
+    }
+
+    /// Fast zero-HOL UDP + GF(256) Reed-Solomon FEC video frame sender.
+    /// Supports up to 1024 shards (~1.2 MB/frame, 500+ Mbps H.264 @ 90 Hz) without mixing TCP/UDP out of order.
+    /// RS FEC is attached for frames up to 200 data shards (236 KB); giant frames >236 KB go as direct UDP shards.
+    func sendVideoUDP(_ annexB: Data, poseId: UInt32, isKey: Bool, isLtrRefresh: Bool, ltrToken: UInt32, elapsedTenths: UInt16) -> Bool {
+        let maxPayload = 1180 // Fits inside IPv6 1280 MTU with 40B IPv6 + 8B UDP + 32B QVF1 header
+        let maxUdpFrameBytes = 1024 * maxPayload
+        guard annexB.count > 0 && annexB.count <= maxUdpFrameBytes else { return false }
+        lock.lock()
+        guard fd >= 0, udpFd >= 0, udpReady, TRANSPORT_MODE != "tcp" else { lock.unlock(); return false }
+        if needKey && !isKey && !isLtrRefresh { statWaitKey += 1; lock.unlock(); return true }
+        needKey = false; keyAsked = false
+        frameSeq &+= 1
+        let seq = frameSeq
+        let sock = udpFd
+        let peerCopy = udpPeer
+        let peerLenCopy = udpPeerLen
+        statUdpSent += 1
+        lock.unlock()
+
+        let totalBytes = annexB.count
+        let k = (totalBytes + maxPayload - 1) / maxPayload
+        let shardLen = (totalBytes + k - 1) / k
+        let m = k <= 200 ? ParityController.shared.parityCount(for: k) : 0
+        let flags: UInt8 = (isKey ? 1 : 0) | (isLtrRefresh ? 2 : 0)
+
+        udpSendQueue.async {
+            let parityShards: [[UInt8]] = annexB.withUnsafeBytes { raw in
+                guard m > 0, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
+                return RSCodec.shared.encodeParity(payload: base, totalLen: totalBytes, k: k, m: m, shardLen: shardLen)
+            }
+            var pkt = [UInt8](repeating: 0, count: 32 + shardLen)
+            pkt[0] = 0x51; pkt[1] = 0x56; pkt[2] = 0x46; pkt[3] = 0x31 // 'QVF1'
+            pkt[4]  = UInt8((seq >> 24) & 0xFF);        pkt[5]  = UInt8((seq >> 16) & 0xFF)
+            pkt[6]  = UInt8((seq >> 8) & 0xFF);         pkt[7]  = UInt8(seq & 0xFF)
+            pkt[8]  = UInt8((poseId >> 24) & 0xFF);     pkt[9]  = UInt8((poseId >> 16) & 0xFF)
+            pkt[10] = UInt8((poseId >> 8) & 0xFF);      pkt[11] = UInt8(poseId & 0xFF)
+            pkt[12] = UInt8((ltrToken >> 24) & 0xFF);   pkt[13] = UInt8((ltrToken >> 16) & 0xFF)
+            pkt[14] = UInt8((ltrToken >> 8) & 0xFF);    pkt[15] = UInt8(ltrToken & 0xFF)
+            pkt[16] = UInt8((totalBytes >> 24) & 0xFF); pkt[17] = UInt8((totalBytes >> 16) & 0xFF)
+            pkt[18] = UInt8((totalBytes >> 8) & 0xFF);  pkt[19] = UInt8(totalBytes & 0xFF)
+            pkt[22] = UInt8((k >> 8) & 0xFF);           pkt[23] = UInt8(k & 0xFF)
+            pkt[24] = UInt8((m >> 8) & 0xFF);           pkt[25] = UInt8(m & 0xFF)
+            pkt[26] = UInt8((elapsedTenths >> 8) & 0xFF); pkt[27] = UInt8(elapsedTenths & 0xFF)
+            pkt[28] = flags; pkt[29] = 0; pkt[30] = 0; pkt[31] = 0
+
+            var dest = peerCopy
+            let totalShards = k + m
+            annexB.withUnsafeBytes { raw in
+                guard let srcBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                pkt.withUnsafeMutableBytes { pktRaw in
+                    let dstBase = pktRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    withUnsafePointer(to: &dest) { dp in
+                        dp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            for idx in 0..<totalShards {
+                                dstBase[20] = UInt8((idx >> 8) & 0xFF)
+                                dstBase[21] = UInt8(idx & 0xFF)
+                                if idx < k {
+                                    let off = idx * shardLen
+                                    let avail = max(0, min(shardLen, totalBytes - off))
+                                    if avail > 0 { memcpy(dstBase + 32, srcBase + off, avail) }
+                                    if avail < shardLen { memset(dstBase + 32 + avail, 0, shardLen - avail) }
+                                } else {
+                                    let pIdx = idx - k
+                                    _ = parityShards[pIdx].withUnsafeBytes { pr in
+                                        memcpy(dstBase + 32, pr.baseAddress!, shardLen)
+                                    }
+                                }
+                                _ = sendto(sock, dstBase, 32 + shardLen, 0, sa, peerLenCopy)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true
     }
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return fd >= 0 }
@@ -4477,16 +5610,22 @@ final class NativeLink {
                 tv = timeval(tv_sec: 0, tv_usec: 0)
                 setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 // Una sola app a la vez: la nueva reemplaza a la anterior
+                let isCable = ip.hasPrefix("fe80") || ip == "127.0.0.1"
+                let newSid = UInt32.random(in: 1...UInt32.max)
                 lock.lock()
                 if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
                 fd = c; needKey = true; keyAsked = false; pending = 0
+                udpReady = false; sessionId = newSid; frameSeq = 0; peerIsCable = isCable
                 lock.unlock()
-                print("[quest] App del Quest conectada desde \(ip)")
+                ParityController.shared.reset(isCable: isCable)
+                BitrateController.shared.reset(ceilingBps: BITRATE, isCable: isCable, fps: FPS)
+                DisplayLock.shared.reset(fps: FPS)
+                print("[quest] App del Quest conectada desde \(ip) (\(isCable ? "USB-C" : "Wi-Fi"))")
                 var okMsg = Data([3])
                 okMsg.append(Data((newToken.map { "{\"type\":\"auth\",\"ok\":true,\"token\":\"\($0)\"}" } ?? "{\"type\":\"auth\",\"ok\":true}").utf8))
                 send(okMsg)
                 var cfg = Data([3])
-                cfg.append(Data("{\"type\":\"config\",\"eye\":\(EYE),\"fps\":\(FPS),\"vw\":\(W),\"vh\":\(H),\"fov\":\"\(FOVEA.on ? FOVEA.text : "0")\",\"codec\":\"\(CODEC_HEVC ? "hevc" : "h264")\"}".utf8))
+                cfg.append(Data("{\"type\":\"config\",\"eye\":\(EYE),\"fps\":\(FPS),\"vw\":\(W),\"vh\":\(H),\"fov\":\"\(FOVEA.on ? FOVEA.text : "0")\",\"codec\":\"\(CODEC_HEVC ? "hevc" : "h264")\",\"udpPort\":\(UDP_MEDIA_PORT),\"sessionId\":\(newSid),\"transport\":\"\(TRANSPORT_MODE)\",\"abr\":\(ABR_ENABLED),\"displayLock\":\(DISPLAY_LOCK_ENABLED)}".utf8))
                 send(cfg)
                 shared.requestKey()
                 onConnect?()
@@ -4499,7 +5638,7 @@ final class NativeLink {
                         handler(body)
                     }
                     sendQueue.sync {}   // que no quede nada escribiendo en este socket
-                    lock.lock(); let gone = fd == c; if gone { fd = -1 }; lock.unlock()
+                    lock.lock(); let gone = fd == c; if gone { fd = -1; udpReady = false }; lock.unlock()
                     Darwin.close(c)
                     if gone { onDisconnect?() }
                     print("[quest] App del Quest desconectada")
@@ -4539,9 +5678,21 @@ final class Perf {
         o["recibidos"] = nMac
         o["saltados"] = dropped
         o["termico"] = ProcessInfo.processInfo.thermalState.rawValue   // (0 normal · 1 tibia · 2 caliente: baja la velocidad · 3 crítica)
+        o["abrMbps"] = BitrateController.shared.effectiveMbps
+        o["fecPct"] = ParityController.shared.currentPercent
+        o["paceMs"] = DisplayLock.shared.currentWaitMs
+        if let t = extraTransport { o["transport"] = t }
+        if let lr = extraLtrRef { o["ltrRef"] = lr }
+        if let ir = extraIdrRec { o["idrRec"] = ir }
         sumMac = 0; nMac = 0; sumEnc = 0; nEnc = 0; dropped = 0; sumMacGpu = 0; nMacGpu = 0
         last = o; lastAt = now
         return o
+    }
+    private var extraTransport: String? = nil
+    private var extraLtrRef: Int? = nil
+    private var extraIdrRec: Int? = nil
+    func setLinkTelemetry(transport: String, ltrRef: Int, idrRec: Int) {
+        lock.lock(); extraTransport = transport; extraLtrRef = ltrRef; extraIdrRec = idrRec; lock.unlock()
     }
 }
 
@@ -4822,6 +5973,10 @@ struct InMsg: Decodable {
     let state: String?; let pct: Int?; let ver: String?
     // Bidirectional live preferences synced with Obelisk FX
     let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?; let height: Double?; let spaceDrag: Int?
+    let transport: String?; let abr: Bool?; let displayLock: Bool?; let deskSharpen: Bool?
+    // Tier 2 Quest telemetry uplink (vstats / LTR ack)
+    let shown: Int?; let missed: Int?; let fecOk: Int?; let fecBad: Int?
+    let leadMs: Double?; let decMs: Double?; let netMs: Double?; let periodMs: Double?; let ltrAck: UInt32?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -6725,7 +7880,30 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     guard let m = try? questDecoder.decode(InMsg.self, from: line) else { return }
     if fromWeb && m.type != "pose" && m.type != "key" { return }
     if m.type == "key" {
-        shared.requestKey()
+        encoder.requestRecovery(preferLtr: native.isUdpActive)
+    } else if m.type == "ltr_req" {
+        encoder.requestRecovery(preferLtr: true)
+    } else if m.type == "vstats" {
+        if let tok = m.ltrAck, tok != 0 { encoder.acknowledgeLtr(tok) }
+        let shown = m.shown ?? 0, missed = m.missed ?? 0
+        let fecOk = m.fecOk ?? 0, fecBad = m.fecBad ?? 0
+        let leadMs = m.leadMs ?? 0, decMs = m.decMs ?? 0
+        let netMs = m.netMs ?? 0, periodMs = m.periodMs ?? (1000.0 / Double(max(FPS, 60)))
+        ParityController.shared.noteReport(shown: shown, fecOk: fecOk, fecBad: fecBad)
+        BitrateController.shared.ingest(shown: shown, missed: missed, fecBad: fecBad, netMs: netMs, periodMs: periodMs)
+        DisplayLock.shared.noteReport(shown: shown, missed: missed, leadMs: leadMs, decMs: decMs, netMs: netMs, periodMs: periodMs)
+        if shared.gameActive {
+            let nudge = DisplayLock.shared.preRenderPhaseNudgeMs()
+            if abs(nudge) >= 0.08 {
+                game.sendLine(Data(String(format: "{\"dlPhaseMs\":%.3f}", nudge).utf8))
+            }
+        }
+        let ls = encoder.ltr.stats()
+        let tr = native.isUdpActive ? "udp" : "tcp"
+        Perf.shared.setLinkTelemetry(transport: tr, ltrRef: ls.refreshes, idrRec: ls.idrs)
+        toHost(["qvb": "link_telemetry", "transport": tr, "abrMbps": BitrateController.shared.effectiveMbps,
+                "fecPct": ParityController.shared.currentPercent, "ltrRef": ls.refreshes, "idrRec": ls.idrs,
+                "paceMs": DisplayLock.shared.currentWaitMs, "usb": native.peerIsCable])
     } else if m.type == "deskkey" {
         renderer.lobby?.requestDeskKey()
     } else if m.type == "log", let t = m.msg {
@@ -6774,6 +7952,16 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let c = m.cableOnly { o["cableOnly"] = c }
         if let ht = m.height { o["height"] = ht > 0.5 ? ht : 0.0 }
         if let sd = m.spaceDrag { o["spaceDrag"] = max(0, min(2, sd)) }
+        if let tr = m.transport, ["auto", "udp", "tcp"].contains(tr.lowercased()) {
+            let v = tr.lowercased(); o["transport"] = v
+            if TRANSPORT_MODE != v { TRANSPORT_MODE = v; shared.requestKey() }
+        }
+        if let ab = m.abr {
+            o["abr"] = ab
+            BitrateController.shared.setEnabled(ab, isCable: native.peerIsCable)
+        }
+        if let dl = m.displayLock { o["displayLock"] = dl; DISPLAY_LOCK_ENABLED = dl }
+        if let ds = m.deskSharpen { o["deskSharpen"] = ds }
         if let mc = m.mic {
             o["mic"] = mc
             try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)
@@ -6789,6 +7977,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     } else if ["launch", "report", "quitgame", "desk", "mouse", "win", "wmouse", "wsize", "monitor", "depth3d", "deskcfg", "settings", "deskdisp", "dispswap"].contains(m.type) {
         renderQueue.async { renderer.lobby?.handle2D(m) }
     } else if m.type == "pose", let id = m.id, let vs = m.views {
+        DisplayLock.shared.notePoseArrival()
         if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
         if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
         game.sendLine(line)
@@ -6806,6 +7995,17 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
 
 let native = NativeLink(shared: shared)
 Link.mirror = { native.send($0) }
+Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
+    native.sendVideoUDP(annexB, poseId: poseId, isKey: isKey, isLtrRefresh: isLtrRefresh, ltrToken: ltrToken, elapsedTenths: elapsed)
+}
+native.onUdpAck = { tok, reqRec in
+    if tok != 0 { encoder.acknowledgeLtr(tok) }
+    if reqRec { encoder.requestRecovery(preferLtr: true) }
+}
+BitrateController.shared.onTargetChange = { bps in
+    encoder.setLiveBitrate(bps)
+    print("[abr] Live bitrate target -> \(bps / 1_000_000) Mbps")
+}
 HeadCam.shared.send = { var d = Data([3]); d.append(Data($0.utf8)); native.send(d) }
 renderer.lobby?.isNative = { native.isConnected }
 renderer.lobby?.sendNative = { native.send($0) }

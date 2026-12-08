@@ -37,6 +37,7 @@ struct VRView: View {
                 trackingSection
                 headsetSection
                 runtimeSection
+                advancedSection
                 attributionSection
             }
             .frame(maxWidth: Self.contentWidth, alignment: .leading)
@@ -1112,6 +1113,80 @@ struct VRView: View {
             && vr.runtimeInfo.steamvrDriverBundled
     }
 
+    // MARK: Advanced (Transport, ABR, Display Lock, Desktop Sharpening)
+
+    private var advancedSection: some View {
+        GamePageSection(title: "Advanced") {
+            ObeliskCard {
+                ObeliskRow(title: "Video Transport") {
+                    SymbolTile(name: "waveform.path.ecg", colors: vr.videoTransport == .tcp ? TileColors.graphite : TileColors.blue)
+                } detail: {
+                    if vr.linkTelemetry.isLive {
+                        let t = vr.linkTelemetry
+                        let modeLabel = t.transport == "udp" ? "UDP + FEC + LTR" : "TCP"
+                        let linkLabel = t.usb ? "USB-C" : "Wi-Fi"
+                        Text("Live: \(modeLabel) (\(linkLabel)) · \(t.abrMbps) Mbps · FEC \(t.fecPct)% · LTR \(t.ltrRef) / IDR \(t.idrRec) · Pace \(String(format: "%.1f", t.paceMs)) ms")
+                    } else {
+                        Text("UDP + Reed-Solomon FEC + VideoToolbox LTR eliminates Wi-Fi micro-freezes without waiting on TCP retransmissions. Falls back cleanly to TCP for older APKs.")
+                    }
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Video Transport",
+                        value: vr.videoTransport.title,
+                        selection: Binding(get: { vr.videoTransport }, set: { vr.videoTransport = $0 }),
+                        identifier: "vr-video-transport"
+                    ) {
+                        ForEach(VRVideoTransport.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Adaptive Bitrate (ABR)") {
+                    SymbolTile(name: "gauge.with.dots.needle.67percent", colors: vr.adaptiveBitrate ? TileColors.green : TileColors.graphite)
+                } detail: {
+                    Text("Starts Wi-Fi safely without bufferbloat stalls, drops bitrate quickly on congestion bursts, and ramps back to your target ceiling once calm.")
+                } accessory: {
+                    Toggle("Adaptive Bitrate (ABR)",
+                           isOn: Binding(get: { vr.adaptiveBitrate }, set: { vr.adaptiveBitrate = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Display Lock Pacing") {
+                    SymbolTile(name: "clock.arrow.trianglehead.2.counterclockwise.rotate.90", colors: vr.displayLockPacing ? TileColors.blue : TileColors.graphite)
+                } detail: {
+                    Text("Aligns Mac VideoToolbox encoding with the Quest compositor VSync grid so frames arrive right before pick with lower motion-to-photon latency.")
+                } accessory: {
+                    Toggle("Display Lock Pacing",
+                           isOn: Binding(get: { vr.displayLockPacing }, set: { vr.displayLockPacing = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Desktop Text Sharpening") {
+                    SymbolTile(name: "textformat.size.larger", colors: vr.desktopSharpening ? TileColors.gold : TileColors.graphite)
+                } detail: {
+                    Text("Uses Quest compositor Normal Sharpening, hardware VTPixelTransfer average scaling, and a dynamic QP ≤ 18 text ceiling for crisp Mac desktop panels.")
+                } accessory: {
+                    Toggle("Desktop Text Sharpening",
+                           isOn: Binding(get: { vr.desktopSharpening }, set: { vr.desktopSharpening = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                }
+            }
+        }
+    }
+
     // MARK: Attribution (VRmin GPL-3.0 Section 7)
 
     private var attributionSection: some View {
@@ -1218,7 +1293,7 @@ private struct VRminReleaseNotesView: View {
 }
 
 /// Modal sheet displaying full VRmin Quest companion release notes ("What's New").
-private struct VRminReleaseNotesSheet: View {
+struct VRminReleaseNotesSheet: View {
     let release: VRminReleaseInfo
     let device: VRminHeadsetDevice?
     let canUpdate: Bool

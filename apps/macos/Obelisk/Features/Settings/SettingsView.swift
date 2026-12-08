@@ -490,14 +490,28 @@ struct SettingsView: View {
     }
 
     private var version: some View {
-        ObeliskRow(title: L10n.string("ui.settings.version", AppIdentity.version)) {
-            SymbolTile(name: "info", colors: TileColors.grey)
+        let updateVer = model.updates.availableUpdateVersion
+        return ObeliskRow(title: L10n.string("ui.settings.version", AppIdentity.version)) {
+            SymbolTile(name: updateVer != nil ? "arrow.down.circle.fill" : "info",
+                       colors: updateVer != nil ? TileColors.blue : TileColors.grey)
         } detail: {
-            Text(L10n.string("ui.settings.version_description", AppIdentity.name))
+            if let updateVer {
+                Text(model.updates.isUpdateReadyToInstall
+                     ? "\(AppIdentity.name) \(updateVer) is ready to install"
+                     : "\(AppIdentity.name) \(updateVer) is available")
+            } else {
+                Text(L10n.string("ui.settings.version_description", AppIdentity.name))
+            }
         } accessory: {
-            GlassCapsuleButton(title: L10n.string("ui.settings.check_updates"), systemImage: "arrow.clockwise",
-                                identifier: "settings-check-updates", action: model.updates.check)
-                .disabled(!model.updates.canCheck)
+            if updateVer != nil {
+                AccentCapsuleButton(title: "Update", identifier: "settings-check-updates",
+                                    action: model.updates.check)
+                    .disabled(!model.updates.canCheck)
+            } else {
+                GlassCapsuleButton(title: L10n.string("ui.settings.check_updates"), systemImage: "arrow.clockwise",
+                                   identifier: "settings-check-updates", action: model.updates.check)
+                    .disabled(!model.updates.canCheck)
+            }
         }
     }
 

@@ -24,6 +24,7 @@ struct GameDetailPage<Model: LibraryStorefront, HeroArtwork: View, Cover: View, 
     @State private var showsVRSwitch = false
     @State private var savedVRMode: LaunchVrMode = .off
     @State private var vrRefreshToken = 0
+    @State private var showingVRminNotes = false
     @Environment(\.gameTransition) private var transition
     @Environment(\.storefrontBar) private var bar
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -107,6 +108,20 @@ struct GameDetailPage<Model: LibraryStorefront, HeroArtwork: View, Cover: View, 
             LaunchSettingsSheet(model: $0, gameName: name)
         }
         .sheet(item: $versions) { GameVersionsSheet(model: $0, gameName: name) }
+        .sheet(isPresented: $showingVRminNotes) {
+            if let vr = appModel?.vr, let release = vr.latestVRminRelease {
+                VRminReleaseNotesSheet(
+                    release: release,
+                    device: vr.detectedQuestDevice,
+                    canUpdate: vr.isVRminUpdateAvailable && vr.canUpdateDetectedQuest,
+                    isUpdating: vr.isUpdatingVRmin,
+                    onUpdate: {
+                        showingVRminNotes = false
+                        vr.installLatestVRmin()
+                    }
+                )
+            }
+        }
         .task(id: "\(installations.selectedReceipt?.id ?? "")|\(installations.selectedReceipt?.directory ?? "")|\(vrRefreshToken)") {
             await loadVRModeState()
         }
@@ -237,6 +252,14 @@ struct GameDetailPage<Model: LibraryStorefront, HeroArtwork: View, Cover: View, 
                                               label: L10n.string("ui.game.download_settings_named", name),
                                               help: L10n.string("ui.game.download_settings"),
                                               identifier: "game-download-settings") { showVersions() }
+                    }
+                    if let vr = appModel?.vr,
+                       installations.selectedReceipt?.platform == .windows,
+                       showsVRSwitch || savedVRMode != .off,
+                       vr.shouldShowVRminUpdateBanner {
+                        GameVRminUpdatePill(vr: vr) {
+                            showingVRminNotes = true
+                        }
                     }
                 }
                 .padding(.top, 18)

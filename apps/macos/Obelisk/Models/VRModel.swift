@@ -160,6 +160,37 @@ enum VRSpaceDragMode: Int, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum VRVideoTransport: String, CaseIterable, Identifiable, Sendable {
+    case auto = "auto"
+    case udp = "udp"
+    case tcp = "tcp"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "Automatic (UDP + FEC)"
+        case .udp: "UDP + FEC + LTR"
+        case .tcp: "TCP (Legacy)"
+        }
+    }
+}
+
+struct VRLinkTelemetry: Equatable, Sendable {
+    var transport: String = ""
+    var abrMbps: Int = 0
+    var fecPct: Int = 0
+    var ltrRef: Int = 0
+    var idrRec: Int = 0
+    var paceMs: Double = 0
+    var usb: Bool = false
+    var updatedAt: Date = .distantPast
+
+    var isLive: Bool {
+        !transport.isEmpty && Date().timeIntervalSince(updatedAt) < 5.0
+    }
+}
+
 /// An installed Windows game discovered across Obelisk's storefronts for VR play.
 struct VRGameItem: Identifiable, Sendable {
     let id: String
@@ -290,6 +321,8 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onWakeRequest: @Sendable () -> Void
         let onSettingsUpdate: @Sendable (Int?, Int?, Int?, Int?, String?, String?, String?) -> Void
         let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?, Int?) -> Void
+        let onTuningPrefUpdate: @Sendable (String?, Bool?, Bool?, Bool?) -> Void
+        let onLinkTelemetry: @Sendable (VRLinkTelemetry) -> Void
         let onGameConfigUpdate: @Sendable (Int?) -> Void
         let onPlayGameWithQuality: @Sendable (String?, Int, Int?, Int, Int, String) -> Void
         let onLaunchGame: @Sendable (String) -> Void
@@ -482,6 +515,26 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             (obj["height"] as? NSNumber)?.doubleValue,
                             obj["spaceDrag"] as? Int
                         )
+                        if obj["transport"] != nil || obj["abr"] != nil || obj["displayLock"] != nil || obj["deskSharpen"] != nil {
+                            self.handlers.onTuningPrefUpdate(
+                                obj["transport"] as? String,
+                                obj["abr"] as? Bool,
+                                obj["displayLock"] as? Bool,
+                                obj["deskSharpen"] as? Bool
+                            )
+                        }
+                    case "link_telemetry":
+                        let t = VRLinkTelemetry(
+                            transport: (obj["transport"] as? String) ?? "",
+                            abrMbps: (obj["abrMbps"] as? Int) ?? 0,
+                            fecPct: (obj["fecPct"] as? Int) ?? 0,
+                            ltrRef: (obj["ltrRef"] as? Int) ?? 0,
+                            idrRec: (obj["idrRec"] as? Int) ?? 0,
+                            paceMs: (obj["paceMs"] as? NSNumber)?.doubleValue ?? 0,
+                            usb: (obj["usb"] as? Bool) ?? false,
+                            updatedAt: Date()
+                        )
+                        self.handlers.onLinkTelemetry(t)
                     case "gamecfg":
                         self.handlers.onGameConfigUpdate(obj["scale"] as? Int)
                     case "playgame":
@@ -895,6 +948,41 @@ final class VRModel {
         }
     }
 
+    /// Video transport mode (`auto` UDP+FEC+LTR, `udp`, or legacy `tcp`), synced live with VRmin.
+    var videoTransport: VRVideoTransport {
+        didSet {
+            defaults.set(videoTransport.rawValue, forKey: Keys.videoTransport)
+            persistStreamTuning(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// 1 Hz adaptive bitrate controller (starts Wi-Fi safely, cuts on bursts, ramps cleanly back to ceiling).
+    var adaptiveBitrate: Bool {
+        didSet {
+            defaults.set(adaptiveBitrate, forKey: Keys.adaptiveBitrate)
+            persistStreamTuning(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// Compositor-grid Display Lock pacing (aligns Mac encode timing with Quest VSync pick).
+    var displayLockPacing: Bool {
+        didSet {
+            defaults.set(displayLockPacing, forKey: Keys.displayLockPacing)
+            persistStreamTuning(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// Quest compositor Normal Sharpening on desktop and floating window panels.
+    var desktopSharpening: Bool {
+        didSet {
+            defaults.set(desktopSharpening, forKey: Keys.desktopSharpening)
+            persistStreamTuning(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// Live transport, ABR, FEC, LTR, and Display Lock pacing telemetry from ObeliskVRRenderer.
+    var linkTelemetry = VRLinkTelemetry()
+
     var customSteamVRPath: String {
         didSet {
             defaults.set(customSteamVRPath, forKey: Keys.steamVRPath)
@@ -987,6 +1075,11 @@ final class VRModel {
         static let spaceDragMode = "obelisk.vr.spaceDragMode"
         static let spaceDragRev = "obelisk.vr.spaceDragRev"
         static let spaceDragResetRev = "obelisk.vr.spaceDragResetRev"
+        static let videoTransport = "obelisk.vr.videoTransport"
+        static let adaptiveBitrate = "obelisk.vr.adaptiveBitrate"
+        static let displayLockPacing = "obelisk.vr.displayLockPacing"
+        static let desktopSharpening = "obelisk.vr.desktopSharpening"
+        static let streamTuningRev = "obelisk.vr.streamTuningRev"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -1043,6 +1136,10 @@ final class VRModel {
         useQuestMic = defaults.object(forKey: Keys.useQuestMic) as? Bool ?? true
         playHeightM = Self.snapPlayHeight(defaults.double(forKey: Keys.playHeightM))
         spaceDragMode = VRSpaceDragMode(rawValue: defaults.integer(forKey: Keys.spaceDragMode)) ?? .off
+        videoTransport = VRVideoTransport(rawValue: defaults.string(forKey: Keys.videoTransport) ?? "") ?? .auto
+        adaptiveBitrate = defaults.object(forKey: Keys.adaptiveBitrate) as? Bool ?? true
+        displayLockPacing = defaults.object(forKey: Keys.displayLockPacing) as? Bool ?? true
+        desktopSharpening = defaults.object(forKey: Keys.desktopSharpening) as? Bool ?? true
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -1071,6 +1168,7 @@ final class VRModel {
             persistCableOnlyToggle(cableOnly, bumpRev: false)
             persistPlayHeight(playHeightM, bumpRev: false)
             persistSpaceDrag(spaceDragMode, bumpRev: false)
+            persistStreamTuning(bumpRev: false)
             refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
@@ -1368,6 +1466,9 @@ final class VRModel {
         env["VR_AUDIO"] = audioRouting == .mac ? "0" : "1"
         env["VR_AUDIO_MAC"] = audioRouting == .quest ? "0" : "1"
         env["VR_CABLE_ONLY"] = cableOnly ? "1" : "0"
+        env["VR_TRANSPORT"] = videoTransport.rawValue
+        env["VR_ABR"] = adaptiveBitrate ? "1" : "0"
+        env["VR_DISPLAY_LOCK"] = displayLockPacing ? "1" : "0"
         env["VR_FACE_TRACKING"] = faceTrackingOSC ? "1" : "0"
         env["VR_SLIMEVR_VMC"] = slimeVRFeeder ? "1" : "0"
         env["VR_MIC"] = useQuestMic ? "quest" : ""
@@ -2224,6 +2325,19 @@ final class VRModel {
         persistSpaceDrag(spaceDragMode, bumpRev: false, bumpReset: true)
     }
 
+    private func persistStreamTuning(bumpRev: Bool = true) {
+        guard !AppIdentity.isTestHost else { return }
+        var rev = defaults.integer(forKey: Keys.streamTuningRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.streamTuningRev)
+        }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("stream-tuning.txt")
+        let line = "\(videoTransport.rawValue)\t\(adaptiveBitrate ? 1 : 0)\t\(displayLockPacing ? 1 : 0)\t\(desktopSharpening ? 1 : 0)\t\(rev)\n"
+        try? line.write(to: file, atomically: true, encoding: .utf8)
+    }
+
     private func persistFaceTrackingToggle(_ on: Bool) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
@@ -2439,6 +2553,30 @@ final class VRModel {
                     if let spaceDrag, let mode = VRSpaceDragMode(rawValue: spaceDrag), self.spaceDragMode != mode {
                         self.spaceDragMode = mode
                     }
+                }
+            },
+            onTuningPrefUpdate: { [weak self] transport, abr, displayLock, deskSharpen in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncingFromQuest = true
+                    defer { self.syncingFromQuest = false }
+                    if let transport, let mode = VRVideoTransport(rawValue: transport.lowercased()), self.videoTransport != mode {
+                        self.videoTransport = mode
+                    }
+                    if let abr, self.adaptiveBitrate != abr {
+                        self.adaptiveBitrate = abr
+                    }
+                    if let displayLock, self.displayLockPacing != displayLock {
+                        self.displayLockPacing = displayLock
+                    }
+                    if let deskSharpen, self.desktopSharpening != deskSharpen {
+                        self.desktopSharpening = deskSharpen
+                    }
+                }
+            },
+            onLinkTelemetry: { [weak self] telemetry in
+                Task { @MainActor [weak self] in
+                    self?.linkTelemetry = telemetry
                 }
             },
             onGameConfigUpdate: { [weak self] scale in
