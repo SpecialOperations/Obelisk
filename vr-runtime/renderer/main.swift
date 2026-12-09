@@ -103,7 +103,7 @@ final class Foveator {
     /// (siempre: también agranda con MetalFX la imagen del juego dibujada más chica y la ubica si se recortó el campo de visión)
     static let shared: Foveator? = Foveator()
     let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture
-    let eyesNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
+    let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
     private var src: MTLTexture?
     init?() {
@@ -218,6 +218,40 @@ final class Foveator {
             float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
             dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
         }
+        // Zero-blit fast path: sample directly from side-by-side shared game texture into Rec.709 NV12
+        // dims = (ew, eh, srcW, srcH)
+        kernel void sbs_to_nv12(texture2d<float, access::sample> sbs [[texture(0)]],
+                                texture2d<float, access::write> dstY [[texture(1)]],
+                                texture2d<float, access::write> dstUV [[texture(2)]],
+                                constant uint4 &dims [[buffer(0)]],
+                                uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint outEyeW = dstY.get_width() / 2u;
+            uint outH = dstY.get_height();
+            uint eye = (x0 >= outEyeW) ? 1u : 0u;
+            uint ex0 = eye ? (x0 - outEyeW) : x0;
+            float ew = float(dims.x), eh = float(dims.y);
+            float invSrcW = 1.0 / float(dims.z), invSrcH = 1.0 / float(dims.w);
+            float sx = ew / float(outEyeW), sy = eh / float(outH);
+            float baseX = float(eye * dims.x);
+            constexpr sampler smp(filter::linear, address::clamp_to_edge);
+            float u0 = (baseX + (float(ex0) + 0.5) * sx) * invSrcW;
+            float u1 = (baseX + (float(ex0 + 1u) + 0.5) * sx) * invSrcW;
+            float v0 = ((float(y0) + 0.5) * sy) * invSrcH;
+            float v1 = ((float(y0 + 1u) + 0.5) * sy) * invSrcH;
+            float3 c00 = sbs.sample(smp, float2(u0, v0)).rgb;
+            float3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
+            float3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
+            float3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
+            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
+            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+        }
         kernel void bgra_to_nv12(texture2d<float, access::read> src [[texture(0)]],
                                  texture2d<float, access::write> dstY [[texture(1)]],
                                  texture2d<float, access::write> dstUV [[texture(2)]],
@@ -279,6 +313,7 @@ final class Foveator {
             qd.colorAttachments[0].sourceAlphaBlendFactor = .one; qd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             quadPipe = try d.makeRenderPipelineState(descriptor: qd)
             eyesNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_to_nv12")!)
+            sbsNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_to_nv12")!)
             bgraNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "bgra_to_nv12")!)
             fovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "ffov_nv12")!)
         } catch { print("ERROR (foveated encoding): \(error)"); return nil }
@@ -353,7 +388,7 @@ final class Foveator {
     /// gpu: la memoria compartida vista por la GPU y dónde empieza el cuadro: la imagen se copia en la GPU directo desde
     /// ahí (sin pasar por el procesador: menos espera). Sin ella, se copia con el procesador.
     func warpPixels(_ ptr: UnsafeRawPointer, ew: Int, eh: Int, isRGBA: Bool, rects: [SIMD4<Float>], into pb: CVPixelBuffer,
-                    quads: [GameQuad] = [], gpu: (MTLBuffer, Int)? = nil) -> Bool {
+                    quads: [GameQuad] = [], gpu: (MTLBuffer, Int)? = nil, skipMacUpscale: Bool = false) -> Bool {
         let fmt: MTLPixelFormat = isRGBA ? .rgba8Unorm : .bgra8Unorm
         let mode: MTLStorageMode = gpu != nil ? .private : .shared
         var qt: [(MTLTexture, GameQuad)] = []
@@ -364,7 +399,7 @@ final class Foveator {
             if gpu == nil { tx.replace(region: MTLRegionMake2D(0, 0, q.w, q.h), mipmapLevel: 0, withBytes: q.pixels, bytesPerRow: q.w * 4) }
             qt.append((tx, q))
         }
-        return warpCore(ew: ew, eh: eh, store: fmt, view: fmt, inMode: mode, rects: rects, into: pb, quads: qt) { cb, e, inT in
+        return warpCore(ew: ew, eh: eh, store: fmt, view: fmt, inMode: mode, rects: rects, into: pb, quads: qt, skipMacUpscale: skipMacUpscale) { cb, e, inT in
             guard let g = gpu else {
                 inT.replace(region: MTLRegionMake2D(0, 0, ew, eh), mipmapLevel: 0, withBytes: ptr + e * ew * 4, bytesPerRow: ew * 2 * 4)
                 return
@@ -388,11 +423,70 @@ final class Foveator {
     /// Lo mismo, con el cuadro ya en la GPU (copia directa: una textura compartida con el juego, los dos ojos lado a lado)
     /// onSourceRead: se llama cuando la GPU terminó de copiar src (el juego ya puede volver a usar su textura)
     /// onComplete: si se provee, evita esperar sincrónicamente en la CPU (cb.waitUntilCompleted) y entrega el resultado cuando termina la GPU.
+    /// skipMacUpscale: when true (Headset SGSR upscale enabled), skip MetalFX and encode directly at rendered size.
     @discardableResult
     func warpTexture(_ src: MTLTexture, ew: Int, eh: Int, rects: [SIMD4<Float>], into pb: CVPixelBuffer, quads: [GameQuad] = [],
-                     onSourceRead: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil) -> Bool {
+                     skipMacUpscale: Bool = false, onSourceRead: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil) -> Bool {
         // (se lee como colores sin convertir, igual que los píxeles por memoria)
         let view: MTLPixelFormat = src.pixelFormat == .rgba8Unorm_srgb ? .rgba8Unorm : src.pixelFormat == .bgra8Unorm_srgb ? .bgra8Unorm : src.pixelFormat
+        let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
+        let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
+        let needsMetalFX = !skipMacUpscale && (outW / 2 > ew + 8 || outH > eh + 8)
+        // Zero-blit single-pass fast path: sample directly from the shared NEPTUNE_DMTX texture into NV12
+        // without copying into intermediate eyeIn[0..1] textures or launching a second cbFill command buffer.
+        if isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
+            && src.usage.contains(.shaderRead) && (src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
+            let srcSample: MTLTexture? = (src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view)
+            if let sTex = srcSample {
+                let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+                var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
+                let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
+                let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
+                if ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
+                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+                   let cb = queue.makeCommandBuffer() {
+                    var dims = SIMD4<UInt32>(UInt32(ew), UInt32(eh), UInt32(sTex.width), UInt32(sTex.height))
+                    dispatchNv12(cb, pipe: sbsNv12Pipe, w: outW, h: outH) { ce in
+                        ce.setTexture(sTex, index: 0)
+                        ce.setTexture(ty, index: 1)
+                        ce.setTexture(tuv, index: 2)
+                        ce.setBytes(&dims, length: 16, index: 0)
+                    }
+                    let keepRefs: [AnyObject] = [cy, cuv, sTex]
+                    if let onComplete {
+                        cb.addCompletedHandler { [weak self] doneCb in
+                            withExtendedLifetime(keepRefs) { }
+                            onSourceRead?()
+                            let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime ? (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000 : 0
+                            if let self {
+                                self.lastGpuMs = gpuMs
+                                if doneCb.status == .error {
+                                    self.fail("la GPU dio un error: \(doneCb.error.map { "\($0)" } ?? "?")")
+                                    onComplete(false, gpuMs)
+                                    return
+                                }
+                                self.okFrames += 1
+                                if self.okFrames == 1 {
+                                    print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(outW)x\(outH) (NV12 directo desde textura compartida, sin blit)")
+                                }
+                            }
+                            onComplete(doneCb.status != .error, gpuMs)
+                        }
+                        cb.commit()
+                        return true
+                    }
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    withExtendedLifetime(keepRefs) { }
+                    onSourceRead?()
+                    lastGpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : 0
+                    if cb.status == .error { fail("la GPU dio un error: \(cb.error.map { "\($0)" } ?? "?")"); return false }
+                    okFrames += 1
+                    return true
+                }
+            }
+        }
         var qt: [(MTLTexture, GameQuad)] = []   // (paneles flotantes: los sube el procesador, son chicos)
         for (i, q) in quads.enumerated() where i < 8 {
             let qf: MTLPixelFormat = q.flags & 8 != 0 ? .rgba8Unorm : .bgra8Unorm
@@ -402,7 +496,7 @@ final class Foveator {
             qt.append((tx, q))
         }
         return warpCore(ew: ew, eh: eh, store: src.pixelFormat, view: view, inMode: .private, rects: rects, into: pb, quads: qt,
-                        onFilled: onSourceRead, onComplete: onComplete) { cb, e, inT in
+                        skipMacUpscale: skipMacUpscale, onFilled: onSourceRead, onComplete: onComplete) { cb, e, inT in
             guard let b = cb.makeBlitCommandEncoder() else { return }
             b.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: e * ew, y: 0, z: 0), sourceSize: MTLSize(width: ew, height: eh, depth: 1),
                    to: inT, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
@@ -422,13 +516,14 @@ final class Foveator {
         ce.endEncoding()
     }
     private func warpCore(ew: Int, eh: Int, store: MTLPixelFormat, view: MTLPixelFormat, inMode: MTLStorageMode, rects: [SIMD4<Float>], into pb: CVPixelBuffer,
-                          quads: [(MTLTexture, GameQuad)] = [], onFilled: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil,
+                          quads: [(MTLTexture, GameQuad)] = [], skipMacUpscale: Bool = false, onFilled: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil,
                           fill: (MTLCommandBuffer, Int, MTLTexture) -> Void) -> Bool {
         let fmt = view
+        let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
-        let directEyesNv12 = isNv12 && !FOVEA.on && W == SW && H == SH && quads.isEmpty && fullCoverage && (W % 4 == 0) && (H % 2 == 0)
-        let directToDst = !isNv12 && !FOVEA.on && W == SW && H == SH
+        let directEyesNv12 = isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
+        let directToDst = !isNv12 && !FOVEA.on && outW == SW && outH == SH
         let fullTex: MTLTexture? = (directToDst || directEyesNv12) ? nil : source(SW, SH, .bgra8Unorm)
         if !(directToDst || directEyesNv12) && fullTex == nil { fail("no se pudo crear la imagen completa"); return false }
 
@@ -439,8 +534,8 @@ final class Foveator {
         if isNv12 {
             let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
             var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-            let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, W, H, 0, &cvtY)
-            let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, W / 2, H / 2, 1, &cvtUV)
+            let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
+            let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
             guard let cy = cvtY, let cuv = cvtUV,
                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
                 fail("la imagen NV12 a codificar no se pudo usar en la GPU (\(ry)/\(ruv))"); return false
@@ -449,7 +544,7 @@ final class Foveator {
             keepRefs = [cy, cuv]
         } else {
             var cvt: CVMetalTexture?
-            let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, W, H, 0, &cvt)
+            let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, outW, outH, 0, &cvt)
             guard let c = cvt, let dst = CVMetalTextureGetTexture(c) else { fail("la imagen a codificar no se pudo usar en la GPU (\(cr))"); return false }
             dstBgra = dst
             keepRefs = [c]
@@ -469,8 +564,8 @@ final class Foveator {
             if store != view && (eyeView[e] == nil || eyeView[e]?.parent !== inStore) { eyeView[e] = inStore.makeTextureView(pixelFormat: view) }
             guard let inT = store == view ? inStore : eyeView[e] else { fail("no se pudo leer la imagen del ojo"); return false }
             var use: MTLTexture = inT
-            // Más chico de lo que va en pantalla: MetalFX lo agranda (mejor que estirarlo)
-            if tw > ew + 8 || th > eh + 8, let sc = scaler(ew, eh, tw, th, fmt),
+            // Más chico de lo que va en pantalla: MetalFX lo agranda (a menos que se escale en el visor con SGSR)
+            if !skipMacUpscale, tw > ew + 8 || th > eh + 8, let sc = scaler(ew, eh, tw, th, fmt),
                let up = tex(tw, th, fmt, sc.outputTextureUsage.union([.shaderRead, .renderTarget]), .private, reuse: eyeUp[e]) {
                 eyeUp[e] = up
                 sc.colorTexture = inT
@@ -488,7 +583,7 @@ final class Foveator {
 
         if directEyesNv12, let ty = dstY, let tuv = dstUV {
             // Single compute pass: eyeL + eyeR -> Rec.709 video-range NV12 directly (zero intermediate BGRA texture, zero VideoToolbox conversion!)
-            dispatchNv12(cb, pipe: eyesNv12Pipe, w: W, h: H) { ce in
+            dispatchNv12(cb, pipe: eyesNv12Pipe, w: outW, h: outH) { ce in
                 ce.setTexture(draw[0].0, index: 0)
                 ce.setTexture(draw[1].0, index: 1)
                 ce.setTexture(ty, index: 2)
@@ -528,6 +623,10 @@ final class Foveator {
                 }
                 enc.endEncoding()
             }
+            var recDoneFovea: (() -> Void)? = nil
+            if FOVEA.on, let full = fullTex, VRRecorder.shared.isRecording {
+                recDoneFovea = VRRecorder.shared.encodeLinearBgra(full, on: cb)
+            }
             if isNv12, let full = fullTex, let ty = dstY, let tuv = dstUV {
                 if FOVEA.on || W != SW || H != SH {
                     if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
@@ -548,6 +647,11 @@ final class Foveator {
                 }
             } else if !directToDst, let full = fullTex, let dst = dstBgra {
                 warp(cb, full, into: dst)
+            }
+            if let recDoneFovea {
+                cb.addCompletedHandler { doneCb in
+                    if doneCb.status != .error { recDoneFovea() }
+                }
             }
         }
         let pathDesc = directEyesNv12 ? " (NV12 directo en GPU, sin copia BGRA)" : isNv12 ? " (NV12 en GPU)" : directToDst ? " (directo sin copia intermedia)" : ""
@@ -813,6 +917,8 @@ var TRANSPORT_MODE = (env["VR_TRANSPORT"] ?? "auto").lowercased()
 var ABR_ENABLED = env["VR_ABR"] != "0"
 /// Compositor-grid Display Lock pacing (times encode start to land right before Quest VSync pick; default on)
 var DISPLAY_LOCK_ENABLED = env["VR_DISPLAY_LOCK"] != "0"
+/// Upscale rendered resolution on Quest via SGSR instead of Mac MetalFX (default off; cuts encode/decode latency)
+var HEADSET_UPSCALE = env["VR_HEADSET_UPSCALE"] == "1"
 /// Dedicated UDP media port (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM)
 let UDP_MEDIA_PORT: UInt16 = 9104
 /// Códec del video de los juegos: HEVC (H.265, por defecto) o H.264 (VR_CODEC=h264). Si la Mac no puede HEVC, se usa H.264.
@@ -1525,6 +1631,10 @@ final class Encoder {
     private let ltrLock = NSLock()
     private(set) var ltrEnabled = false
     private var pendingLtrRefresh = false
+    private(set) var encW: Int = W
+    private(set) var encH: Int = H
+    private(set) var lastHeadsetSgsr = false
+    var onVideoSizeChange: ((Int, Int, Bool) -> Void)?
     let ltr = LtrTracker()
 
     init?(link: Link, shared: Shared) {
@@ -1548,9 +1658,9 @@ final class Encoder {
         if bad { inARow = 0; rebuilt += 1 }
         let r = rebuilt
         statLock.unlock()
-        if report { print("[mac] Codificador \(W)x\(H): \(o) cuadros codificados, \(d) descartados, \(e) con error (últimos 5 s)") }
+        if report { print("[mac] Codificador \(encW)x\(encH): \(o) cuadros codificados, \(d) descartados, \(e) con error (últimos 5 s)") }
         if bad {
-            print("[mac] ERROR: el codificador descartó 20 cuadros seguidos a \(W)x\(H). Lo armo de nuevo\(r == 1 ? " sin el modo de baja latencia" : "")…")
+            print("[mac] ERROR: el codificador descartó 20 cuadros seguidos a \(encW)x\(encH). Lo armo de nuevo\(r == 1 ? " sin el modo de baja latencia" : "")…")
             DispatchQueue.global().async { [self] in
                 if let s = session { VTCompressionSessionInvalidate(s) }
                 session = nil
@@ -1570,7 +1680,7 @@ final class Encoder {
             for spec in (ll ? [lowLatency, nil] : [nil]) as [CFDictionary?] {
                 var s: VTCompressionSession?
                 let st = VTCompressionSessionCreate(
-                    allocator: nil, width: Int32(W), height: Int32(H),
+                    allocator: nil, width: Int32(encW), height: Int32(encH),
                     codecType: hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264, encoderSpecification: spec,
                     imageBufferAttributes: nil, compressedDataAllocator: nil,
                     outputCallback: nil, refcon: nil, compressionSessionOut: &s)
@@ -1582,10 +1692,10 @@ final class Encoder {
                     if cpu == nil { cpu = (s, hevc, spec != nil) } else { VTCompressionSessionInvalidate(s) }
                     continue
                 }
-                if !CODEC_HEVC && hevc { print("Codificador: H.264 no puede por hardware a \(W)x\(H); uso HEVC") }
+                if !CODEC_HEVC && hevc { print("Codificador: H.264 no puede por hardware a \(encW)x\(encH); uso HEVC") }
                 session = s
                 CODEC_HEVC = hevc
-                print("Codificador: \(hevc ? "HEVC" : "H.264") por hardware" + (spec != nil ? ", modo baja latencia" : " (sin modo baja latencia)"))
+                print("Codificador: \(hevc ? "HEVC" : "H.264") por hardware (\(encW)x\(encH))" + (spec != nil ? ", modo baja latencia" : " (sin modo baja latencia)"))
                 break search
             }
         }
@@ -1593,7 +1703,7 @@ final class Encoder {
             if session == nil {
                 session = s
                 CODEC_HEVC = hevc
-                print("Codificador: \(hevc ? "HEVC" : "H.264") por CPU a \(W)x\(H), más lento: bajá la calidad" + (lowLat ? ", modo baja latencia" : ""))
+                print("Codificador: \(hevc ? "HEVC" : "H.264") por CPU a \(encW)x\(encH), más lento: bajá la calidad" + (lowLat ? ", modo baja latencia" : ""))
             } else { VTCompressionSessionInvalidate(s) }
         }
         if session == nil { return false }
@@ -1666,13 +1776,27 @@ final class Encoder {
         return nil
     }
 
-    func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64) {
+    func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64, headsetSgsr: Bool = false) {
         // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
         // dead latency and throttles game submission rate. Encode & transmit immediately.
+        let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
+        var effectiveKey = forceKey
+        if pbW != encW || pbH != encH || headsetSgsr != lastHeadsetSgsr {
+            let resized = (pbW != encW || pbH != encH)
+            lastHeadsetSgsr = headsetSgsr
+            if resized {
+                if let s = session { VTCompressionSessionInvalidate(s) }
+                session = nil
+                encW = pbW; encH = pbH
+                _ = makeSession(lowLatency: true)
+                effectiveKey = true
+            }
+            onVideoSizeChange?(encW, encH, headsetSgsr)
+        }
         tagRec709(pb)
         var propsDict: [String: Any] = [:]
         var usedLtrRefresh = false
-        if forceKey {
+        if effectiveKey {
             propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
         } else if ltrEnabled {
             ltrLock.lock()
@@ -1768,6 +1892,25 @@ final class Encoder {
         }
         guard let bb = CMSampleBufferGetDataBuffer(sb) else { return nil }
         let total = CMBlockBufferGetDataLength(bb)
+        guard total >= 4 else { return nil }
+        out.reserveCapacity(out.count + total + 32)
+        // Fast zero-copy path: scan contiguous CMBlockBuffer directly without intermediate [UInt8] copy
+        var lengthAtOffset = 0, totalLength = 0
+        var dataPtr: UnsafeMutablePointer<CChar>?
+        if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
+           lengthAtOffset == totalLength, let rawPtr = dataPtr {
+            let u = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+            var off = 0
+            while off + 4 <= total {
+                let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
+                off += 4
+                guard n > 0, off + n <= total else { break }
+                out.append(contentsOf: startCode)
+                out.append(u + off, count: n)
+                off += n
+            }
+            return (out, isKey)
+        }
         var raw = [UInt8](repeating: 0, count: total)
         let copied = raw.withUnsafeMutableBytes {
             CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: $0.baseAddress!)
@@ -2250,11 +2393,30 @@ final class GameLink {
     /// El último cuadro mandado al visor: mientras el juego carga (no manda cuadros pero sigue conectado) se vuelve a
     /// mandar, así el visor muestra el juego quieto y no se va a la sala
     private var pool: CVPixelBufferPool!
-    private var nv12Pool: CVPixelBufferPool?
+    private var nv12Pool: CVPixelBufferPool?, nv12PoolW = 0, nv12PoolH = 0
     private let holdLock = NSLock()
-    private var holdPB: CVPixelBuffer?, holdPose: UInt32 = 0, holdAt: UInt64 = 0
-    private func hold(_ pb: CVPixelBuffer, _ pose: UInt32) {
-        holdLock.lock(); holdPB = pb; holdPose = pose; holdAt = DispatchTime.now().uptimeNanoseconds; holdLock.unlock()
+    private var holdPB: CVPixelBuffer?, holdPose: UInt32 = 0, holdAt: UInt64 = 0, holdSgsr = false
+    private func hold(_ pb: CVPixelBuffer, _ pose: UInt32, sgsr: Bool = false) {
+        holdLock.lock(); holdPB = pb; holdPose = pose; holdAt = DispatchTime.now().uptimeNanoseconds; holdSgsr = sgsr; holdLock.unlock()
+    }
+    private func nv12Buffer(width: Int, height: Int) -> CVPixelBuffer? {
+        guard width > 0, height > 0, width % 2 == 0, height % 2 == 0 else { return nil }
+        if nv12Pool == nil || nv12PoolW != width || nv12PoolH != height {
+            let nv12Attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            var np: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(nil, nil, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
+                nv12Pool = np; nv12PoolW = width; nv12PoolH = height
+            }
+        }
+        guard let np = nv12Pool else { return nil }
+        var po: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, np, &po)
+        return po
     }
 
     init(encoder: Encoder, shared: Shared) {
@@ -2270,16 +2432,7 @@ final class GameLink {
         var p: CVPixelBufferPool?
         CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
         pool = p
-        if W % 2 == 0 && H % 2 == 0 {
-            let nv12Attrs: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelBufferWidthKey as String: W,
-                kCVPixelBufferHeightKey as String: H,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
-            var np: CVPixelBufferPool?
-            if CVPixelBufferPoolCreate(nil, nil, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess { nv12Pool = np }
-        }
+        _ = nv12Buffer(width: W, height: H)
     }
 
     func start(port: UInt16) {
@@ -2289,13 +2442,13 @@ final class GameLink {
             while true {
                 usleep(100_000)
                 lock.lock(); let open = clients.count; lock.unlock()
-                holdLock.lock(); let pb = holdPB, pose = holdPose, at = holdAt; if open == 0 { holdPB = nil }; holdLock.unlock()
+                holdLock.lock(); let pb = holdPB, pose = holdPose, at = holdAt, sgsr = holdSgsr; if open == 0 { holdPB = nil }; holdLock.unlock()
                 guard open > 0, let pb, at > 0 else { continue }
                 let now = DispatchTime.now().uptimeNanoseconds, age = now - at
                 guard age > 300_000_000, age < 120_000_000_000, shared.beginFrame() else { continue }
                 shared.markGameFrame()
                 let fn = shared.nextFrameNo(), enc = encoder
-                encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: pose, forceKey: false, start: now) }
+                encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: pose, forceKey: false, start: now, headsetSgsr: sgsr) }
             }
         }
         // Vigilante: cada 3 s avisa si el lector del juego quedó trabado en algún paso
@@ -2635,12 +2788,15 @@ final class GameLink {
             if vigiaSkip % 20 != 0 { shared.endFrame(); return }
         }
         if let fv = Foveator.shared, FOVEA.on || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
-            var po: CVPixelBuffer?
-            CVPixelBufferPoolCreatePixelBuffer(nil, nv12Pool ?? pool, &po)
-            guard let pb = po, fv.warpPixels(srcPtr, ew: ew, eh: eh, isRGBA: isRGBA, rects: eyeRects(), into: pb, quads: quads, gpu: gpu) else { shared.endFrame(); return }
+            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+            let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
+            let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
+            var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
+            if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
+            guard let pb = po, fv.warpPixels(srcPtr, ew: ew, eh: eh, isRGBA: isRGBA, rects: eyeRects(), into: pb, quads: quads, gpu: gpu, skipMacUpscale: useHeadsetUpscale) else { shared.endFrame(); return }
             Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
             let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
-            hold(pb, poseId); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
+            hold(pb, poseId, sgsr: useHeadsetUpscale); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start, headsetSgsr: useHeadsetUpscale) }
             return
         }
         var pbOut: CVPixelBuffer?
@@ -2674,6 +2830,7 @@ final class GameLink {
         CVPixelBufferUnlockBaseAddress(pb, [])
         Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
         let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
+        if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
         hold(pb, poseId); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
     }
     /// Cuadro del juego que ya está en la GPU (copia directa)
@@ -2701,16 +2858,20 @@ final class GameLink {
         shared.markGameFrame()
         guard shared.beginFrame() else { Perf.shared.addDrop(); return false }   // el codificador está atrasado: descartar
         let start = DispatchTime.now().uptimeNanoseconds
-        var po: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, nv12Pool ?? pool, &po)
+        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
+        let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
+        var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
+        if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
         guard let pb = po else { shared.endFrame(); return false }
         let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder, sh = shared, eq = encodeQueue
-        let ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads, onSourceRead: release) { [weak self] gpuOk, gpuMs in
+        let ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads, skipMacUpscale: useHeadsetUpscale, onSourceRead: release) { [weak self] gpuOk, gpuMs in
             guard gpuOk else { sh.endFrame(); return }
             Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
             if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
-            self?.hold(pb, poseId)
-            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
+            self?.hold(pb, poseId, sgsr: useHeadsetUpscale)
+            if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
+            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start, headsetSgsr: useHeadsetUpscale) }
         }
         if !ok { sh.endFrame() }
         return ok
@@ -3271,8 +3432,9 @@ final class AudioTap {
                 // Con un juego: solo el sonido de Wine (según el ajuste de juegos).
                 // Sin juego, si se eligió escuchar el escritorio en el visor: todo el sonido de la Mac.
                 let wantGlobal = !gameActive() && DESK_AUDIO != 0 && deskActive()
-                let procs = wantGlobal ? [] : (gameEnabled && !Vigia.shared.on ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
-                let mute = wantGlobal ? DESK_AUDIO == 1 : gameMute
+                let recAudio = gameActive() && VRRecorder.shared.wantsGameAudio
+                let procs = wantGlobal ? [] : ((gameEnabled || recAudio) && !Vigia.shared.on ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
+                let mute = wantGlobal ? DESK_AUDIO == 1 : (gameEnabled ? gameMute : false)
                 let key = "\(wantGlobal)|\(mute)|\(procs)"
                 if key != lastKey {
                     lastKey = key
@@ -3381,14 +3543,19 @@ final class AudioTap {
         // jitter buffer never starves between bursts.
         let chunk = max(128, Int(rate / 200)) * 2
         while acc.count >= chunk {
-            var payload = Data([2, 0, 0, 0])
-            var rBE = UInt32(rate).bigEndian
-            payload.append(Data(bytes: &rBE, count: 4))
-            acc.withUnsafeBufferPointer { payload.append(UnsafeBufferPointer(start: $0.baseAddress, count: chunk)) }
+            if VRRecorder.shared.wantsGameAudio {
+                VRRecorder.shared.feedGameAudio(acc, count: chunk, sampleRate: rate)
+            }
+            if global || gameEnabled {
+                var payload = Data([2, 0, 0, 0])
+                var rBE = UInt32(rate).bigEndian
+                payload.append(Data(bytes: &rBE, count: 4))
+                acc.withUnsafeBufferPointer { payload.append(UnsafeBufferPointer(start: $0.baseAddress, count: chunk)) }
+                let link = self.link
+                sentChunks += 1
+                sendQueue.async { link.send(payload) }
+            }
             acc.removeFirst(chunk)
-            let link = self.link
-            sentChunks += 1
-            sendQueue.async { link.send(payload) }
         }
     }
 
@@ -4233,6 +4400,13 @@ final class Lobby {
                 DISPLAY_LOCK_ENABLED = dlOn
                 remoteDeskSharpen = parts[3] != "0"
                 remoteTuningRev = rev
+                if parts.count >= 6 {
+                    let huOn = parts[5] != "0"
+                    if HEADSET_UPSCALE != huOn {
+                        HEADSET_UPSCALE = huOn
+                        print("[ajustes] Upscale en el visor (SGSR): \(huOn ? "activado" : "apagado")")
+                    }
+                }
             }
         }
         let remoteMic = MicOut.isEnabled
@@ -4254,8 +4428,10 @@ final class Lobby {
         if let calTxt = try? String(contentsOfFile: "tongue-cal-active.txt", encoding: .utf8) {
             tongueCalActive = calTxt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
         }
+        VRRecorder.shared.pollConfigFile()
         let obj: [String: Any] = ["type": "lobby2d", "obelisk": env["OBELISK_VR_HOST"] == "1",
                                   "tongueCal": tongueCalActive,
+                                  "rec": VRRecorder.shared.statusDict(),
                                   "remoteHud": remoteHud, "remoteHudRev": remoteHudRev,
                                   "remoteFrameGen": remoteFrameGen, "remoteFrameGenRev": remoteFrameGenRev,
                                   "remoteCableOnly": remoteCableOnly, "remoteCableOnlyRev": remoteCableOnlyRev,
@@ -5259,7 +5435,7 @@ final class NativeLink {
     private var udpPeer = sockaddr_storage()
     private var udpPeerLen: socklen_t = 0
     private var udpReady = false
-    private var sessionId: UInt32 = UInt32.random(in: 1...UInt32.max)
+    private var sessionId: UInt32 = UInt32.random(in: 1...0x00FF_FFFF)
     private var frameSeq: UInt32 = 0
     private(set) var peerIsCable = false
     var onConnect: (() -> Void)?
@@ -5325,16 +5501,23 @@ final class NativeLink {
                 if buf[0] == 0x51 && buf[1] == 0x56 && buf[2] == 0x42 && buf[3] == 0x55 {
                     let sid = UInt32(buf[4]) << 24 | UInt32(buf[5]) << 16 | UInt32(buf[6]) << 8 | UInt32(buf[7])
                     var becameReady = false
+                    var expectedSid: UInt32 = 0
+                    var mismatch = false
                     lock.lock()
                     if fd >= 0 && sid == sessionId {
                         udpPeer = from
                         udpPeerLen = flen
                         if !udpReady { udpReady = true; becameReady = true }
+                    } else if fd >= 0 {
+                        expectedSid = sessionId
+                        mismatch = true
                     }
                     lock.unlock()
                     if becameReady {
                         print("[quest] UDP+FEC media link active (port \(UDP_MEDIA_PORT))")
                         shared.requestKey()
+                    } else if mismatch {
+                        print("[quest] UDP QVBU sessionId mismatch (got \(sid), expected \(expectedSid))")
                     }
                 }
                 // 'QVBA' + ltrToken(u32 BE) + flags(u16 BE): zero-HOL LTR ack / recovery request
@@ -5347,15 +5530,30 @@ final class NativeLink {
         }
     }
 
+    /// Sends an updated video config to the connected Quest (e.g. when toggling Headset SGSR upscale
+    /// switches the encoded video dimensions between full resolution and rendered resolution).
+    func sendVideoConfig(vw: Int, vh: Int, sgsr: Bool) {
+        lock.lock()
+        let connected = fd >= 0
+        let sid = sessionId
+        lock.unlock()
+        guard connected else { return }
+        var cfg = Data([3])
+        cfg.append(Data("{\"type\":\"config\",\"eye\":\(EYE),\"fps\":\(FPS),\"vw\":\(vw),\"vh\":\(vh),\"fov\":\"\(FOVEA.on ? FOVEA.text : "0")\",\"codec\":\"\(CODEC_HEVC ? "hevc" : "h264")\",\"udpPort\":\(UDP_MEDIA_PORT),\"sessionId\":\(sid),\"transport\":\"\(TRANSPORT_MODE)\",\"abr\":\(ABR_ENABLED),\"displayLock\":\(DISPLAY_LOCK_ENABLED),\"sgsr\":\(sgsr)}".utf8))
+        send(cfg)
+    }
+
     /// Fast zero-HOL UDP + GF(256) Reed-Solomon FEC video frame sender.
-    /// Supports up to 1024 shards (~1.2 MB/frame, 500+ Mbps H.264 @ 90 Hz) without mixing TCP/UDP out of order.
-    /// RS FEC is attached for frames up to 200 data shards (236 KB); giant frames >236 KB go as direct UDP shards.
+    /// Supports up to 1024 shards (~1.4 MB/frame over USB-C 1400B payloads, ~1.2 MB/frame over Wi-Fi 1180B payloads).
+    /// Uses scatter-gather `sendmsg` (iovec[2]: 32B QVF1 header + direct payload pointer) for zero per-shard memcpy.
     func sendVideoUDP(_ annexB: Data, poseId: UInt32, isKey: Bool, isLtrRefresh: Bool, ltrToken: UInt32, elapsedTenths: UInt16) -> Bool {
-        let maxPayload = 1180 // Fits inside IPv6 1280 MTU with 40B IPv6 + 8B UDP + 32B QVF1 header
-        let maxUdpFrameBytes = 1024 * maxPayload
-        guard annexB.count > 0 && annexB.count <= maxUdpFrameBytes else { return false }
         lock.lock()
         guard fd >= 0, udpFd >= 0, udpReady, TRANSPORT_MODE != "tcp" else { lock.unlock(); return false }
+        let isCable = peerIsCable
+        // USB-C CDC-NCM has 1500B MTU (40B IPv6 + 8B UDP + 32B QVF1 + 1400B = 1480B <= 1500B); Wi-Fi uses 1180B IPv6-safe MTU
+        let maxPayload = isCable ? 1400 : 1180
+        let maxUdpFrameBytes = 1024 * maxPayload
+        guard annexB.count > 0 && annexB.count <= maxUdpFrameBytes else { lock.unlock(); return false }
         if needKey && !isKey && !isLtrRefresh { statWaitKey += 1; lock.unlock(); return true }
         needKey = false; keyAsked = false
         frameSeq &+= 1
@@ -5377,44 +5575,71 @@ final class NativeLink {
                 guard m > 0, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return [] }
                 return RSCodec.shared.encodeParity(payload: base, totalLen: totalBytes, k: k, m: m, shardLen: shardLen)
             }
-            var pkt = [UInt8](repeating: 0, count: 32 + shardLen)
-            pkt[0] = 0x51; pkt[1] = 0x56; pkt[2] = 0x46; pkt[3] = 0x31 // 'QVF1'
-            pkt[4]  = UInt8((seq >> 24) & 0xFF);        pkt[5]  = UInt8((seq >> 16) & 0xFF)
-            pkt[6]  = UInt8((seq >> 8) & 0xFF);         pkt[7]  = UInt8(seq & 0xFF)
-            pkt[8]  = UInt8((poseId >> 24) & 0xFF);     pkt[9]  = UInt8((poseId >> 16) & 0xFF)
-            pkt[10] = UInt8((poseId >> 8) & 0xFF);      pkt[11] = UInt8(poseId & 0xFF)
-            pkt[12] = UInt8((ltrToken >> 24) & 0xFF);   pkt[13] = UInt8((ltrToken >> 16) & 0xFF)
-            pkt[14] = UInt8((ltrToken >> 8) & 0xFF);    pkt[15] = UInt8(ltrToken & 0xFF)
-            pkt[16] = UInt8((totalBytes >> 24) & 0xFF); pkt[17] = UInt8((totalBytes >> 16) & 0xFF)
-            pkt[18] = UInt8((totalBytes >> 8) & 0xFF);  pkt[19] = UInt8(totalBytes & 0xFF)
-            pkt[22] = UInt8((k >> 8) & 0xFF);           pkt[23] = UInt8(k & 0xFF)
-            pkt[24] = UInt8((m >> 8) & 0xFF);           pkt[25] = UInt8(m & 0xFF)
-            pkt[26] = UInt8((elapsedTenths >> 8) & 0xFF); pkt[27] = UInt8(elapsedTenths & 0xFF)
-            pkt[28] = flags; pkt[29] = 0; pkt[30] = 0; pkt[31] = 0
+            var hdr = [UInt8](repeating: 0, count: 32)
+            hdr[0] = 0x51; hdr[1] = 0x56; hdr[2] = 0x46; hdr[3] = 0x31 // 'QVF1'
+            hdr[4]  = UInt8((seq >> 24) & 0xFF);        hdr[5]  = UInt8((seq >> 16) & 0xFF)
+            hdr[6]  = UInt8((seq >> 8) & 0xFF);         hdr[7]  = UInt8(seq & 0xFF)
+            hdr[8]  = UInt8((poseId >> 24) & 0xFF);     hdr[9]  = UInt8((poseId >> 16) & 0xFF)
+            hdr[10] = UInt8((poseId >> 8) & 0xFF);      hdr[11] = UInt8(poseId & 0xFF)
+            hdr[12] = UInt8((ltrToken >> 24) & 0xFF);   hdr[13] = UInt8((ltrToken >> 16) & 0xFF)
+            hdr[14] = UInt8((ltrToken >> 8) & 0xFF);    hdr[15] = UInt8(ltrToken & 0xFF)
+            hdr[16] = UInt8((totalBytes >> 24) & 0xFF); hdr[17] = UInt8((totalBytes >> 16) & 0xFF)
+            hdr[18] = UInt8((totalBytes >> 8) & 0xFF);  hdr[19] = UInt8(totalBytes & 0xFF)
+            hdr[22] = UInt8((k >> 8) & 0xFF);           hdr[23] = UInt8(k & 0xFF)
+            hdr[24] = UInt8((m >> 8) & 0xFF);           hdr[25] = UInt8(m & 0xFF)
+            hdr[26] = UInt8((elapsedTenths >> 8) & 0xFF); hdr[27] = UInt8(elapsedTenths & 0xFF)
+            hdr[28] = flags; hdr[29] = 0; hdr[30] = 0; hdr[31] = 0
 
             var dest = peerCopy
             let totalShards = k + m
+            var zeroPad = [UInt8](repeating: 0, count: max(1, shardLen))
             annexB.withUnsafeBytes { raw in
-                guard let srcBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                pkt.withUnsafeMutableBytes { pktRaw in
-                    let dstBase = pktRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    withUnsafePointer(to: &dest) { dp in
-                        dp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                guard let srcBase = raw.baseAddress else { return }
+                hdr.withUnsafeMutableBytes { hdrRaw in
+                    let hdrPtr = hdrRaw.baseAddress!
+                    let hdrBytes = hdrPtr.assumingMemoryBound(to: UInt8.self)
+                    zeroPad.withUnsafeMutableBytes { padRaw in
+                        let padPtr = padRaw.baseAddress!
+                        withUnsafeMutablePointer(to: &dest) { dp in
+                            var iov = [iovec(), iovec(), iovec()]
+                            var mh = msghdr()
+                            mh.msg_name = UnsafeMutableRawPointer(dp)
+                            mh.msg_namelen = peerLenCopy
                             for idx in 0..<totalShards {
-                                dstBase[20] = UInt8((idx >> 8) & 0xFF)
-                                dstBase[21] = UInt8(idx & 0xFF)
+                                hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
+                                hdrBytes[21] = UInt8(idx & 0xFF)
+                                iov[0] = iovec(iov_base: hdrPtr, iov_len: 32)
                                 if idx < k {
                                     let off = idx * shardLen
                                     let avail = max(0, min(shardLen, totalBytes - off))
-                                    if avail > 0 { memcpy(dstBase + 32, srcBase + off, avail) }
-                                    if avail < shardLen { memset(dstBase + 32 + avail, 0, shardLen - avail) }
+                                    if avail == shardLen {
+                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
+                                        iov.withUnsafeMutableBufferPointer { ib in
+                                            mh.msg_iov = ib.baseAddress
+                                            mh.msg_iovlen = 2
+                                            _ = sendmsg(sock, &mh, 0)
+                                        }
+                                    } else {
+                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: avail)
+                                        iov[2] = iovec(iov_base: padPtr, iov_len: shardLen - avail)
+                                        iov.withUnsafeMutableBufferPointer { ib in
+                                            mh.msg_iov = ib.baseAddress
+                                            mh.msg_iovlen = avail > 0 ? 3 : 2
+                                            if avail == 0 { ib[1] = ib[2] }
+                                            _ = sendmsg(sock, &mh, 0)
+                                        }
+                                    }
                                 } else {
                                     let pIdx = idx - k
-                                    _ = parityShards[pIdx].withUnsafeBytes { pr in
-                                        memcpy(dstBase + 32, pr.baseAddress!, shardLen)
+                                    parityShards[pIdx].withUnsafeBytes { pr in
+                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: pr.baseAddress!), iov_len: shardLen)
+                                        iov.withUnsafeMutableBufferPointer { ib in
+                                            mh.msg_iov = ib.baseAddress
+                                            mh.msg_iovlen = 2
+                                            _ = sendmsg(sock, &mh, 0)
+                                        }
                                     }
                                 }
-                                _ = sendto(sock, dstBase, 32 + shardLen, 0, sa, peerLenCopy)
                             }
                         }
                     }
@@ -5611,7 +5836,8 @@ final class NativeLink {
                 setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 // Una sola app a la vez: la nueva reemplaza a la anterior
                 let isCable = ip.hasPrefix("fe80") || ip == "127.0.0.1"
-                let newSid = UInt32.random(in: 1...UInt32.max)
+                // Keep sessionId <= 24-bit so older APKs using float jsonNum also parse it bit-exact
+                let newSid = UInt32.random(in: 1...0x00FF_FFFF)
                 lock.lock()
                 if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
                 fd = c; needKey = true; keyAsked = false; pending = 0
@@ -5625,7 +5851,7 @@ final class NativeLink {
                 okMsg.append(Data((newToken.map { "{\"type\":\"auth\",\"ok\":true,\"token\":\"\($0)\"}" } ?? "{\"type\":\"auth\",\"ok\":true}").utf8))
                 send(okMsg)
                 var cfg = Data([3])
-                cfg.append(Data("{\"type\":\"config\",\"eye\":\(EYE),\"fps\":\(FPS),\"vw\":\(W),\"vh\":\(H),\"fov\":\"\(FOVEA.on ? FOVEA.text : "0")\",\"codec\":\"\(CODEC_HEVC ? "hevc" : "h264")\",\"udpPort\":\(UDP_MEDIA_PORT),\"sessionId\":\(newSid),\"transport\":\"\(TRANSPORT_MODE)\",\"abr\":\(ABR_ENABLED),\"displayLock\":\(DISPLAY_LOCK_ENABLED)}".utf8))
+                cfg.append(Data("{\"type\":\"config\",\"eye\":\(EYE),\"fps\":\(FPS),\"vw\":\(W),\"vh\":\(H),\"fov\":\"\(FOVEA.on ? FOVEA.text : "0")\",\"codec\":\"\(CODEC_HEVC ? "hevc" : "h264")\",\"udpPort\":\(UDP_MEDIA_PORT),\"sessionId\":\(newSid),\"transport\":\"\(TRANSPORT_MODE)\",\"abr\":\(ABR_ENABLED),\"displayLock\":\(DISPLAY_LOCK_ENABLED),\"sgsr\":\(HEADSET_UPSCALE && !FOVEA.on)}".utf8))
                 send(cfg)
                 shared.requestKey()
                 onConnect?()
@@ -5691,8 +5917,1183 @@ final class Perf {
     private var extraTransport: String? = nil
     private var extraLtrRef: Int? = nil
     private var extraIdrRec: Int? = nil
+    private var questDispFps = 0.0
+    private var questFpsHist: [Double] = []
+    private var questMissed = 0
+    private var questDecMs = 0.0
+    private var questNetMs = 0.0
+    private var questLatMs = 0.0
+    private var questUsb = false
+
     func setLinkTelemetry(transport: String, ltrRef: Int, idrRec: Int) {
         lock.lock(); extraTransport = transport; extraLtrRef = ltrRef; extraIdrRec = idrRec; lock.unlock()
+    }
+
+    func setQuestStats(dispFps: Double?, periodMs: Double, missed: Int, decMs: Double, netMs: Double, latMs: Double?, usb: Bool) {
+        lock.lock()
+        let rawFps: Double
+        if let d = dispFps, d > 1 {
+            rawFps = d
+        } else if periodMs > 4 && periodMs < 40 {
+            rawFps = 1000.0 / periodMs
+        } else {
+            rawFps = Double(FPS)
+        }
+        // Average over the last 4 x 250ms samples (~1.0s window) to match Quest's in-headset HUD
+        questFpsHist.append(rawFps)
+        if questFpsHist.count > 4 { questFpsHist.removeFirst(questFpsHist.count - 4) }
+        questDispFps = questFpsHist.reduce(0, +) / Double(questFpsHist.count)
+        questMissed = missed
+        questDecMs = decMs
+        questNetMs = netMs
+        if let latMs, latMs > 0 { questLatMs = latMs }
+        questUsb = usb
+        lock.unlock()
+    }
+
+    struct HudData {
+        let gameFps: Int
+        let questFps: Int
+        let hz: Int
+        let gameMs: Double
+        let macGpuMs: Double
+        let encMs: Double
+        let netMs: Double
+        let decMs: Double
+        let latMs: Int
+        let mbps: Int
+        let transport: String
+        let usb: Bool
+        let missed: Int
+        let sgsr: Bool
+    }
+
+    func hudData() -> HudData {
+        lock.lock(); defer { lock.unlock() }
+        let pf = last.isEmpty ? runtime : last
+        let gFps = (pf["fps"] as? Int) ?? (pf["recibidos"] as? Int) ?? 0
+        let hz = max(1, (pf["hz"] as? Int) ?? FPS)
+        let gMs = (pf["juego"] as? Double) ?? 0
+        let mMs = (pf["mac"] as? Double) ?? 0
+        let gpuMs = (pf["macGpu"] as? Double) ?? (pf["gpu"] as? Double) ?? 0
+        let vMs = (pf["video"] as? Double) ?? 0
+        let estLat = Int((mMs + vMs + questNetMs + questDecMs).rounded())
+        let lat = questLatMs > 0 ? Int(questLatMs.rounded()) : estLat
+        let tr = extraTransport ?? "udp"
+        return HudData(
+            gameFps: gFps,
+            questFps: Int(questDispFps.rounded()),
+            hz: hz,
+            gameMs: gMs,
+            macGpuMs: gpuMs,
+            encMs: vMs,
+            netMs: questNetMs,
+            decMs: questDecMs,
+            latMs: lat,
+            mbps: BitrateController.shared.effectiveMbps,
+            transport: tr,
+            usb: questUsb,
+            missed: questMissed,
+            sgsr: HEADSET_UPSCALE && !FOVEA.on
+        )
+    }
+}
+
+// MARK: - Grabación directa en la Mac (VRRecorder)
+/// Graba el gameplay VR directo a un .mp4 en la carpeta elegida en la Mac usando VideoToolbox (H.264/HEVC)
+/// + AAC estéreo (audio del juego de Wine + micrófono opcional del Quest), sincronizado en vivo con
+/// el menú en VR (VRmin) y Obelisk FX.
+final class VRRecorder {
+    static let shared = VRRecorder()
+
+    struct Config {
+        var res: String = "1080p"      // "720p", "1080p", "1440p", "native"
+        var fps: Int = 60              // 30, 60, 0 (native)
+        var mbps: Int = 25             // 10...80
+        var view: String = "left"      // "left", "right", "leftFull", "sbs"
+        var codec: String = "h264"     // "h264", "hevc"
+        var audio: Bool = true
+        var mic: Bool = false
+        var hud: Bool = false
+        var dir: String = ""           // empty => ~/Movies/Obelisk VR
+        var rev: Int = 0
+        var cmdRev: Int = 0
+
+        var resolvedDir: String {
+            let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return (NSHomeDirectory() as NSString).appendingPathComponent("Movies/Obelisk VR")
+            }
+            return (trimmed as NSString).expandingTildeInPath
+        }
+    }
+
+    private let lock = NSLock()
+    private let recQueue = DispatchQueue(label: "vr.recorder", qos: .utility)
+    private var cfg = Config()
+
+    // Active recording state (guarded by lock for cross-thread reads; writer mutated only on recQueue)
+    private var active = false
+    private var starting = false
+    private var stopping = false
+    private var activeGameName = ""
+    private var startNs: UInt64 = 0
+    private var lastElapsedSec = -1
+    private var lastFile = ""
+    private var lastError = ""
+
+    // AVAssetWriter state (accessed only on recQueue)
+    private var writer: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var videoAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var audioInput: AVAssetWriterInput?
+    private var activeUrl: URL?
+    private var outW = 0
+    private var outH = 0
+    private var nextFrameDueNs: UInt64 = 0
+    private var lastVideoPtsTicks: Int64 = -1
+    private var videoFramesWritten = 0
+    private var sessionStarted = false
+    private var writerStartNs: UInt64 = 0
+    private var audioNextSample: Int64 = -1
+    private var audioTimescale: Int32 = 0
+    private var audioFormatDesc: CMAudioFormatDescription? = nil
+    private var writerFailedLogged = false
+
+    // Mic ring buffer (48 kHz mono Int16, guarded by micLock)
+    private let micLock = NSLock()
+    private var micRing: [Int16] = []
+
+    // Metal GPU crop/scale resources (lazy init on recQueue / fovea path)
+    private let metalLock = NSLock()
+    private var mtlDevice: MTLDevice?
+    private var mtlQueue: MTLCommandQueue?
+    private var mtlCache: CVMetalTextureCache?
+    private var nv12CropPipe: MTLComputePipelineState?
+    private var bgraCropPipe: MTLComputePipelineState?
+    private var hudBlendPipe: MTLComputePipelineState?
+    private var hudTex: MTLTexture?
+    private var hudW = 0
+    private var hudH = 0
+    private var lastHudDrawNs: UInt64 = 0
+    private var metalInitTried = false
+
+    var isGameActive: () -> Bool = { false }
+    var onRequestResend: () -> Void = { }
+
+    private let configFile = "recording-config.json"
+
+    private init() {
+        loadConfigFile()
+    }
+
+    var isRecording: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active && !stopping
+    }
+
+    var wantsGameAudio: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active && !stopping && cfg.audio
+    }
+
+    var wantsMicAudio: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return active && !stopping && cfg.mic
+    }
+
+    private func ensureMetal() -> Bool {
+        metalLock.lock(); defer { metalLock.unlock() }
+        if nv12CropPipe != nil && bgraCropPipe != nil { return true }
+        if metalInitTried { return false }
+        metalInitTried = true
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let q = dev.makeCommandQueue() else { return false }
+        var cache: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, dev, nil, &cache) == kCVReturnSuccess, let c = cache else { return false }
+        let src = """
+        #include <metal_stdlib>
+        using namespace metal;
+        static inline float recRgbToY709(float3 c) {
+            return clamp(0.06274510 + dot(c, float3(0.18258588, 0.61423059, 0.06200706)), 0.06274510, 0.92156863);
+        }
+        static inline float2 recRgbToUV709(float3 c) {
+            float cb = 0.50196078 + dot(c, float3(-0.10064373, -0.33857195,  0.43921569));
+            float cr = 0.50196078 + dot(c, float3( 0.43921569, -0.39894216, -0.04027352));
+            return clamp(float2(cb, cr), float2(0.06274510), float2(0.94117647));
+        }
+        // crop = (u0, v0, uSpan, vSpan) in normalized [0..1] source coordinates
+        kernel void rec_nv12_crop(texture2d<float, access::sample> srcY [[texture(0)]],
+                                  texture2d<float, access::sample> srcUV [[texture(1)]],
+                                  texture2d<float, access::write> dstY [[texture(2)]],
+                                  texture2d<float, access::write> dstUV [[texture(3)]],
+                                  constant float4 &crop [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            float invW = 1.0 / float(dstY.get_width());
+            float invH = 1.0 / float(dstY.get_height());
+            constexpr sampler smp(filter::linear, address::clamp_to_edge);
+            float2 uv00 = float2(crop.x + (float(x0) + 0.5) * invW * crop.z, crop.y + (float(y0) + 0.5) * invH * crop.w);
+            float2 uv10 = float2(crop.x + (float(x0 + 1u) + 0.5) * invW * crop.z, crop.y + (float(y0) + 0.5) * invH * crop.w);
+            float2 uv01 = float2(crop.x + (float(x0) + 0.5) * invW * crop.z, crop.y + (float(y0 + 1u) + 0.5) * invH * crop.w);
+            float2 uv11 = float2(crop.x + (float(x0 + 1u) + 0.5) * invW * crop.z, crop.y + (float(y0 + 1u) + 0.5) * invH * crop.w);
+            dstY.write(float4(srcY.sample(smp, uv00).r, 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(srcY.sample(smp, uv10).r, 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(srcY.sample(smp, uv01).r, 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(srcY.sample(smp, uv11).r, 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uvC = float2(crop.x + (float(x0) + 1.0) * invW * crop.z, crop.y + (float(y0) + 1.0) * invH * crop.w);
+            float2 c = srcUV.sample(smp, uvC).rg;
+            dstUV.write(float4(c.x, c.y, 0, 1), gid);
+        }
+        kernel void rec_bgra_crop(texture2d<float, access::sample> src [[texture(0)]],
+                                  texture2d<float, access::write> dstY [[texture(1)]],
+                                  texture2d<float, access::write> dstUV [[texture(2)]],
+                                  constant float4 &crop [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            float invW = 1.0 / float(dstY.get_width());
+            float invH = 1.0 / float(dstY.get_height());
+            constexpr sampler smp(filter::linear, address::clamp_to_edge);
+            float2 uv00 = float2(crop.x + (float(x0) + 0.5) * invW * crop.z, crop.y + (float(y0) + 0.5) * invH * crop.w);
+            float2 uv10 = float2(crop.x + (float(x0 + 1u) + 0.5) * invW * crop.z, crop.y + (float(y0) + 0.5) * invH * crop.w);
+            float2 uv01 = float2(crop.x + (float(x0) + 0.5) * invW * crop.z, crop.y + (float(y0 + 1u) + 0.5) * invH * crop.w);
+            float2 uv11 = float2(crop.x + (float(x0 + 1u) + 0.5) * invW * crop.z, crop.y + (float(y0 + 1u) + 0.5) * invH * crop.w);
+            float3 c00 = src.sample(smp, uv00).rgb;
+            float3 c10 = src.sample(smp, uv10).rgb;
+            float3 c01 = src.sample(smp, uv01).rgb;
+            float3 c11 = src.sample(smp, uv11).rgb;
+            dstY.write(float4(recRgbToY709(c00), 0, 0, 1), uint2(x0, y0));
+            dstY.write(float4(recRgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
+            dstY.write(float4(recRgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
+            dstY.write(float4(recRgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
+            float2 uv = recRgbToUV709((c00 + c10 + c01 + c11) * 0.25);
+            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+        }
+        // Blends premultiplied RGBA8 HUD overlay at top-left offset (ox, oy) onto Rec.709 NV12
+        kernel void rec_hud_blend(texture2d<float, access::read> hud [[texture(0)]],
+                                  texture2d<float, access::read_write> dstY [[texture(1)]],
+                                  texture2d<float, access::read_write> dstUV [[texture(2)]],
+                                  constant uint2 &offset [[buffer(0)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+            uint hw = hud.get_width() / 2u, hh = hud.get_height() / 2u;
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint sx = gid.x * 2u, sy = gid.y * 2u;
+            uint dx = offset.x + sx, dy = offset.y + sy;
+            if (dx + 1u >= dstY.get_width() || dy + 1u >= dstY.get_height()) return;
+            float4 h00 = hud.read(uint2(sx, sy));
+            float4 h10 = hud.read(uint2(sx + 1u, sy));
+            float4 h01 = hud.read(uint2(sx, sy + 1u));
+            float4 h11 = hud.read(uint2(sx + 1u, sy + 1u));
+            float aSum = h00.a + h10.a + h01.a + h11.a;
+            if (aSum < 0.002) return;
+            if (h00.a > 0.001) {
+                float3 rgb = clamp(h00.rgb / h00.a, 0.0, 1.0);
+                float yBg = dstY.read(uint2(dx, dy)).r;
+                dstY.write(float4(mix(yBg, recRgbToY709(rgb), h00.a), 0, 0, 1), uint2(dx, dy));
+            }
+            if (h10.a > 0.001) {
+                float3 rgb = clamp(h10.rgb / h10.a, 0.0, 1.0);
+                float yBg = dstY.read(uint2(dx + 1u, dy)).r;
+                dstY.write(float4(mix(yBg, recRgbToY709(rgb), h10.a), 0, 0, 1), uint2(dx + 1u, dy));
+            }
+            if (h01.a > 0.001) {
+                float3 rgb = clamp(h01.rgb / h01.a, 0.0, 1.0);
+                float yBg = dstY.read(uint2(dx, dy + 1u)).r;
+                dstY.write(float4(mix(yBg, recRgbToY709(rgb), h01.a), 0, 0, 1), uint2(dx, dy + 1u));
+            }
+            if (h11.a > 0.001) {
+                float3 rgb = clamp(h11.rgb / h11.a, 0.0, 1.0);
+                float yBg = dstY.read(uint2(dx + 1u, dy + 1u)).r;
+                dstY.write(float4(mix(yBg, recRgbToY709(rgb), h11.a), 0, 0, 1), uint2(dx + 1u, dy + 1u));
+            }
+            float aAvg = aSum * 0.25;
+            float3 rgbPremul = (h00.rgb + h10.rgb + h01.rgb + h11.rgb) * 0.25;
+            float3 rgbAvg = clamp(rgbPremul / max(aAvg, 1e-4), 0.0, 1.0);
+            uint2 uvPos = uint2(dx / 2u, dy / 2u);
+            float2 uvBg = dstUV.read(uvPos).rg;
+            float2 uvOut = mix(uvBg, recRgbToUV709(rgbAvg), aAvg);
+            dstUV.write(float4(uvOut.x, uvOut.y, 0, 1), uvPos);
+        }
+        """
+        do {
+            let lib = try dev.makeLibrary(source: src, options: nil)
+            nv12CropPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "rec_nv12_crop")!)
+            bgraCropPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "rec_bgra_crop")!)
+            hudBlendPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "rec_hud_blend")!)
+            mtlDevice = dev; mtlQueue = q; mtlCache = c
+            return true
+        } catch {
+            print("[rec] Metal shader error: \(error)")
+            return false
+        }
+    }
+
+    private func computeLayout(srcW: Int, srcH: Int, config: Config) -> (w: Int, h: Int, crop: SIMD4<Float>) {
+        let eyeW = max(16, srcW / 2)
+        let eyeH = max(16, srcH)
+        let eyeAspect = Double(eyeW) / Double(eyeH)
+        let sbsAspect = Double(srcW) / Double(srcH)
+        let target169 = 16.0 / 9.0
+
+        func crop169(uStart: Float) -> SIMD4<Float> {
+            if eyeAspect < target169 {
+                let vSpan = Float(min(1.0, eyeAspect / target169))
+                let v0 = (1.0 - vSpan) * 0.5
+                return SIMD4<Float>(uStart, v0, 0.5, vSpan)
+            } else {
+                let uSpan = Float(min(0.5, 0.5 * (target169 / eyeAspect)))
+                let u0 = uStart + (0.5 - uSpan) * 0.5
+                return SIMD4<Float>(u0, 0.0, uSpan, 1.0)
+            }
+        }
+
+        switch config.view {
+        case "right":
+            let crop = crop169(uStart: 0.5)
+            let dims: (Int, Int) = {
+                switch config.res {
+                case "720p": return (1280, 720)
+                case "1440p": return (2560, 1440)
+                case "native":
+                    let w = max(640, eyeW & ~3)
+                    let h = max(360, min(eyeH, Int((Double(w) / target169).rounded())) & ~1)
+                    return (w, h)
+                default: return (1920, 1080)
+                }
+            }()
+            return (dims.0, dims.1, crop)
+        case "leftFull":
+            let crop = SIMD4<Float>(0.0, 0.0, 0.5, 1.0)
+            let dims: (Int, Int) = {
+                switch config.res {
+                case "720p": return (max(320, Int((720.0 * eyeAspect).rounded()) & ~3), 720)
+                case "1440p": return (max(640, Int((1440.0 * eyeAspect).rounded()) & ~3), 1440)
+                case "native": return (max(320, eyeW & ~3), max(320, eyeH & ~1))
+                default: return (max(480, Int((1080.0 * eyeAspect).rounded()) & ~3), 1080)
+                }
+            }()
+            return (dims.0, dims.1, crop)
+        case "sbs":
+            let crop = SIMD4<Float>(0.0, 0.0, 1.0, 1.0)
+            let dims: (Int, Int) = {
+                switch config.res {
+                case "720p": return (1280, max(360, Int((1280.0 / sbsAspect).rounded()) & ~1))
+                case "1440p": return (2560, max(720, Int((2560.0 / sbsAspect).rounded()) & ~1))
+                case "native": return (max(640, srcW & ~3), max(360, srcH & ~1))
+                default: return (1920, max(540, Int((1920.0 / sbsAspect).rounded()) & ~1))
+                }
+            }()
+            return (dims.0, dims.1, crop)
+        default: // "left" (16:9 crop)
+            let crop = crop169(uStart: 0.0)
+            let dims: (Int, Int) = {
+                switch config.res {
+                case "720p": return (1280, 720)
+                case "1440p": return (2560, 1440)
+                case "native":
+                    let w = max(640, eyeW & ~3)
+                    let h = max(360, min(eyeH, Int((Double(w) / target169).rounded())) & ~1)
+                    return (w, h)
+                default: return (1920, 1080)
+                }
+            }()
+            return (dims.0, dims.1, crop)
+        }
+    }
+
+    func loadConfigFile() {
+        pollConfigFile(allowCommands: false)
+    }
+
+    func pollConfigFile(allowCommands: Bool = true) {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        var pendingCmd: String? = nil
+        var changed = false
+        lock.lock()
+        let fileRev = (obj["rev"] as? Int) ?? 0
+        if fileRev > cfg.rev || (cfg.rev == 0 && fileRev == 0 && !allowCommands) {
+            if let r = obj["res"] as? String, ["720p", "1080p", "1440p", "native"].contains(r), r != cfg.res { cfg.res = r; changed = true }
+            if let f = obj["fps"] as? Int, [0, 30, 60].contains(f), f != cfg.fps { cfg.fps = f; changed = true }
+            if let m = obj["mbps"] as? Int {
+                let c = min(max(m, 10), 80)
+                if c != cfg.mbps { cfg.mbps = c; changed = true }
+            }
+            if let v = obj["view"] as? String, ["left", "right", "leftFull", "sbs"].contains(v), v != cfg.view { cfg.view = v; changed = true }
+            if let c = obj["codec"] as? String, ["h264", "hevc"].contains(c), c != cfg.codec { cfg.codec = c; changed = true }
+            if let a = obj["audio"] as? Bool, a != cfg.audio { cfg.audio = a; changed = true }
+            if let mc = obj["mic"] as? Bool, mc != cfg.mic { cfg.mic = mc; changed = true }
+            if let hd = obj["hud"] as? Bool, hd != cfg.hud { cfg.hud = hd; changed = true }
+            if let d = obj["dir"] as? String, d != cfg.dir { cfg.dir = d; changed = true }
+            cfg.rev = fileRev
+        }
+        let fileCmdRev = (obj["cmdRev"] as? Int) ?? 0
+        if allowCommands && fileCmdRev > cfg.cmdRev {
+            cfg.cmdRev = fileCmdRev
+            pendingCmd = obj["cmd"] as? String
+        } else if !allowCommands && fileCmdRev > cfg.cmdRev {
+            cfg.cmdRev = fileCmdRev
+        }
+        lock.unlock()
+
+        if let cmd = pendingCmd {
+            if cmd == "start" {
+                start(gameName: currentGameName())
+            } else if cmd == "stop" {
+                stop()
+            }
+        } else if changed {
+            onRequestResend()
+        }
+    }
+
+    private func writeConfigFileLocked() {
+        let obj: [String: Any] = [
+            "res": cfg.res,
+            "fps": cfg.fps,
+            "mbps": cfg.mbps,
+            "view": cfg.view,
+            "codec": cfg.codec,
+            "audio": cfg.audio,
+            "mic": cfg.mic,
+            "hud": cfg.hud,
+            "dir": cfg.dir,
+            "rev": cfg.rev,
+            "cmdRev": cfg.cmdRev
+        ]
+        if let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+            try? d.write(to: URL(fileURLWithPath: configFile), options: .atomic)
+        }
+    }
+
+    private func currentGameName() -> String {
+        let n = GameProfiles.shared.current
+        return n.isEmpty ? "ObeliskVR" : n
+    }
+
+    func applyFromQuest(action: String?, res: String?, fps: Int?, mbps: Int?, view: String?, codec: String?, audio: Bool?, mic: Bool?, hud: Bool? = nil) {
+        var changed = false
+        lock.lock()
+        if let r = res, ["720p", "1080p", "1440p", "native"].contains(r), r != cfg.res { cfg.res = r; changed = true }
+        if let f = fps, [0, 30, 60].contains(f), f != cfg.fps { cfg.fps = f; changed = true }
+        if let m = mbps {
+            let clamped = min(max(m, 10), 80)
+            if clamped != cfg.mbps { cfg.mbps = clamped; changed = true }
+        }
+        if let v = view, ["left", "right", "leftFull", "sbs"].contains(v), v != cfg.view { cfg.view = v; changed = true }
+        if let c = codec, ["h264", "hevc"].contains(c), c != cfg.codec { cfg.codec = c; changed = true }
+        if let a = audio, a != cfg.audio { cfg.audio = a; changed = true }
+        if let mc = mic, mc != cfg.mic { cfg.mic = mc; changed = true }
+        if let hd = hud, hd != cfg.hud { cfg.hud = hd; changed = true }
+        if changed {
+            cfg.rev += 1
+            writeConfigFileLocked()
+        }
+        lock.unlock()
+
+        if let action {
+            if action == "start" {
+                start(gameName: currentGameName())
+                return
+            } else if action == "stop" {
+                stop()
+                return
+            } else if action == "toggle" {
+                if isRecording { stop() } else { start(gameName: currentGameName()) }
+                return
+            }
+        }
+        if changed {
+            notifyHostAndQuest()
+        }
+    }
+
+    func start(gameName: String) {
+        guard isGameActive() else {
+            lock.lock()
+            lastError = "Start a VR game first"
+            lock.unlock()
+            notifyHostAndQuest()
+            return
+        }
+        lock.lock()
+        if active || starting { lock.unlock(); return }
+        starting = true
+        stopping = false
+        active = true
+        activeGameName = gameName.isEmpty ? "ObeliskVR" : gameName
+        startNs = DispatchTime.now().uptimeNanoseconds
+        lastElapsedSec = 0
+        lastError = ""
+        let dirPath = cfg.resolvedDir
+        let c = cfg
+        lock.unlock()
+
+        micLock.lock(); micRing.removeAll(keepingCapacity: true); micLock.unlock()
+
+        do {
+            try FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
+        } catch {
+            lock.lock()
+            active = false; starting = false
+            lastError = "Cannot create folder: \(error.localizedDescription)"
+            lock.unlock()
+            print("[rec] \(lastError)")
+            notifyHostAndQuest()
+            return
+        }
+
+        recQueue.async { [self] in
+            self.writer = nil
+            self.videoInput = nil
+            self.videoAdaptor = nil
+            self.audioInput = nil
+            self.activeUrl = nil
+            self.outW = 0; self.outH = 0
+            self.nextFrameDueNs = 0
+            self.lastVideoPtsTicks = -1
+            self.videoFramesWritten = 0
+            self.sessionStarted = false
+            self.writerStartNs = 0
+            self.audioNextSample = -1
+            self.audioTimescale = 0
+            self.audioFormatDesc = nil
+            self.writerFailedLogged = false
+            self.lock.lock()
+            self.starting = false
+            self.lock.unlock()
+            print("[rec] Recording armed: \(c.res) · \(c.fps == 0 ? "Native" : "\(c.fps)") fps · \(c.mbps) Mbps · \(c.view) · \(c.codec.uppercased()) → \(dirPath)")
+            self.notifyHostAndQuest()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        if !active || stopping { lock.unlock(); return }
+        stopping = true
+        lock.unlock()
+        notifyHostAndQuest()
+
+        recQueue.async { [self] in
+            self.finishWritingLocked()
+        }
+    }
+
+    func stopSync() {
+        lock.lock()
+        let wasActive = active && !stopping
+        if wasActive { stopping = true }
+        lock.unlock()
+        guard wasActive else { return }
+        let sem = DispatchSemaphore(value: 0)
+        recQueue.async { [self] in
+            self.finishWritingLocked(done: { sem.signal() })
+        }
+        _ = sem.wait(timeout: .now() + 3.0)
+    }
+
+    private static func describeError(_ err: Error?) -> String {
+        guard let e = err as NSError? else { return "Recording failed" }
+        var parts = ["\(e.localizedDescription) (\(e.domain) \(e.code))"]
+        if let reason = e.localizedFailureReason, !reason.isEmpty { parts.append(reason) }
+        if let under = e.userInfo[NSUnderlyingErrorKey] as? NSError {
+            parts.append("underlying: \(under.domain) \(under.code)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func finishWritingLocked(done: (() -> Void)? = nil) {
+        let w = writer
+        let vi = videoInput
+        let ai = audioInput
+        let url = activeUrl
+        let frames = videoFramesWritten
+        writer = nil; videoInput = nil; videoAdaptor = nil; audioInput = nil; activeUrl = nil
+        sessionStarted = false
+        audioFormatDesc = nil
+        if let cache = mtlCache { CVMetalTextureCacheFlush(cache, 0) }
+
+        guard let w, let url else {
+            lock.lock()
+            active = false; stopping = false; starting = false; lastElapsedSec = -1
+            lock.unlock()
+            notifyHostAndQuest()
+            done?()
+            return
+        }
+
+        if w.status == .failed {
+            let errMsg = Self.describeError(w.error)
+            print("[rec] Writer already failed before finish: \(errMsg)")
+            try? FileManager.default.removeItem(at: url)
+            lock.lock()
+            active = false; stopping = false; starting = false; lastElapsedSec = -1
+            lastError = errMsg
+            lock.unlock()
+            notifyHostAndQuest()
+            done?()
+            return
+        }
+
+        vi?.markAsFinished()
+        ai?.markAsFinished()
+        w.finishWriting { [self] in
+            var savedPath = ""
+            var errMsg = ""
+            if w.status == .completed && frames > 0 {
+                savedPath = url.path
+                print("[rec] Saved \(frames) frames → \(savedPath)")
+            } else {
+                errMsg = frames == 0 ? "No video frames captured" : Self.describeError(w.error)
+                print("[rec] Finish error: \(errMsg)")
+                try? FileManager.default.removeItem(at: url)
+            }
+            self.lock.lock()
+            self.active = false
+            self.stopping = false
+            self.starting = false
+            self.lastElapsedSec = -1
+            if !savedPath.isEmpty { self.lastFile = savedPath; self.lastError = "" }
+            else if !errMsg.isEmpty { self.lastError = errMsg }
+            self.lock.unlock()
+            self.notifyHostAndQuest()
+            done?()
+        }
+    }
+
+    func onGameActive(_ isGameActive: Bool) {
+        if !isGameActive && isRecording {
+            print("[rec] VR game ended — finalizing recording")
+            stop()
+        }
+    }
+
+    func tick() {
+        lock.lock()
+        guard active && !stopping && startNs > 0 else { lock.unlock(); return }
+        let elapsed = Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000)
+        let shouldNotify = elapsed != lastElapsedSec
+        if shouldNotify { lastElapsedSec = elapsed }
+        lock.unlock()
+        if shouldNotify {
+            notifyHostAndQuest()
+        }
+    }
+
+    func statusDict() -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        let elapsed = (active && !stopping && startNs > 0) ? Int((DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000_000) : 0
+        return [
+            "active": active && !stopping,
+            "elapsed": elapsed,
+            "res": cfg.res,
+            "fps": cfg.fps,
+            "mbps": cfg.mbps,
+            "view": cfg.view,
+            "codec": cfg.codec,
+            "audio": cfg.audio,
+            "mic": cfg.mic,
+            "hud": cfg.hud,
+            "dir": cfg.resolvedDir,
+            "lastFile": lastFile,
+            "lastName": lastFile.isEmpty ? "" : (lastFile as NSString).lastPathComponent,
+            "error": lastError,
+            "rev": cfg.rev
+        ]
+    }
+
+    private func notifyHostAndQuest() {
+        var payload = statusDict()
+        payload["qvb"] = "rec"
+        toHost(payload)
+        onRequestResend()
+    }
+
+    private func setupWriterIfNeeded(srcW: Int, srcH: Int, nowNs: UInt64) -> Bool {
+        if writer != nil { return true }
+        lock.lock()
+        let c = cfg
+        let gName = activeGameName
+        lock.unlock()
+
+        let layout = computeLayout(srcW: srcW, srcH: srcH, config: c)
+        outW = layout.w; outH = layout.h
+
+        let cleanGame = gName.replacingOccurrences(of: "[^A-Za-z0-9._-]+", with: "_", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "_"))
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let fname = "\(cleanGame.isEmpty ? "ObeliskVR" : cleanGame)_\(df.string(from: Date())).mp4"
+        let url = URL(fileURLWithPath: c.resolvedDir).appendingPathComponent(fname)
+        try? FileManager.default.removeItem(at: url)
+
+        do {
+            let w = try AVAssetWriter(outputURL: url, fileType: .mp4)
+            w.shouldOptimizeForNetworkUse = false
+
+            let effFps = c.fps > 0 ? c.fps : max(30, FPS)
+            var comp: [String: Any] = [
+                AVVideoAverageBitRateKey: c.mbps * 1_000_000,
+                AVVideoMaxKeyFrameIntervalKey: max(30, effFps * 2),
+                AVVideoExpectedSourceFrameRateKey: effFps
+            ]
+            if c.codec != "hevc" {
+                comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+            }
+            let vSettings: [String: Any] = [
+                AVVideoCodecKey: c.codec == "hevc" ? AVVideoCodecType.hevc : AVVideoCodecType.h264,
+                AVVideoWidthKey: outW,
+                AVVideoHeightKey: outH,
+                AVVideoColorPropertiesKey: [
+                    AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+                ],
+                AVVideoCompressionPropertiesKey: comp
+            ]
+            let vi = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
+            vi.expectsMediaDataInRealTime = true
+            let poolAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey as String: outW,
+                kCVPixelBufferHeightKey as String: outH,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: vi, sourcePixelBufferAttributes: poolAttrs)
+            guard w.canAdd(vi) else { throw NSError(domain: "VRRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "Cannot add video track"]) }
+            w.add(vi)
+
+            var ai: AVAssetWriterInput? = nil
+            if c.audio || c.mic {
+                let aSettings: [String: Any] = [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVSampleRateKey: 48000,
+                    AVNumberOfChannelsKey: 2,
+                    AVEncoderBitRateKey: 192_000
+                ]
+                let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
+                aIn.expectsMediaDataInRealTime = true
+                if w.canAdd(aIn) { w.add(aIn); ai = aIn }
+            }
+
+            guard w.startWriting() else {
+                throw w.error ?? NSError(domain: "VRRecorder", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to start AVAssetWriter"])
+            }
+            w.startSession(atSourceTime: .zero)
+            self.writer = w
+            self.videoInput = vi
+            self.videoAdaptor = adaptor
+            self.audioInput = ai
+            self.activeUrl = url
+            self.sessionStarted = true
+            self.writerStartNs = nowNs
+            self.lock.lock()
+            self.startNs = nowNs
+            self.lock.unlock()
+            print("[rec] Writing \(outW)x\(outH) \(c.codec.uppercased()) \(c.mbps) Mbps → \(url.path)")
+            return true
+        } catch {
+            print("[rec] Failed to initialize writer: \(error)")
+            lock.lock()
+            active = false; stopping = false; starting = false
+            lastError = error.localizedDescription
+            lock.unlock()
+            notifyHostAndQuest()
+            return false
+        }
+    }
+
+    private func shouldCaptureFrame(nowNs: UInt64, targetFps: Int) -> Bool {
+        if targetFps <= 0 { return true }
+        let periodNs = UInt64(1_000_000_000 / targetFps)
+        if nextFrameDueNs == 0 {
+            nextFrameDueNs = nowNs + periodNs
+            return true
+        }
+        if nowNs + 1_500_000 < nextFrameDueNs { return false }
+        nextFrameDueNs += periodNs
+        if nowNs > nextFrameDueNs + periodNs * 2 {
+            nextFrameDueNs = nowNs + periodNs
+        }
+        return true
+    }
+
+    private func attachRec709(_ pb: CVPixelBuffer) {
+        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    }
+
+    private func drawCTLine(_ text: String, font: CTFont, color: CGColor, in ctx: CGContext, x: CGFloat, y: CGFloat) {
+        let attrs: [CFString: Any] = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: color
+        ]
+        let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs as CFDictionary)!
+        let line = CTLineCreateWithAttributedString(attrStr)
+        ctx.textPosition = CGPoint(x: x, y: y)
+        CTLineDraw(line, ctx)
+    }
+
+    /// Renders the glassmorphic VR performance HUD pill into `hudTex` at most every 500 ms (0 per-frame CPU cost).
+    private func refreshHudTextureIfNeeded(videoW: Int, videoH: Int, nowNs: UInt64) -> MTLTexture? {
+        guard let dev = mtlDevice else { return nil }
+        let scale = max(0.65, min(1.6, Double(videoH) / 1080.0))
+        let w = min(max(360, Int((640.0 * scale).rounded()) & ~3), max(64, (videoW - 32) & ~3))
+        let h = max(72, Int((110.0 * scale).rounded()) & ~1)
+        let sizeChanged = hudTex == nil || hudW != w || hudH != h
+        if !sizeChanged && nowNs > lastHudDrawNs && nowNs - lastHudDrawNs < 500_000_000 {
+            return hudTex
+        }
+        if sizeChanged {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
+            td.usage = [.shaderRead]
+            td.storageMode = .shared
+            hudTex = dev.makeTexture(descriptor: td)
+            hudW = w; hudH = h
+        }
+        guard let tex = hudTex else { return nil }
+        lastHudDrawNs = nowNs
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+        guard let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info.rawValue) else {
+            return tex
+        }
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+
+        let fw = CGFloat(w), fh = CGFloat(h), sc = CGFloat(scale)
+        let rad = 14.0 * sc
+        let cardRect = CGRect(x: 1, y: 1, width: fw - 2, height: fh - 2)
+        let path = CGPath(roundedRect: cardRect, cornerWidth: rad, cornerHeight: rad, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(CGColor(colorSpace: cs, components: [0.05, 0.06, 0.09, 0.78])!)
+        ctx.fillPath()
+        ctx.addPath(path)
+        ctx.setStrokeColor(CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 0.18])!)
+        ctx.setLineWidth(max(1.0, 1.25 * sc))
+        ctx.strokePath()
+
+        let d = Perf.shared.hudData()
+        lock.lock(); let gName = activeGameName; lock.unlock()
+        let linkStr = (d.usb ? "USB-C" : "Wi-Fi") + " " + (d.transport == "udp" ? "UDP+FEC" : "TCP")
+        let upStr = d.sgsr ? "Quest SGSR" : "MetalFX"
+        let headerTitle = (gName.isEmpty || gName == "ObeliskVR") ? "OBELISK FX VR" : "OBELISK FX VR  ·  \(gName)"
+        let line1 = "\(headerTitle)  ·  \(linkStr)  ·  \(upStr)"
+        let qFpsStr = d.questFps > 0 ? "\(d.questFps)" : "\(d.hz)"
+        let line2 = "Game \(d.gameFps) fps   ·   Quest \(qFpsStr) fps   ·   \(d.latMs) ms   ·   \(d.mbps) Mbps"
+        let line3 = String(format: "Mac %.1f ms (GPU %.1f · Enc %.1f)   ·   Quest Net %.1f · Dec %.1f ms",
+                           d.gameMs, d.macGpuMs, d.encMs, d.netMs, d.decMs)
+
+        // Accent dot in top-left of card
+        let dotR = 4.2 * sc
+        let padX = 16.0 * sc
+        let yTop = fh - 26.0 * sc
+        ctx.setFillColor(CGColor(colorSpace: cs, components: [0.46, 0.72, 1.0, 0.98])!)
+        ctx.fillEllipse(in: CGRect(x: padX, y: yTop + 1.5 * sc, width: dotR * 2, height: dotR * 2))
+
+        let fontSmall = CTFontCreateWithName("SFProText-Semibold" as CFString, 12.5 * sc, nil)
+        let fontMain = CTFontCreateWithName("Menlo-Bold" as CFString, 18.0 * sc, nil)
+        let fontSub = CTFontCreateWithName("Menlo-Regular" as CFString, 12.5 * sc, nil)
+
+        let colAccent = CGColor(colorSpace: cs, components: [0.76, 0.86, 1.0, 0.95])!
+        let colWhite = CGColor(colorSpace: cs, components: [1.0, 1.0, 1.0, 0.98])!
+        let colSub = CGColor(colorSpace: cs, components: [0.78, 0.81, 0.87, 0.88])!
+
+        drawCTLine(line1, font: fontSmall, color: colAccent, in: ctx, x: padX + dotR * 2 + 8.0 * sc, y: yTop)
+        drawCTLine(line2, font: fontMain, color: colWhite, in: ctx, x: padX, y: fh - 58.0 * sc)
+        drawCTLine(line3, font: fontSub, color: colSub, in: ctx, x: padX, y: fh - 86.0 * sc)
+
+        tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: pixels, bytesPerRow: w * 4)
+        return tex
+    }
+
+    private func encodeHudOverlay(on cb: MTLCommandBuffer, dstY: MTLTexture, dstUV: MTLTexture, videoW: Int, videoH: Int, nowNs: UInt64) {
+        guard let pipe = hudBlendPipe, let hud = refreshHudTextureIfNeeded(videoW: videoW, videoH: videoH, nowNs: nowNs),
+              let ce = cb.makeComputeCommandEncoder() else { return }
+        let pad = max(12, Int((Double(videoH) * 0.022).rounded()) & ~1)
+        var offset = SIMD2<UInt32>(UInt32(pad), UInt32(pad))
+        ce.setComputePipelineState(pipe)
+        ce.setTexture(hud, index: 0)
+        ce.setTexture(dstY, index: 1)
+        ce.setTexture(dstUV, index: 2)
+        ce.setBytes(&offset, length: MemoryLayout<SIMD2<UInt32>>.size, index: 0)
+        ce.dispatchThreads(MTLSize(width: hud.width / 2, height: hud.height / 2, depth: 1),
+                           threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        ce.endEncoding()
+    }
+
+    /// Normal non-foveated path: runs 100% asynchronously on recQueue with its own Metal command buffer.
+    func submitPixelBuffer(_ srcPb: CVPixelBuffer) {
+        guard isRecording else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        recQueue.async { [self] in
+            guard self.isRecording else { return }
+            self.lock.lock(); let c = self.cfg; self.lock.unlock()
+            guard self.shouldCaptureFrame(nowNs: nowNs, targetFps: c.fps) else { return }
+            guard self.ensureMetal(), let mq = self.mtlQueue, let cache = self.mtlCache else { return }
+            let srcW = CVPixelBufferGetWidth(srcPb), srcH = CVPixelBufferGetHeight(srcPb)
+            guard srcW > 0, srcH > 0, self.setupWriterIfNeeded(srcW: srcW, srcH: srcH, nowNs: nowNs) else { return }
+            guard let vi = self.videoInput, vi.isReadyForMoreMediaData,
+                  let adaptor = self.videoAdaptor, let pool = adaptor.pixelBufferPool else { return }
+
+            var dstOpt: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOpt) == kCVReturnSuccess, let dstPb = dstOpt else { return }
+            self.attachRec709(dstPb)
+
+            let writeAttrs = [kCVMetalTextureUsage as String: (MTLTextureUsage.shaderRead.rawValue | MTLTextureUsage.shaderWrite.rawValue)] as CFDictionary
+            var dY: CVMetalTexture?, dUV: CVMetalTexture?
+            guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, dstPb, writeAttrs, .r8Unorm, self.outW, self.outH, 0, &dY) == kCVReturnSuccess,
+                  CVMetalTextureCacheCreateTextureFromImage(nil, cache, dstPb, writeAttrs, .rg8Unorm, self.outW / 2, self.outH / 2, 1, &dUV) == kCVReturnSuccess,
+                  let cy = dY, let cuv = dUV,
+                  let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else { return }
+
+            let layout = self.computeLayout(srcW: srcW, srcH: srcH, config: c)
+            var crop = layout.crop
+            let isNv12 = CVPixelBufferGetPixelFormatType(srcPb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            guard let cb = mq.makeCommandBuffer(), let ce = cb.makeComputeCommandEncoder() else { return }
+            var keep: [AnyObject] = [cy, cuv]
+
+            if isNv12, let pipe = self.nv12CropPipe {
+                var sY: CVMetalTexture?, sUV: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, srcPb, nil, .r8Unorm, srcW, srcH, 0, &sY) == kCVReturnSuccess,
+                      CVMetalTextureCacheCreateTextureFromImage(nil, cache, srcPb, nil, .rg8Unorm, srcW / 2, srcH / 2, 1, &sUV) == kCVReturnSuccess,
+                      let scy = sY, let scuv = sUV,
+                      let sty = CVMetalTextureGetTexture(scy), let stuv = CVMetalTextureGetTexture(scuv) else { ce.endEncoding(); return }
+                keep.append(scy); keep.append(scuv)
+                ce.setComputePipelineState(pipe)
+                ce.setTexture(sty, index: 0)
+                ce.setTexture(stuv, index: 1)
+                ce.setTexture(ty, index: 2)
+                ce.setTexture(tuv, index: 3)
+                ce.setBytes(&crop, length: 16, index: 0)
+            } else if let pipe = self.bgraCropPipe {
+                var sB: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, srcPb, nil, .bgra8Unorm, srcW, srcH, 0, &sB) == kCVReturnSuccess,
+                      let scb = sB, let stb = CVMetalTextureGetTexture(scb) else { ce.endEncoding(); return }
+                keep.append(scb)
+                ce.setComputePipelineState(pipe)
+                ce.setTexture(stb, index: 0)
+                ce.setTexture(ty, index: 1)
+                ce.setTexture(tuv, index: 2)
+                ce.setBytes(&crop, length: 16, index: 0)
+            } else {
+                ce.endEncoding(); return
+            }
+
+            ce.dispatchThreads(MTLSize(width: self.outW / 2, height: self.outH / 2, depth: 1),
+                               threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+            ce.endEncoding()
+            if c.hud {
+                self.encodeHudOverlay(on: cb, dstY: ty, dstUV: tuv, videoW: self.outW, videoH: self.outH, nowNs: nowNs)
+            }
+            cb.commit()
+            cb.waitUntilCompleted()
+            withExtendedLifetime(keep) { }
+            guard cb.status != .error else { return }
+            self.appendVideoBuffer(dstPb, nowNs: nowNs)
+        }
+    }
+
+    /// Foveated encoding path: crops linear fullTex before foveation on the same Metal command buffer, then appends on recQueue.
+    func encodeLinearBgra(_ fullTex: MTLTexture, on cb: MTLCommandBuffer) -> (() -> Void)? {
+        guard isRecording, ensureMetal(), let cache = mtlCache, let pipe = bgraCropPipe else { return nil }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        var prepared: (CVPixelBuffer, Int, Int, SIMD4<Float>, Bool)? = nil
+        recQueue.sync {
+            guard self.isRecording else { return }
+            self.lock.lock(); let c = self.cfg; self.lock.unlock()
+            guard self.shouldCaptureFrame(nowNs: nowNs, targetFps: c.fps) else { return }
+            guard self.setupWriterIfNeeded(srcW: fullTex.width, srcH: fullTex.height, nowNs: nowNs) else { return }
+            guard let vi = self.videoInput, vi.isReadyForMoreMediaData,
+                  let adaptor = self.videoAdaptor, let pool = adaptor.pixelBufferPool else { return }
+            var dstOpt: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstOpt) == kCVReturnSuccess, let dstPb = dstOpt else { return }
+            self.attachRec709(dstPb)
+            let layout = self.computeLayout(srcW: fullTex.width, srcH: fullTex.height, config: c)
+            prepared = (dstPb, self.outW, self.outH, layout.crop, c.hud)
+        }
+        guard let (dstPb, w, h, cropVal, wantHud) = prepared else { return nil }
+        let writeAttrs = [kCVMetalTextureUsage as String: (MTLTextureUsage.shaderRead.rawValue | MTLTextureUsage.shaderWrite.rawValue)] as CFDictionary
+        var dY: CVMetalTexture?, dUV: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, cache, dstPb, writeAttrs, .r8Unorm, w, h, 0, &dY) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, cache, dstPb, writeAttrs, .rg8Unorm, w / 2, h / 2, 1, &dUV) == kCVReturnSuccess,
+              let cy = dY, let cuv = dUV,
+              let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+              let ce = cb.makeComputeCommandEncoder() else { return nil }
+        var crop = cropVal
+        ce.setComputePipelineState(pipe)
+        ce.setTexture(fullTex, index: 0)
+        ce.setTexture(ty, index: 1)
+        ce.setTexture(tuv, index: 2)
+        ce.setBytes(&crop, length: 16, index: 0)
+        ce.dispatchThreads(MTLSize(width: w / 2, height: h / 2, depth: 1),
+                           threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
+        ce.endEncoding()
+        if wantHud {
+            recQueue.sync {
+                self.encodeHudOverlay(on: cb, dstY: ty, dstUV: tuv, videoW: w, videoH: h, nowNs: nowNs)
+            }
+        }
+        return { [self] in
+            withExtendedLifetime((cy, cuv)) { }
+            self.recQueue.async {
+                guard self.isRecording else { return }
+                self.appendVideoBuffer(dstPb, nowNs: nowNs)
+            }
+        }
+    }
+
+    private func appendVideoBuffer(_ pb: CVPixelBuffer, nowNs: UInt64) {
+        guard let w = writer, w.status == .writing,
+              let vi = videoInput, vi.isReadyForMoreMediaData,
+              let adaptor = videoAdaptor, sessionStarted else {
+            if let w = writer, w.status == .failed, !writerFailedLogged {
+                writerFailedLogged = true
+                print("[rec] Video append skipped — writer failed: \(Self.describeError(w.error))")
+            }
+            return
+        }
+        let relNs = nowNs > writerStartNs ? (nowNs - writerStartNs) : 0
+        // Use standard 60000 timescale (16.6 us resolution, 32-bit MP4 safe for 19+ hours)
+        var ticks = Int64((Double(relNs) * 60000.0 / 1_000_000_000.0).rounded())
+        if lastVideoPtsTicks >= 0 && ticks <= lastVideoPtsTicks {
+            ticks = lastVideoPtsTicks + 1
+        }
+        lastVideoPtsTicks = ticks
+        let pts = CMTime(value: ticks, timescale: 60000)
+        if adaptor.append(pb, withPresentationTime: pts) {
+            videoFramesWritten += 1
+            if videoFramesWritten % 60 == 0, let cache = mtlCache {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+        } else if !writerFailedLogged {
+            writerFailedLogged = true
+            print("[rec] Video append returned false (status=\(w.status.rawValue)): \(Self.describeError(w.error))")
+        }
+    }
+
+    func feedMicAudio(_ data: Data) {
+        guard wantsMicAudio else { return }
+        let n = data.count / 2
+        guard n > 0 else { return }
+        var mono = [Int16](repeating: 0, count: n)
+        _ = mono.withUnsafeMutableBytes { data.copyBytes(to: $0) }
+
+        lock.lock(); let wantGame = cfg.audio; lock.unlock()
+        if wantGame {
+            micLock.lock()
+            micRing.append(contentsOf: mono)
+            if micRing.count > 24000 { micRing.removeFirst(micRing.count - 24000) }
+            micLock.unlock()
+        } else {
+            // Mic-only recording: duplicate mono to stereo and append directly
+            var stereo = [Int16](repeating: 0, count: n * 2)
+            for i in 0..<n { stereo[i * 2] = mono[i]; stereo[i * 2 + 1] = mono[i] }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            recQueue.async { [self] in self.appendAudioPCM(stereo, sampleRate: 48000, nowNs: nowNs) }
+        }
+    }
+
+    func feedGameAudio(_ samples: [Int16], count: Int, sampleRate: Double) {
+        guard wantsGameAudio, count >= 2 else { return }
+        var stereo = Array(samples.prefix(count))
+        let frames = count / 2
+        lock.lock(); let mixMic = cfg.mic; lock.unlock()
+        if mixMic {
+            micLock.lock()
+            let avail = min(frames, micRing.count)
+            if avail > 0 {
+                for i in 0..<avail {
+                    let m = Int32(micRing[i])
+                    let l = max(-32768, min(32767, Int32(stereo[i * 2]) + m))
+                    let r = max(-32768, min(32767, Int32(stereo[i * 2 + 1]) + m))
+                    stereo[i * 2] = Int16(l)
+                    stereo[i * 2 + 1] = Int16(r)
+                }
+                micRing.removeFirst(avail)
+            }
+            micLock.unlock()
+        }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        recQueue.async { [self] in self.appendAudioPCM(stereo, sampleRate: sampleRate, nowNs: nowNs) }
+    }
+
+    private func appendAudioPCM(_ stereo: [Int16], sampleRate: Double, nowNs: UInt64) {
+        guard sessionStarted, let w = writer, w.status == .writing,
+              let ai = audioInput, ai.isReadyForMoreMediaData else { return }
+        let frames = stereo.count / 2
+        let sr = Int32(sampleRate.rounded())
+        guard frames > 0, sr >= 8000 else { return }
+
+        // Lock audio format & timescale on first audio buffer so CMFormatDescription never changes mid-clip
+        if audioTimescale == 0 {
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: Double(sr),
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 4,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 4,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 16,
+                mReserved: 0
+            )
+            var fmt: CMAudioFormatDescription?
+            guard CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &fmt) == noErr,
+                  let formatDesc = fmt else { return }
+            audioTimescale = sr
+            audioFormatDesc = formatDesc
+        }
+        guard sr == audioTimescale, let formatDesc = audioFormatDesc else { return }
+
+        // Exact integer sample-counter PTS: zero IEEE-754 rounding overlap ever!
+        let wallSec = max(0.0, Double(nowNs > writerStartNs ? (nowNs - writerStartNs) : 0) / 1e9)
+        let wallSample = Int64((wallSec * Double(audioTimescale)).rounded())
+        let startSample: Int64
+        if audioNextSample < 0 {
+            startSample = max(0, wallSample)
+        } else if wallSample > audioNextSample + Int64(audioTimescale / 5) {
+            // Real silence/pause gap (>200 ms): re-anchor forward cleanly without overlap
+            startSample = wallSample
+        } else {
+            startSample = audioNextSample
+        }
+        audioNextSample = startSample + Int64(frames)
+
+        let byteCount = frames * 4
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount, blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0, dataLength: byteCount, flags: 0, blockBufferOut: &block) == kCMBlockBufferNoErr,
+              let bb = block else { return }
+        let copySt = stereo.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
+        }
+        guard copySt == kCMBlockBufferNoErr else { return }
+
+        var sbuf: CMSampleBuffer?
+        let pts = CMTime(value: startSample, timescale: audioTimescale)
+        guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            formatDescription: formatDesc,
+            sampleCount: frames,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sbuf
+        ) == noErr, let sb = sbuf else { return }
+        if !ai.append(sb), !writerFailedLogged {
+            writerFailedLogged = true
+            print("[rec] Audio append returned false (status=\(w.status.rawValue)): \(Self.describeError(w.error))")
+        }
     }
 }
 
@@ -5974,9 +7375,12 @@ struct InMsg: Decodable {
     // Bidirectional live preferences synced with Obelisk FX
     let hud: Bool?; let frameGen: Int?; let cableOnly: Bool?; let mic: Bool?; let height: Double?; let spaceDrag: Int?
     let transport: String?; let abr: Bool?; let displayLock: Bool?; let deskSharpen: Bool?
+    // Direct Mac VR gameplay recording (synced between Quest GameMenuUi & Obelisk VR)
+    let recAction: String?; let recRes: String?; let recFps: Int?; let recMbps: Int?
+    let recView: String?; let recCodec: String?; let recAudio: Bool?; let recMic: Bool?; let recHud: Bool?
     // Tier 2 Quest telemetry uplink (vstats / LTR ack)
     let shown: Int?; let missed: Int?; let fecOk: Int?; let fecBad: Int?
-    let leadMs: Double?; let decMs: Double?; let netMs: Double?; let periodMs: Double?; let ltrAck: UInt32?
+    let leadMs: Double?; let decMs: Double?; let netMs: Double?; let periodMs: Double?; let latMs: Double?; let dispFps: Double?; let ltrAck: UInt32?
     /// Mensaje armado acá mismo (por ejemplo, apagar el escritorio al conectar la ventana del Quest)
     static func desk(_ on: Bool) -> InMsg {
         try! JSONDecoder().decode(InMsg.self, from: Data("{\"type\":\"desk\",\"on\":\(on)}".utf8))
@@ -7752,6 +9156,11 @@ final class SlimeVRPoseFeeder {
         return sock
     }
 
+    var isActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return isEnabled(now: DispatchTime.now().uptimeNanoseconds)
+    }
+
     private func isEnabled(now: UInt64) -> Bool {
         if now - lastToggleCheck > 500_000_000 {
             lastToggleCheck = now
@@ -7873,9 +9282,51 @@ final class SlimeVRPoseFeeder {
 let questLock = NSLock()
 /// fromWeb: llegó por server.py (la página web del navegador del Quest, sin emparejar): de ahí solo se aceptan poses y
 /// pedidos de cuadro completo (lo único que server.py manda)
+private let poseTypePrefix = Data("{\"type\":\"pose\",".utf8)
+private struct PoseXROnly: Decodable { let xr: [Float]? }
+
 func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
-    if line.first == 0x0B { if !fromWeb { MicOut.shared.push(line.dropFirst()) }; return }   // micrófono del visor (PCM)
+    if line.first == 0x0B {
+        if !fromWeb {
+            let pcm = line.dropFirst()
+            MicOut.shared.push(pcm)
+            VRRecorder.shared.feedMicAudio(pcm)
+        }
+        return
+    }   // micrófono del visor (PCM)
     if line.first == 0x0C { if !fromWeb { VRCFaceTrackingOSC.shared.ingest(line.dropFirst()) }; return }   // Quest Pro Eye & Face Tracking → VRCFT OSC
+    // Zero-parse pose fast path: forward 90 Hz Quest poses straight to the VR game runtime BEFORE
+    // acquiring questLock or decoding JSON, and skip full InMsg/mat4 work while a VR game is active.
+    if line.count >= poseTypePrefix.count && line.prefix(poseTypePrefix.count) == poseTypePrefix {
+        DisplayLock.shared.notePoseArrival()
+        game.sendLine(line)
+        if shared.gameActive && !Vigia.shared.on && renderer.lobby?.mode2D != true && shared.xr.count >= 23 {
+            if !fromWeb && SlimeVRPoseFeeder.shared.isActive {
+                questLock.lock()
+                if let p = try? questDecoder.decode(PoseXROnly.self, from: line), let x = p.xr {
+                    SlimeVRPoseFeeder.shared.ingest(x)
+                }
+                questLock.unlock()
+            }
+            return
+        }
+        questLock.lock(); defer { questLock.unlock() }
+        if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
+        if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
+        guard let m = try? questDecoder.decode(InMsg.self, from: line), let id = m.id, let vs = m.views else { return }
+        if let x = m.xr {
+            shared.setXR(x)
+            if !fromWeb { SlimeVRPoseFeeder.shared.ingest(x) }
+        }
+        if !shared.gameActive {
+            let eyes = vs.compactMap { v -> EyeView? in
+                guard let p = mat4(v.P), let w = mat4(v.V) else { return nil }
+                return EyeView(proj: p, view: w)
+            }
+            if eyes.count >= 2 { shared.setPose(Pose(id: id, eyes: eyes)) }
+        }
+        return
+    }
     questLock.lock(); defer { questLock.unlock() }
     guard let m = try? questDecoder.decode(InMsg.self, from: line) else { return }
     if fromWeb && m.type != "pose" && m.type != "key" { return }
@@ -7901,6 +9352,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         let ls = encoder.ltr.stats()
         let tr = native.isUdpActive ? "udp" : "tcp"
         Perf.shared.setLinkTelemetry(transport: tr, ltrRef: ls.refreshes, idrRec: ls.idrs)
+        Perf.shared.setQuestStats(dispFps: m.dispFps, periodMs: periodMs, missed: missed, decMs: decMs, netMs: netMs, latMs: m.latMs, usb: native.peerIsCable)
         toHost(["qvb": "link_telemetry", "transport": tr, "abrMbps": BitrateController.shared.effectiveMbps,
                 "fecPct": ParityController.shared.currentPercent, "ltrRef": ls.refreshes, "idrRec": ls.idrs,
                 "paceMs": DisplayLock.shared.currentWaitMs, "usb": native.peerIsCable])
@@ -7968,8 +9420,24 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         }
         if o.count > 1 { toHost(o) }
         renderQueue.async { renderer.lobby?.requestResend() }
+    } else if m.type == "rec" {
+        VRRecorder.shared.applyFromQuest(
+            action: m.recAction,
+            res: m.recRes,
+            fps: m.recFps,
+            mbps: m.recMbps,
+            view: m.recView,
+            codec: m.recCodec,
+            audio: m.recAudio,
+            mic: m.recMic,
+            hud: m.recHud
+        )
     } else if m.type == "record" {   // ajustes rápidos del visor: VRmin Host empieza o termina la grabación
         print("[grabar] \(m.on == true ? "empezar" : "parar")")
+        VRRecorder.shared.applyFromQuest(
+            action: m.on == true ? "start" : "stop",
+            res: nil, fps: nil, mbps: nil, view: nil, codec: nil, audio: nil, mic: nil
+        )
     } else if m.type == "kb" {
         Typing.post(text: m.text, key: m.k, mods: m.mods ?? [])
     } else if m.type == "winkey", let id = m.id {
@@ -8002,6 +9470,9 @@ native.onUdpAck = { tok, reqRec in
     if tok != 0 { encoder.acknowledgeLtr(tok) }
     if reqRec { encoder.requestRecovery(preferLtr: true) }
 }
+encoder.onVideoSizeChange = { vw, vh, sgsr in
+    native.sendVideoConfig(vw: vw, vh: vh, sgsr: sgsr)
+}
 BitrateController.shared.onTargetChange = { bps in
     encoder.setLiveBitrate(bps)
     print("[abr] Live bitrate target -> \(bps / 1_000_000) Mbps")
@@ -8013,6 +9484,8 @@ QuestProTongueTracker.shared.startIfAvailable()
 game.sendNative = { native.send($0) }
 native.onConnect = { renderQueue.async { renderer.lobby?.mode2D = false; renderer.lobby?.uiInHeadset = false; renderer.lobby?.stopWindows() }; renderer.lobby?.requestResend() }
 renderer.lobby?.queue = renderQueue
+VRRecorder.shared.isGameActive = { shared.gameActive }
+VRRecorder.shared.onRequestResend = { renderQueue.async { renderer.lobby?.requestResend() } }
 if #available(macOS 14.2, *), let a = audioTap as? AudioTap {
     a.gameActive = { shared.gameActive }
     a.deskActive = { native.isConnected && (renderer.lobby?.mode2D == true || renderer.lobby?.uiInHeadset == true) }
@@ -8033,19 +9506,23 @@ native.start(handler: { handleQuestMessage($0) })
 let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
 native.onConnect = { [prev = native.onConnect] in prev?(); micQueue.async { micSent = nil } }
-atexit { MicOut.shared.restoreDefaultInput() }
-signal(SIGTERM) { _ in MicOut.shared.restoreDefaultInput(); _exit(0) }
-signal(SIGINT) { _ in MicOut.shared.restoreDefaultInput(); _exit(0) }
+atexit { VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
+signal(SIGTERM) { _ in VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput(); _exit(0) }
+signal(SIGINT) { _ in VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput(); _exit(0) }
 let micTimer = DispatchSource.makeTimerSource(queue: micQueue)
-micTimer.schedule(deadline: .now() + 1, repeating: 1)
+micTimer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
 micTimer.setEventHandler {
+    VRRecorder.shared.pollConfigFile()
+    VRRecorder.shared.onGameActive(shared.gameActive)
+    VRRecorder.shared.tick()
     let in2D = renderer.lobby?.mode2D == true
-    let want = MicOut.isEnabled && native.isConnected && shared.gameActive && !in2D
-    MicOut.shared.setSessionActive(want)
-    if micSent != want, native.isConnected {
-        var d = Data([3]); d.append(Data("{\"type\":\"mic\",\"on\":\(want)}".utf8)); native.send(d)
-        micSent = want
-        print(want ? "[mic] Pidiendo el micrófono del visor (hay un juego abierto)" : "[mic] Micrófono del visor apagado")
+    let wantGameMic = MicOut.isEnabled && native.isConnected && shared.gameActive && !in2D
+    let wantAnyMic = (MicOut.isEnabled || VRRecorder.shared.wantsMicAudio) && native.isConnected && shared.gameActive && !in2D
+    MicOut.shared.setSessionActive(wantGameMic)
+    if micSent != wantAnyMic, native.isConnected {
+        var d = Data([3]); d.append(Data("{\"type\":\"mic\",\"on\":\(wantAnyMic)}".utf8)); native.send(d)
+        micSent = wantAnyMic
+        print(wantAnyMic ? "[mic] Pidiendo el micrófono del visor (hay un juego abierto)" : "[mic] Micrófono del visor apagado")
     }
     if !native.isConnected { micSent = nil }
 }

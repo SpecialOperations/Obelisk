@@ -37,6 +37,7 @@ struct VRView: View {
                 trackingSection
                 headsetSection
                 runtimeSection
+                recordingSection
                 advancedSection
                 attributionSection
             }
@@ -1113,6 +1114,237 @@ struct VRView: View {
             && vr.runtimeInfo.steamvrDriverBundled
     }
 
+    // MARK: Recording (Direct Mac MP4, synced live with Quest VRmin in-game menu)
+
+    private var recordingSection: some View {
+        GamePageSection(title: "Recording") {
+            ObeliskCard {
+                ObeliskRow(title: vr.isRecording ? "Recording · \(vr.formattedRecordingElapsed)" : "VR Gameplay Recording") {
+                    SymbolTile(
+                        name: vr.isRecording ? "record.circle.fill" : "video.fill",
+                        colors: vr.isRecording ? TileColors.red : TileColors.violet
+                    )
+                } detail: {
+                    if vr.isRecording {
+                        Text("Saving \(vr.recordingResolution.title) · \(vr.recordingFps.title) · \(vr.recordingMbps) Mbps (\(vr.recordingCodec.title)) directly to your Mac.")
+                    } else if let err = vr.recordingError, !err.isEmpty {
+                        Text(err).foregroundStyle(.orange)
+                    } else if !vr.lastRecordingPath.isEmpty {
+                        Text("Last saved: \(URL(fileURLWithPath: vr.lastRecordingPath).lastPathComponent). Also controllable from the in-game VRmin menu.")
+                    } else {
+                        Text("Records clean gameplay directly to an MP4 on your Mac with hardware encoding. Start or stop from here or from the in-game VRmin menu.")
+                    }
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if !vr.lastRecordingPath.isEmpty && !vr.isRecording {
+                            GlassCapsuleButton(
+                                title: "Show Clip",
+                                systemImage: "magnifyingglass",
+                                identifier: "vr-rec-reveal"
+                            ) {
+                                vr.revealLastRecording()
+                            }
+                        }
+                        if vr.isRecording {
+                            AccentCapsuleButton(
+                                title: "Stop Recording",
+                                identifier: "vr-rec-stop"
+                            ) {
+                                vr.stopRecording()
+                            }
+                        } else {
+                            AccentCapsuleButton(
+                                title: "Start Recording",
+                                identifier: "vr-rec-start"
+                            ) {
+                                vr.startRecording()
+                            }
+                            .disabled(!vr.isRunning)
+                            .opacity(vr.isRunning ? 1.0 : 0.45)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Save Folder") {
+                    SymbolTile(name: "folder.fill", colors: TileColors.blue)
+                } detail: {
+                    Text(vr.resolvedRecordingSaveDir)
+                        .lineLimit(2)
+                } accessory: {
+                    HStack(spacing: 8) {
+                        if !vr.recordingSaveDir.isEmpty {
+                            GlassCapsuleButton(
+                                title: "Reset",
+                                systemImage: "xmark",
+                                identifier: "vr-rec-dir-reset"
+                            ) {
+                                vr.resetRecordingFolder()
+                            }
+                        }
+                        GlassCapsuleButton(
+                            title: "Open",
+                            systemImage: "arrow.up.forward.square",
+                            identifier: "vr-rec-dir-open"
+                        ) {
+                            vr.openRecordingFolder()
+                        }
+                        GlassCapsuleButton(
+                            title: "Choose Folder…",
+                            systemImage: "folder.badge.plus",
+                            identifier: "vr-rec-dir-choose"
+                        ) {
+                            vr.chooseRecordingFolder()
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Resolution") {
+                    SymbolTile(name: "rectangle.expand.vertical", colors: TileColors.violet)
+                } detail: {
+                    Text("Output video resolution. Synced live with the in-game VRmin recording menu.")
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Resolution",
+                        value: vr.recordingResolution.title,
+                        selection: Binding(get: { vr.recordingResolution }, set: { vr.recordingResolution = $0 }),
+                        identifier: "vr-rec-res"
+                    ) {
+                        ForEach(VRRecordingResolution.allCases) { res in
+                            Text(res.title).tag(res)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Frame Rate") {
+                    SymbolTile(name: "gauge.with.needle.fill", colors: TileColors.green)
+                } detail: {
+                    Text("60 fps is ideal for YouTube, X, and Discord; Native captures every game frame.")
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Frame Rate",
+                        value: vr.recordingFps.title,
+                        selection: Binding(get: { vr.recordingFps }, set: { vr.recordingFps = $0 }),
+                        identifier: "vr-rec-fps"
+                    ) {
+                        ForEach(VRRecordingFPS.allCases) { f in
+                            Text(f.title).tag(f)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Bitrate") {
+                    SymbolTile(name: "speedometer", colors: TileColors.blue)
+                } detail: {
+                    Text("Higher bitrate preserves sharp motion and particles at larger file sizes (25 Mbps recommended for 1080p60).")
+                } accessory: {
+                    HStack(spacing: 10) {
+                        Slider(
+                            value: Binding(get: { Double(vr.recordingMbps) }, set: { vr.recordingMbps = Int($0.rounded()) }),
+                            in: 10...80,
+                            step: 5
+                        )
+                        .frame(width: 150)
+                        Text("\(vr.recordingMbps) Mbps")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 70, alignment: .trailing)
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Camera View") {
+                    SymbolTile(name: "eye.fill", colors: TileColors.gold)
+                } detail: {
+                    Text("Left or Right Eye (16:9) crops a clean widescreen view without stretching; Side-by-Side 3D records both eyes.")
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Camera View",
+                        value: vr.recordingView.title,
+                        selection: Binding(get: { vr.recordingView }, set: { vr.recordingView = $0 }),
+                        identifier: "vr-rec-view"
+                    ) {
+                        ForEach(VRRecordingView.allCases) { view in
+                            Text(view.title).tag(view)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Video Codec") {
+                    SymbolTile(name: "film", colors: TileColors.graphite)
+                } detail: {
+                    Text("H.264 plays everywhere (Discord, X, Reddit, browsers). HEVC gives smaller files at the same quality.")
+                } accessory: {
+                    GlassMenuPicker(
+                        title: "Video Codec",
+                        value: vr.recordingCodec.title,
+                        selection: Binding(get: { vr.recordingCodec }, set: { vr.recordingCodec = $0 }),
+                        identifier: "vr-rec-codec"
+                    ) {
+                        ForEach(VRCodec.allCases) { c in
+                            Text(c.title).tag(c)
+                        }
+                    }
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Record Game Audio") {
+                    SymbolTile(name: "speaker.wave.2.fill", colors: vr.recordingGameAudio ? TileColors.green : TileColors.graphite)
+                } detail: {
+                    Text("Captures stereo game audio directly from Wine into the MP4 (AAC 192 kbps).")
+                } accessory: {
+                    Toggle("Record Game Audio",
+                           isOn: Binding(get: { vr.recordingGameAudio }, set: { vr.recordingGameAudio = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-rec-audio")
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Record Headset Mic") {
+                    SymbolTile(name: "mic.fill", colors: vr.recordingMicAudio ? TileColors.red : TileColors.graphite)
+                } detail: {
+                    Text("Mixes your Quest headset microphone into the recording alongside game audio.")
+                } accessory: {
+                    Toggle("Record Headset Mic",
+                           isOn: Binding(get: { vr.recordingMicAudio }, set: { vr.recordingMicAudio = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-rec-mic")
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Performance HUD Overlay") {
+                    SymbolTile(name: "gauge.with.dots.needle.67percent", colors: vr.recordingHudOverlay ? TileColors.blue : TileColors.graphite)
+                } detail: {
+                    Text("Overlays live VR FPS, latency, bitrate, and Mac/Quest timings in the top-left corner of the recorded video. Can be toggled live.")
+                } accessory: {
+                    Toggle("Performance HUD Overlay",
+                           isOn: Binding(get: { vr.recordingHudOverlay }, set: { vr.recordingHudOverlay = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-rec-hud")
+                }
+            }
+        }
+    }
+
     // MARK: Advanced (Transport, ABR, Display Lock, Desktop Sharpening)
 
     private var advancedSection: some View {
@@ -1182,6 +1414,21 @@ struct VRView: View {
                         .toggleStyle(.switch)
                         .labelsHidden()
                         .pointerCursor()
+                }
+
+                ObeliskCardDivider()
+
+                ObeliskRow(title: "Upscale on Headset (SGSR)") {
+                    SymbolTile(name: "sparkles.rectangle.stack", colors: vr.headsetUpscale ? TileColors.violet : TileColors.graphite)
+                } detail: {
+                    Text("When Render Resolution is below 100%, skips Mac MetalFX upscaling and encodes at the game's native rendered size, letting the Quest upscale via Snapdragon SGSR for ~10–15 ms lower latency and extra Mac GPU headroom. Upscaled image may look different from MetalFX solution. Toggle it live to compare.")
+                } accessory: {
+                    Toggle("Upscale on Headset (SGSR)",
+                           isOn: Binding(get: { vr.headsetUpscale }, set: { vr.headsetUpscale = $0 }))
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                        .pointerCursor()
+                        .accessibilityIdentifier("vr-headset-upscale")
                 }
             }
         }

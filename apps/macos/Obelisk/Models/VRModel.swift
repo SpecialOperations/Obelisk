@@ -176,6 +176,74 @@ enum VRVideoTransport: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum VRRecordingResolution: String, CaseIterable, Identifiable, Sendable {
+    case p720 = "720p"
+    case p1080 = "1080p"
+    case p1440 = "1440p"
+    case native = "native"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .p720: "720p"
+        case .p1080: "1080p"
+        case .p1440: "1440p"
+        case .native: "Native"
+        }
+    }
+}
+
+enum VRRecordingFPS: Int, CaseIterable, Identifiable, Sendable {
+    case fps30 = 30
+    case fps60 = 60
+    case native = 0
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .fps30: "30 fps"
+        case .fps60: "60 fps"
+        case .native: "Native (Game Hz)"
+        }
+    }
+}
+
+enum VRRecordingView: String, CaseIterable, Identifiable, Sendable {
+    case left = "left"
+    case right = "right"
+    case leftFull = "leftFull"
+    case sbs = "sbs"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .left: "Left Eye (16:9)"
+        case .right: "Right Eye (16:9)"
+        case .leftFull: "Left Eye (Full)"
+        case .sbs: "Side-by-Side 3D"
+        }
+    }
+}
+
+struct VRRecordingStatusUpdate: Sendable {
+    let active: Bool
+    let elapsed: Int
+    let res: String?
+    let fps: Int?
+    let mbps: Int?
+    let view: String?
+    let codec: String?
+    let audio: Bool?
+    let mic: Bool?
+    let hud: Bool?
+    let lastFile: String?
+    let error: String?
+    let rev: Int
+}
+
 struct VRLinkTelemetry: Equatable, Sendable {
     var transport: String = ""
     var abrMbps: Int = 0
@@ -332,6 +400,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onQuestUpdateStatus: @Sendable (String, Int, String, String) -> Void
         let onTongueSample: @Sendable (VRTongueTelemetry) -> Void
         let onTongueCalDone: @Sendable (Bool, Double, Double, String?) -> Void
+        let onRecordingUpdate: @Sendable (VRRecordingStatusUpdate) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -582,6 +651,23 @@ private final class VRNetworkBridge: @unchecked Sendable {
                         let sepY = (obj["sepY"] as? NSNumber)?.doubleValue ?? 0
                         let msg = obj["msg"] as? String
                         self.handlers.onTongueCalDone(ok, sepX, sepY, msg)
+                    case "rec":
+                        let u = VRRecordingStatusUpdate(
+                            active: (obj["active"] as? Bool) ?? false,
+                            elapsed: (obj["elapsed"] as? Int) ?? 0,
+                            res: obj["res"] as? String,
+                            fps: obj["fps"] as? Int,
+                            mbps: obj["mbps"] as? Int,
+                            view: obj["view"] as? String,
+                            codec: obj["codec"] as? String,
+                            audio: obj["audio"] as? Bool,
+                            mic: obj["mic"] as? Bool,
+                            hud: obj["hud"] as? Bool,
+                            lastFile: obj["lastFile"] as? String,
+                            error: obj["error"] as? String,
+                            rev: (obj["rev"] as? Int) ?? 0
+                        )
+                        self.handlers.onRecordingUpdate(u)
                     default:
                         break
                     }
@@ -980,6 +1066,104 @@ final class VRModel {
         }
     }
 
+    /// Encode at the game's rendered resolution and upscale on Quest via SGSR instead of Mac MetalFX (default off).
+    var headsetUpscale: Bool {
+        didSet {
+            defaults.set(headsetUpscale, forKey: Keys.headsetUpscale)
+            persistStreamTuning(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    // MARK: VR Gameplay Recording (Direct Mac MP4, synced live with Quest VRmin menu)
+
+    var isRecording = false
+    var recordingElapsedSec = 0
+    var lastRecordingPath = ""
+    var recordingError: String? = nil
+
+    var recordingResolution: VRRecordingResolution {
+        didSet {
+            defaults.set(recordingResolution.rawValue, forKey: Keys.recRes)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingFps: VRRecordingFPS {
+        didSet {
+            defaults.set(recordingFps.rawValue, forKey: Keys.recFps)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingMbps: Int {
+        didSet {
+            let clamped = min(80, max(10, recordingMbps))
+            if clamped != recordingMbps { recordingMbps = clamped; return }
+            defaults.set(clamped, forKey: Keys.recMbps)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingView: VRRecordingView {
+        didSet {
+            defaults.set(recordingView.rawValue, forKey: Keys.recView)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingCodec: VRCodec {
+        didSet {
+            defaults.set(recordingCodec.rawValue, forKey: Keys.recCodec)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingGameAudio: Bool {
+        didSet {
+            defaults.set(recordingGameAudio, forKey: Keys.recAudio)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var recordingMicAudio: Bool {
+        didSet {
+            defaults.set(recordingMicAudio, forKey: Keys.recMic)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// Burns a live VR performance HUD overlay (FPS, latency, bitrate, Mac/Quest timings) into the recorded video (default off).
+    var recordingHudOverlay: Bool {
+        didSet {
+            defaults.set(recordingHudOverlay, forKey: Keys.recHud)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    /// Empty string means default (`~/Movies/Obelisk VR`).
+    var recordingSaveDir: String {
+        didSet {
+            defaults.set(recordingSaveDir, forKey: Keys.recDir)
+            persistRecordingConfig(bumpRev: !syncingFromQuest)
+        }
+    }
+
+    var resolvedRecordingSaveDir: String {
+        let trimmed = recordingSaveDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return (NSHomeDirectory() as NSString).appendingPathComponent("Movies/Obelisk VR")
+        }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
+    var formattedRecordingElapsed: String {
+        let s = max(0, recordingElapsedSec)
+        let h = s / 3600
+        let m = (s % 3600) / 60
+        let sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    }
+
     /// Live transport, ABR, FEC, LTR, and Display Lock pacing telemetry from ObeliskVRRenderer.
     var linkTelemetry = VRLinkTelemetry()
 
@@ -1079,7 +1263,19 @@ final class VRModel {
         static let adaptiveBitrate = "obelisk.vr.adaptiveBitrate"
         static let displayLockPacing = "obelisk.vr.displayLockPacing"
         static let desktopSharpening = "obelisk.vr.desktopSharpening"
+        static let headsetUpscale = "obelisk.vr.headsetUpscale"
         static let streamTuningRev = "obelisk.vr.streamTuningRev"
+        static let recRes = "obelisk.vr.rec.res"
+        static let recFps = "obelisk.vr.rec.fps"
+        static let recMbps = "obelisk.vr.rec.mbps"
+        static let recView = "obelisk.vr.rec.view"
+        static let recCodec = "obelisk.vr.rec.codec"
+        static let recAudio = "obelisk.vr.rec.audio"
+        static let recMic = "obelisk.vr.rec.mic"
+        static let recHud = "obelisk.vr.rec.hud"
+        static let recDir = "obelisk.vr.rec.dir"
+        static let recRev = "obelisk.vr.rec.rev"
+        static let recCmdRev = "obelisk.vr.rec.cmdRev"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -1140,6 +1336,18 @@ final class VRModel {
         adaptiveBitrate = defaults.object(forKey: Keys.adaptiveBitrate) as? Bool ?? true
         displayLockPacing = defaults.object(forKey: Keys.displayLockPacing) as? Bool ?? true
         desktopSharpening = defaults.object(forKey: Keys.desktopSharpening) as? Bool ?? true
+        headsetUpscale = defaults.object(forKey: Keys.headsetUpscale) as? Bool ?? false
+        recordingResolution = VRRecordingResolution(rawValue: defaults.string(forKey: Keys.recRes) ?? "") ?? .p1080
+        let storedRecFps = defaults.object(forKey: Keys.recFps) as? Int
+        recordingFps = storedRecFps.flatMap(VRRecordingFPS.init(rawValue:)) ?? .fps60
+        let storedRecMbps = defaults.integer(forKey: Keys.recMbps)
+        recordingMbps = (storedRecMbps >= 10 && storedRecMbps <= 80) ? storedRecMbps : 25
+        recordingView = VRRecordingView(rawValue: defaults.string(forKey: Keys.recView) ?? "") ?? .left
+        recordingCodec = VRCodec(rawValue: defaults.string(forKey: Keys.recCodec) ?? "") ?? .h264
+        recordingGameAudio = defaults.object(forKey: Keys.recAudio) as? Bool ?? true
+        recordingMicAudio = defaults.object(forKey: Keys.recMic) as? Bool ?? false
+        recordingHudOverlay = defaults.object(forKey: Keys.recHud) as? Bool ?? false
+        recordingSaveDir = defaults.string(forKey: Keys.recDir) ?? ""
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -1169,6 +1377,7 @@ final class VRModel {
             persistPlayHeight(playHeightM, bumpRev: false)
             persistSpaceDrag(spaceDragMode, bumpRev: false)
             persistStreamTuning(bumpRev: false)
+            persistRecordingConfig(bumpRev: false)
             refreshMicDriverStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
@@ -1469,6 +1678,7 @@ final class VRModel {
         env["VR_TRANSPORT"] = videoTransport.rawValue
         env["VR_ABR"] = adaptiveBitrate ? "1" : "0"
         env["VR_DISPLAY_LOCK"] = displayLockPacing ? "1" : "0"
+        env["VR_HEADSET_UPSCALE"] = headsetUpscale ? "1" : "0"
         env["VR_FACE_TRACKING"] = faceTrackingOSC ? "1" : "0"
         env["VR_SLIMEVR_VMC"] = slimeVRFeeder ? "1" : "0"
         env["VR_MIC"] = useQuestMic ? "quest" : ""
@@ -1555,6 +1765,8 @@ final class VRModel {
 
     func stopServer(wait: Bool = false) {
         clearRendererPidFile()
+        isRecording = false
+        recordingElapsedSec = 0
         guard let process = rendererProcess else { return }
         stopRequested = true
         process.terminate()
@@ -1611,12 +1823,15 @@ final class VRModel {
             || latestVRminRelease == nil
             || Date().timeIntervalSince(lastReleaseFetchAt) > 15 * 60
         let existingRelease = latestVRminRelease
+        let existingADBDevice = adbQuestDevice
         let knownWiFiIP = defaults.string(forKey: Keys.lastQuestWiFiIP)
 
         Task {
             let result = await Task.detached(priority: .utility) { () -> (adbFound: Bool, device: VRminHeadsetDevice?, unauthorized: Bool, detectedWiFiIP: String?, release: VRminReleaseInfo?, fetched: Bool) in
                 let adbPath = Self.findADB(dataDir: dataDir)
-                let adbScan = adbPath.map { Self.detectADBQuest(adbPath: $0, knownWiFiIP: knownWiFiIP) }
+                let adbScan = adbPath.map {
+                    Self.detectADBQuest(adbPath: $0, knownWiFiIP: knownWiFiIP, previousDevice: existingADBDevice)
+                }
                 var release = existingRelease
                 var fetched = false
                 if shouldFetchRelease {
@@ -2036,7 +2251,11 @@ final class VRModel {
         return out
     }
 
-    nonisolated private static func detectADBQuest(adbPath: String, knownWiFiIP: String?) -> (device: VRminHeadsetDevice?, unauthorized: Bool, wifiIP: String?) {
+    nonisolated private static func detectADBQuest(
+        adbPath: String,
+        knownWiFiIP: String?,
+        previousDevice: VRminHeadsetDevice? = nil
+    ) -> (device: VRminHeadsetDevice?, unauthorized: Bool, wifiIP: String?) {
         var list = runADB(adbPath, args: ["devices", "-l"], timeoutSeconds: 4.0)
         guard list.status == 0 else { return (nil, false, nil) }
 
@@ -2065,10 +2284,11 @@ final class VRModel {
         }
         guard let chosen = sorted.first else { return (nil, hasUnauthorized, nil) }
 
-        let dump = runADB(adbPath, args: ["-s", chosen.serial, "shell", "dumpsys", "package", "com.vrmin.app"], timeoutSeconds: 5.0)
+        let dump = runADB(adbPath, args: ["-s", chosen.serial, "shell", "dumpsys", "package", "com.vrmin.app"], timeoutSeconds: 10.0)
         var versionCode: Int?
         var versionName: String?
-        if dump.status == 0 && !dump.output.contains("Unable to find package") {
+        let confirmedNotInstalled = dump.status == 0 && dump.output.contains("Unable to find package")
+        if dump.status == 0 && !confirmedNotInstalled {
             for line in dump.output.components(separatedBy: .newlines) {
                 let t = line.trimmingCharacters(in: .whitespaces)
                 if versionCode == nil, let range = t.range(of: "versionCode=") {
@@ -2081,6 +2301,14 @@ final class VRModel {
                 }
                 if versionCode != nil && versionName != nil { break }
             }
+        }
+        // If `dumpsys` timed out or returned inconclusive output (common when a Quest is dozing
+        // over Wireless ADB), never misreport VRmin as "not installed" — that would flash a bogus
+        // update badge until the next probe succeeds. Keep the previous snapshot if it matches,
+        // or skip reporting until a clean probe completes.
+        if !confirmedNotInstalled && versionCode == nil && versionName == nil {
+            let preserved = (previousDevice?.serial == chosen.serial) ? previousDevice : nil
+            return (preserved, false, nil)
         }
 
         // When attached via USB, quietly record the headset's wlan0 IPv4 for future Wi-Fi ADB detection.
@@ -2334,8 +2562,88 @@ final class VRModel {
         }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("stream-tuning.txt")
-        let line = "\(videoTransport.rawValue)\t\(adaptiveBitrate ? 1 : 0)\t\(displayLockPacing ? 1 : 0)\t\(desktopSharpening ? 1 : 0)\t\(rev)\n"
+        let line = "\(videoTransport.rawValue)\t\(adaptiveBitrate ? 1 : 0)\t\(displayLockPacing ? 1 : 0)\t\(desktopSharpening ? 1 : 0)\t\(rev)\t\(headsetUpscale ? 1 : 0)\n"
         try? line.write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistRecordingConfig(bumpRev: Bool = true, command: String? = nil) {
+        guard !AppIdentity.isTestHost else { return }
+        var rev = defaults.integer(forKey: Keys.recRev)
+        if bumpRev || rev == 0 {
+            rev += 1
+            defaults.set(rev, forKey: Keys.recRev)
+        }
+        var cmdRev = defaults.integer(forKey: Keys.recCmdRev)
+        if command != nil {
+            cmdRev += 1
+            defaults.set(cmdRev, forKey: Keys.recCmdRev)
+        }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        var obj: [String: Any] = [
+            "res": recordingResolution.rawValue,
+            "fps": recordingFps.rawValue,
+            "mbps": recordingMbps,
+            "view": recordingView.rawValue,
+            "codec": recordingCodec.rawValue,
+            "audio": recordingGameAudio,
+            "mic": recordingMicAudio,
+            "hud": recordingHudOverlay,
+            "dir": recordingSaveDir,
+            "rev": rev,
+            "cmdRev": cmdRev
+        ]
+        if let command {
+            obj["cmd"] = command
+        }
+        let file = dataDirectory.appendingPathComponent("recording-config.json")
+        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    func startRecording() {
+        recordingError = nil
+        persistRecordingConfig(bumpRev: false, command: "start")
+    }
+
+    func stopRecording() {
+        persistRecordingConfig(bumpRev: false, command: "stop")
+    }
+
+    func toggleRecording() {
+        if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    func chooseRecordingFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: resolvedRecordingSaveDir)
+        panel.message = "Choose the folder where VR gameplay recordings (.mp4) will be saved."
+        panel.prompt = "Choose Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            recordingSaveDir = url.path
+        }
+    }
+
+    func resetRecordingFolder() {
+        recordingSaveDir = ""
+    }
+
+    func openRecordingFolder() {
+        let dir = resolvedRecordingSaveDir
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
+    }
+
+    func revealLastRecording() {
+        guard !lastRecordingPath.isEmpty, FileManager.default.fileExists(atPath: lastRecordingPath) else {
+            openRecordingFolder()
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: lastRecordingPath)])
     }
 
     private func persistFaceTrackingToggle(_ on: Bool) {
@@ -2683,6 +2991,51 @@ final class VRModel {
                         self.tongueCalLastMessage = msg ?? "Calibration failed — camera frames stopped arriving."
                     }
                     self.tongueCalResultNonce += 1
+                }
+            },
+            onRecordingUpdate: { [weak self] u in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isRecording = u.active
+                    self.recordingElapsedSec = u.elapsed
+                    if let lastFile = u.lastFile, !lastFile.isEmpty {
+                        self.lastRecordingPath = lastFile
+                    }
+                    if let err = u.error, !err.isEmpty {
+                        self.recordingError = err
+                    } else if u.active || (u.lastFile?.isEmpty == false) {
+                        self.recordingError = nil
+                    }
+                    let curRev = self.defaults.integer(forKey: Keys.recRev)
+                    if u.rev > curRev {
+                        self.defaults.set(u.rev, forKey: Keys.recRev)
+                    }
+                    self.syncingFromQuest = true
+                    defer { self.syncingFromQuest = false }
+                    if let r = u.res, let mode = VRRecordingResolution(rawValue: r), self.recordingResolution != mode {
+                        self.recordingResolution = mode
+                    }
+                    if let f = u.fps, let mode = VRRecordingFPS(rawValue: f), self.recordingFps != mode {
+                        self.recordingFps = mode
+                    }
+                    if let m = u.mbps, m >= 10 && m <= 80, self.recordingMbps != m {
+                        self.recordingMbps = m
+                    }
+                    if let v = u.view, let mode = VRRecordingView(rawValue: v), self.recordingView != mode {
+                        self.recordingView = mode
+                    }
+                    if let c = u.codec, let mode = VRCodec(rawValue: c), self.recordingCodec != mode {
+                        self.recordingCodec = mode
+                    }
+                    if let a = u.audio, self.recordingGameAudio != a {
+                        self.recordingGameAudio = a
+                    }
+                    if let mc = u.mic, self.recordingMicAudio != mc {
+                        self.recordingMicAudio = mc
+                    }
+                    if let hd = u.hud, self.recordingHudOverlay != hd {
+                        self.recordingHudOverlay = hd
+                    }
                 }
             }
         )
