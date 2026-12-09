@@ -3384,6 +3384,7 @@ final class AudioTap {
     private var global = false
     var deskActive: () -> Bool = { false }   // hay una ventana del Quest conectada mirando la Mac
     var gameActive: () -> Bool = { false }
+    var questConnected: () -> Bool = { false }
     private let ioQueue = DispatchQueue(label: "audio-io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "audio-send", qos: .userInteractive)
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -3429,12 +3430,14 @@ final class AudioTap {
         Thread.detachNewThread { [self] in
             var lastKey = ""
             while true {
-                // Con un juego: solo el sonido de Wine (según el ajuste de juegos).
-                // Sin juego, si se eligió escuchar el escritorio en el visor: todo el sonido de la Mac.
-                let wantGlobal = !gameActive() && DESK_AUDIO != 0 && deskActive()
-                let recAudio = gameActive() && VRRecorder.shared.wantsGameAudio
-                let procs = wantGlobal ? [] : ((gameEnabled || recAudio) && !Vigia.shared.on ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
-                let mute = wantGlobal ? DESK_AUDIO == 1 : (gameEnabled ? gameMute : false)
+                // Only tap/mute Wine audio when a VR game is actually active and a Quest is connected
+                // (never hijack/mute desktop-mode games while the VR server idles in the background!).
+                let inVRGame = gameActive() && questConnected()
+                let wantGlobal = !inVRGame && DESK_AUDIO != 0 && deskActive()
+                let wantVRGameAudio = inVRGame && gameEnabled && !Vigia.shared.on
+                let wantRecAudio = inVRGame && VRRecorder.shared.wantsGameAudio && !Vigia.shared.on
+                let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
+                let mute = wantGlobal ? DESK_AUDIO == 1 : (wantVRGameAudio ? gameMute : false)
                 let key = "\(wantGlobal)|\(mute)|\(procs)"
                 if key != lastKey {
                     lastKey = key
@@ -9488,6 +9491,7 @@ VRRecorder.shared.isGameActive = { shared.gameActive }
 VRRecorder.shared.onRequestResend = { renderQueue.async { renderer.lobby?.requestResend() } }
 if #available(macOS 14.2, *), let a = audioTap as? AudioTap {
     a.gameActive = { shared.gameActive }
+    a.questConnected = { native.isConnected }
     a.deskActive = { native.isConnected && (renderer.lobby?.mode2D == true || renderer.lobby?.uiInHeadset == true) }
 }
 native.onDisconnect = { renderQueue.async { renderer.lobby?.stopWindows(); renderer.lobby?.stopMonitor() } }
