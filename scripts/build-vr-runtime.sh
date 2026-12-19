@@ -9,6 +9,9 @@ fi
 VR_SOURCE="$PROJECT_ROOT/vr-runtime"
 VR_BUILD="$PROJECT_ROOT/build/vr-runtime"
 RENDERER_SOURCE="$VR_SOURCE/renderer/main.swift"
+RS_NEON_SOURCE="$VR_SOURCE/renderer/rs_gf256_neon.c"
+RS_NEON_HEADER="$VR_SOURCE/renderer/rs_gf256_neon.h"
+RS_NEON_OBJ="$VR_BUILD/rs_gf256_neon.o"
 RENDERER_BIN="$VR_BUILD/ObeliskVRRenderer"
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 MINIMUM_MACOS="${MACOSX_DEPLOYMENT_TARGET:-26.4}"
@@ -16,13 +19,24 @@ BUILD_SETTINGS="$SDK_PATH|$MINIMUM_MACOS|${CONFIGURATION:-Debug}"
 PREVIOUS_SETTINGS="$(cat "$VR_BUILD/settings" 2>/dev/null || true)"
 
 mkdir -p "$VR_BUILD"
+if [[ ! -f "$RS_NEON_OBJ" \
+    || "$RS_NEON_SOURCE" -nt "$RS_NEON_OBJ" \
+    || "$RS_NEON_HEADER" -nt "$RS_NEON_OBJ" \
+    || "$0" -nt "$RS_NEON_OBJ" \
+    || "$BUILD_SETTINGS" != "$PREVIOUS_SETTINGS" ]]; then
+    echo "Building rs_gf256_neon.o..."
+    xcrun --sdk macosx clang -arch arm64 "-mmacosx-version-min=$MINIMUM_MACOS" -O3 -c \
+        "$RS_NEON_SOURCE" -o "$RS_NEON_OBJ"
+fi
+
 if [[ ! -x "$RENDERER_BIN" \
     || "$RENDERER_SOURCE" -nt "$RENDERER_BIN" \
+    || "$RS_NEON_OBJ" -nt "$RENDERER_BIN" \
     || "$0" -nt "$RENDERER_BIN" \
     || "$BUILD_SETTINGS" != "$PREVIOUS_SETTINGS" ]]; then
     echo "Building ObeliskVRRenderer..."
     xcrun --sdk macosx swiftc -target "arm64-apple-macos$MINIMUM_MACOS" -O \
-        "$RENDERER_SOURCE" -o "$RENDERER_BIN"
+        "$RENDERER_SOURCE" "$RS_NEON_OBJ" -o "$RENDERER_BIN"
     printf '%s\n' "$BUILD_SETTINGS" > "$VR_BUILD/settings"
 fi
 
@@ -45,6 +59,43 @@ if [[ -f "$ALVR_MANIFEST" ]]; then
     fi
     cp "$ALVR_BIN" "$HELPERS_DEST/ObeliskALVRBridge"
     chmod +x "$HELPERS_DEST/ObeliskALVRBridge"
+fi
+
+# Build native zero-OpenSSL Virtual Desktop LAN bridge helper
+VD_DIR="$PROJECT_ROOT/vr-runtime/vd-bridge"
+VD_BUILD_DIR="$PROJECT_ROOT/.build/vd-bridge"
+VD_BIN="$VD_BUILD_DIR/ObeliskVDBridge"
+if [[ -f "$VD_DIR/vd_bridge_main.cpp" ]]; then
+    mkdir -p "$VD_BUILD_DIR"
+    NEEDS_VD_BUILD=0
+    if [[ ! -x "$VD_BIN" ]]; then
+        NEEDS_VD_BUILD=1
+    else
+        for f in "$VD_DIR"/*.cpp "$VD_DIR"/*.h "$VD_DIR/third_party/lz4.c" "$VD_DIR/third_party/lz4.h" "$VD_DIR/third_party/xxhash.h"; do
+            if [[ "$f" -nt "$VD_BIN" ]]; then
+                NEEDS_VD_BUILD=1
+                break
+            fi
+        done
+    fi
+    if [[ "$NEEDS_VD_BUILD" -eq 1 ]]; then
+        echo "Building ObeliskVDBridge..."
+        clang -O3 -arch arm64 -c "$VD_DIR/third_party/lz4.c" -o "$VD_BUILD_DIR/lz4.o"
+        clang++ -std=c++20 -O3 -arch arm64 -I"$VD_DIR" \
+            "$VD_DIR/vd_crypto_apple.cpp" \
+            "$VD_DIR/vd_wire.cpp" \
+            "$VD_DIR/vd_settings.cpp" \
+            "$VD_DIR/vd_discovery.cpp" \
+            "$VD_DIR/vd_accounts.cpp" \
+            "$VD_DIR/vd_streamer_key.cpp" \
+            "$VD_DIR/vd_channel.cpp" \
+            "$VD_DIR/vd_bridge_main.cpp" \
+            "$VD_BUILD_DIR/lz4.o" \
+            -framework Security -framework CoreFoundation \
+            -o "$VD_BIN"
+    fi
+    cp "$VD_BIN" "$HELPERS_DEST/ObeliskVDBridge"
+    chmod +x "$HELPERS_DEST/ObeliskVDBridge"
 fi
 
 # Copy Windows VR runtime payloads (OpenXR, OpenComposite, SteamVR driver_vrmin)
@@ -94,18 +145,24 @@ if [[ -f "$MIC_SOURCE" && -f "$MIC_PLIST" ]]; then
 fi
 
 IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:?A stable Apple signing identity is required}"
-if [[ "${CONFIGURATION:-Debug}" == Release ]]; then TIMESTAMP=--timestamp; else TIMESTAMP=--timestamp=none; fi
-/usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
-    --identifier com.zagrios.obelisk.vr-renderer \
+if [[ "$IDENTITY" == "-" ]]; then
+    sign_rt() { /usr/bin/codesign --force --sign - --timestamp=none "$@"; }
+else
+    if [[ "${CONFIGURATION:-Debug}" == Release ]]; then TIMESTAMP=--timestamp; else TIMESTAMP=--timestamp=none; fi
+    sign_rt() { /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime "$@"; }
+fi
+sign_rt --identifier com.zagrios.obelisk.vr-renderer \
     --entitlements "$PROJECT_ROOT/packaging/vr-renderer.entitlements" \
     "$HELPERS_DEST/ObeliskVRRenderer"
 if [[ -x "$HELPERS_DEST/ObeliskALVRBridge" ]]; then
-    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
-        --identifier com.zagrios.obelisk.alvr-bridge \
+    sign_rt --identifier com.zagrios.obelisk.alvr-bridge \
         "$HELPERS_DEST/ObeliskALVRBridge"
 fi
+if [[ -x "$HELPERS_DEST/ObeliskVDBridge" ]]; then
+    sign_rt --identifier com.zagrios.obelisk.vd-bridge \
+        "$HELPERS_DEST/ObeliskVDBridge"
+fi
 if [[ -d "$RESOURCES_DEST/VRminMic.driver" ]]; then
-    /usr/bin/codesign --force --sign "$IDENTITY" "$TIMESTAMP" --options runtime \
-        --identifier com.thevermin.vrmin.mic \
+    sign_rt --identifier com.thevermin.vrmin.mic \
         "$RESOURCES_DEST/VRminMic.driver"
 fi

@@ -16,10 +16,17 @@
 #                             wsd keeps it from 1 to 100): macOS scales the picture up to the screen
 #   --metalfx-spatial on|off  whether wsd upscales lowered frames with MetalFX Spatial (default off)
 #   --metalfx-framegen on|off whether wsd inserts interpolated frames with MetalFX Frame Generation (default off)
+#   --metalfx-output-cap S    optional MetalFX output scale cap (or OBELISK_METALFX_OUTPUT_SCALE)
 #   --headless on|off         whether wsd runs without creating a visible macOS window (default off, VR only)
 #   --game-mode on|off        whether macOS turns Game Mode on while the game is full screen (default on)
 #   --frame-rate N            the most frames a second wsd shows the game, the screen's refresh rate over a whole
 #                             number of refreshes (default: every frame)
+#   --max-drawables N         maximum CAMetalLayer drawable queue depth for wsd (e.g. 2 for low-latency)
+#   --low-latency on|off      enables wsd low-latency mode and sets max drawables to 2 when unset
+#   --metal-hud off|on|log    whether wsd enables Metal's Performance HUD (default off; also OBELISK_METAL_HUD=1 or
+#                             OBELISK_METAL_HUD_LOG=1 for explicit opt-in)
+#   --dxmt-msaa-discard on|off
+#                             whether dxmt-native skips storing resolved MSAA buffers back to RAM
 #   --program NAME            the file name of the game's program, for DXMT's per-game options
 #   --bind GUEST=HOST[:ro]    a folder the guest also sees, at GUEST, whose parent exists in the root
 #   --env NAME=VALUE          a variable of the guest
@@ -31,7 +38,11 @@ set -u
 unset DYLD_INSERT_LIBRARIES
 runtime=$1 home=$2 install=$3 cwd=$4
 shift 4
-graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off voice_processing=off headless=off game_mode=on frame_rate= program= binds= guest_env=()
+graphics=dxmt wine_dir= render_percent= metalfx_spatial=off metalfx_framegen=off metalfx_output_cap=${OBELISK_METALFX_OUTPUT_SCALE:-} voice_processing=off headless=off game_mode=on frame_rate= max_drawables= low_latency=off metal_hud= program= dxmt_config=${DXMT_CONFIG:-} dxmt_msaa_discard= wsd_immediate_present=${WSD_IMMEDIATE_PRESENT:-} binds= guest_env=()
+case $(printf '%s' "${DXMT_MSAA_DISCARD_AFTER_RESOLVE:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]') in
+1|on|true) dxmt_msaa_discard=1 ;;
+0|off|false) dxmt_msaa_discard=0 ;;
+esac
 while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     [ $# -ge 2 ] || exit 2
     case $1 in
@@ -40,13 +51,44 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     --render-percent) render_percent=$2 ;;
     --metalfx-spatial) metalfx_spatial=$2 ;;
     --metalfx-framegen) metalfx_framegen=$2 ;;
+    --metalfx-output-cap) metalfx_output_cap=$2 ;;
     --voice-processing) voice_processing=$2 ;;
     --headless) headless=$2 ;;
     --game-mode) game_mode=$2 ;;
     --frame-rate) frame_rate=$2 ;;
+    --max-drawables)
+        [[ $2 =~ ^[0-9]+$ ]] && [ "$2" -ge 1 ] || exit 2
+        max_drawables=$2
+        ;;
+    --low-latency) low_latency=$2 ;;
+    --metal-hud)
+        case $2 in
+        on|off|log) metal_hud=$2 ;;
+        *) exit 2 ;;
+        esac
+        ;;
+    --dxmt-msaa-discard)
+        case $2 in
+        on) dxmt_msaa_discard=1 ;;
+        off) dxmt_msaa_discard=0 ;;
+        *) exit 2 ;;
+        esac
+        ;;
     --program) program=$2 ;;
     --bind) binds="$binds;$2" ;;
-    --env) guest_env+=(--env "$2") ;;
+    --env)
+        case $2 in
+        DXMT_CONFIG=*) dxmt_config=${2#DXMT_CONFIG=} ;;
+        DXMT_MSAA_DISCARD_AFTER_RESOLVE=*)
+            case $(printf '%s' "${2#DXMT_MSAA_DISCARD_AFTER_RESOLVE=}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]') in
+            1|on|true) dxmt_msaa_discard=1 ;;
+            0|off|false) dxmt_msaa_discard=0 ;;
+            esac
+            ;;
+        WSD_IMMEDIATE_PRESENT=*) wsd_immediate_present=${2#WSD_IMMEDIATE_PRESENT=} ;;
+        esac
+        guest_env+=(--env "$2")
+        ;;
     --pass)
         [[ $2 =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || exit 2
         [ -n "${!2+set}" ] && guest_env+=(--env "$2=${!2}")
@@ -56,6 +98,33 @@ while [ $# -gt 0 ] && [ "$1" != "--" ]; do
     shift 2
 done
 shift
+
+# Disable Metal's Performance HUD by default so libMTLHud does not add an extra
+# synchronous Metal command buffer per frame inside wsd; only re-enable it for
+# wsd itself when explicitly opted in via --metal-hud or OBELISK_METAL_HUD*.
+if [ -z "$metal_hud" ]; then
+    hud_opt=$(printf '%s' "${OBELISK_METAL_HUD:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]')
+    hud_log_opt=$(printf '%s' "${OBELISK_METAL_HUD_LOG:-}" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -d '[:space:]')
+    case $hud_opt in
+    1|true|on) metal_hud=on ;;
+    *)
+        case $hud_log_opt in
+        1|true|on) metal_hud=log ;;
+        esac
+        ;;
+    esac
+fi
+: "${metal_hud:=off}"
+hud_env=()
+case $metal_hud in
+on)
+    hud_env=(MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 MTL_HUD_OPACITY=1 MTL_HUD_DISABLE_MENU_BAR=1)
+    ;;
+log)
+    hud_env=(MTL_HUD_ENABLED=1 MTL_HUD_LOG_ENABLED=1 MTL_HUD_OPACITY=0 MTL_HUD_DISABLE_MENU_BAR=1)
+    ;;
+esac
+unset MTL_HUD_ENABLED MTL_HUD_LOG_ENABLED MTL_HUD_OPACITY MTL_HUD_DISABLE_MENU_BAR
 
 # The guest root has no time zone file: every program ran in UTC, and glibc looked for /etc/localtime again at each
 # localtime() (about 80 times a second in ELDEN RING, 1.9 us each instead of 0.04). The rule that ends the Mac's zone
@@ -117,6 +186,9 @@ xml_name=$(printf '%s' "$app_name" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e '
 # macOS turns Game Mode on for a full-screen app of the games category, unless the app says it does not support it.
 game_mode_key=
 [ "$game_mode" = off ] && game_mode_key=$'\n  <key>LSSupportsGameMode</key><false/>'
+if [ "$headless" != on ] && [ "${WSD_HEADLESS:-}" = 1 ]; then
+    headless=on
+fi
 headless_key=
 [ "$headless" = on ] && headless_key=$'\n  <key>LSUIElement</key><true/>'
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -184,13 +256,23 @@ wsd_args=(--dir "$sockets")
 [ -n "$frame_rate" ] && wsd_args+=(--frame-rate "$frame_rate")
 [ "$metalfx_spatial" = on ] && wsd_args+=(--metalfx-spatial)
 [ "$metalfx_framegen" = on ] && wsd_args+=(--metalfx-framegen)
+[ -n "$metalfx_output_cap" ] && wsd_args+=(--metalfx-output-cap "$metalfx_output_cap")
 [ "$voice_processing" = on ] && wsd_args+=(--voice-processing)
-if [ "$headless" = on ]; then
-    wsd_args+=(--headless)
-    WSD_HEADLESS=1 "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
-else
-    "$app/Contents/MacOS/wsd" "${wsd_args[@]}" &
+if [ -z "$max_drawables" ] && [ "$low_latency" = on ]; then
+    max_drawables=2
 fi
+[ "$low_latency" = on ] && wsd_args+=(--low-latency)
+[ "$headless" = on ] && wsd_args+=(--headless)
+(
+    for kv in ${hud_env[@]+"${hud_env[@]}"}; do
+        export "$kv"
+    done
+    [ "$headless" = on ] && export WSD_HEADLESS=1
+    [ "$low_latency" = on ] && export WSD_LOW_LATENCY=1
+    [ -n "$max_drawables" ] && export WSD_MAX_DRAWABLES="$max_drawables"
+    [ -n "$wsd_immediate_present" ] && export WSD_IMMEDIATE_PRESENT="$wsd_immediate_present"
+    exec "$app/Contents/MacOS/wsd" "${wsd_args[@]}"
+) &
 helpers+=($!)
 if [ "$graphics" = d3dmetal ]; then
     # D3DMetal is an Intel library: the Intel render server runs it under Rosetta. d3dmetal-native loads the
@@ -201,15 +283,25 @@ if [ "$graphics" = d3dmetal ]; then
     server="$runtime/graphics/x86_64"
     d3dmetal="$server/lib/libd3dmetal-native.dylib"
     RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=d3dmetal DMN_RESIDENCY_SET=0 \
+        NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         NPT_D3D11_LIBRARY_PATH="$d3dmetal" NPT_DXGI_LIBRARY_PATH="$d3dmetal" NPT_D3D12_LIBRARY_PATH="$d3dmetal" \
         D3DMETAL_FRAMEWORK_PATH="$runtime/../lib/external/D3DMetal.framework" \
         "$server/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &
 else
     dxmt="$runtime/graphics/dxmt-native.framework/Versions/A/dxmt-native"
-    # DXMT runs outside the guest: it learns the game's program from here, and keeps its compiled shaders beside
-    # Metal's for the helper's bundle rather than under the name of the render server every game shares.
+    if [ -n "${HOME:-}" ]; then
+        dxmt_cache_dir="$HOME/Library/Caches/com.zagrios.obelisk/dxmt-cache/$app_id"
+    else
+        dxmt_cache_dir="$(getconf DARWIN_USER_CACHE_DIR)com.zagrios.obelisk/dxmt-cache/$app_id"
+    fi
+    mkdir -p "$dxmt_cache_dir" 2>/dev/null || true
+    # DXMT runs outside the guest: it learns the game's program from here, and keeps its compiled shaders in a
+    # persistent per-game cache rather than an ephemeral temp dir or a shared render-server cache.
     env ${program:+"DXMT_APP_NAME=$program"} \
-        DXMT_SHADER_CACHE_PATH="$(getconf DARWIN_USER_CACHE_DIR)com.zagrios.obelisk.game.$app_id.dxmt/dxmt" \
+        ${dxmt_config:+"DXMT_CONFIG=$dxmt_config"} \
+        ${dxmt_msaa_discard:+"DXMT_MSAA_DISCARD_AFTER_RESOLVE=$dxmt_msaa_discard"} \
+        DXMT_SHADER_CACHE_PATH="$dxmt_cache_dir" \
+        NPT_TRUSTED_GUEST_ZEROCOPY="${NPT_TRUSTED_GUEST_ZEROCOPY:-1}" \
         RENDER_SERVER_EXEC_PATH="$render" NPT_BACKEND=dxmt \
         NPT_D3D11_LIBRARY_PATH="$dxmt" NPT_DXGI_LIBRARY_PATH="$dxmt" NPT_D3D12_LIBRARY_PATH="$dxmt" \
         "$runtime/graphics/bin/virgl_test_server" --no-virgl --no-fork --socket-path "$sockets/vtest.sock" &

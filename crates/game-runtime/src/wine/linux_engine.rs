@@ -80,6 +80,139 @@ const TRANSLATION_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 /// How long the launcher gets to stop its own servers on a Force Quit; it
 /// gives them a second.
 const LAUNCHER_GRACE: Duration = Duration::from_secs(2);
+/// Default display-matched frame cap (Hz) when `display_rate()` is unknown or
+/// matches a 60 Hz panel.
+const DEFAULT_SMART_PACE_HZ: u32 = 60;
+/// Opt-out (`0`/`off`/`false`) or explicit cap override (`1`/`on`/Hz) for smart
+/// display-matched frame pacing.
+pub(crate) const SMART_PACING_ENV: &str = "OBELISK_SMART_PACING";
+/// Enables discarding resolved MSAA color/depth buffers in `dxmt-native`
+/// instead of storing them back to RAM.
+pub(crate) const DXMT_MSAA_DISCARD_ENV: &str = "DXMT_MSAA_DISCARD_AFTER_RESOLVE";
+
+fn parse_dxmt_msaa_discard_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" => Some(true),
+        "0" | "off" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Computes whether `--dxmt-msaa-discard` should be forwarded to `launch.sh`
+/// for `virgl_test_server` (`dxmt-native`).
+pub(crate) fn effective_dxmt_msaa_discard(config: &Config) -> Option<bool> {
+    if config.settings.compatibility || config.settings.graphics != Graphics::Dxmt {
+        return None;
+    }
+    if let Some(raw) = config.settings.variables.get(DXMT_MSAA_DISCARD_ENV)
+        && let Some(parsed) = parse_dxmt_msaa_discard_flag(raw)
+    {
+        return Some(parsed);
+    }
+    let process_override = if config.settings.host_dxmt_msaa_discard.is_none() {
+        std::env::var(DXMT_MSAA_DISCARD_ENV).ok()
+    } else {
+        None
+    };
+    if let Some(raw) = config
+        .settings
+        .host_dxmt_msaa_discard
+        .as_deref()
+        .or(process_override.as_deref())
+        && let Some(parsed) = parse_dxmt_msaa_discard_flag(raw)
+    {
+        return Some(parsed);
+    }
+    config.settings.vr_dxmt_msaa_discard.then_some(true)
+}
+
+/// Computes the effective display-matched frame cap for a Linux-engine launch.
+///
+/// Priority:
+/// 1. Disabled in VR mode (the headset session owns VR frame pacing).
+/// 2. Explicit Launch Settings `frame_cap` always takes precedence.
+/// 3. `OBELISK_SMART_PACING` (per-game variable, then host env override):
+///    - `0`/`off`/`false` disables auto-pacing (`None`);
+///    - integer `>= 20` pins to that Hz;
+///    - `1`/`on`/`true` forces `display_rate.unwrap_or(60)`.
+/// 4. Auto-match display refresh (`display_rate.unwrap_or(60)`) when MetalFX
+///    Frame Generation is enabled.
+pub(crate) fn effective_frame_cap_for(
+    vr_enabled: bool,
+    explicit_frame_cap: Option<u32>,
+    metalfx_framegen: bool,
+    _metalfx_spatial: bool,
+    var_override: Option<&str>,
+    display_rate: Option<u32>,
+    env_override: Option<&str>,
+) -> Option<u32> {
+    if vr_enabled {
+        return None;
+    }
+    if let Some(cap) = explicit_frame_cap {
+        return Some(cap);
+    }
+    let display_rate = display_rate.filter(|&hz| hz > 0);
+    if let Some(raw) = var_override.or(env_override) {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "0" | "off" | "false") {
+            return None;
+        }
+        if let Ok(hz) = trimmed.parse::<u32>()
+            && hz >= 20
+        {
+            return Some(hz);
+        }
+        if matches!(lower.as_str(), "1" | "on" | "true") {
+            return Some(display_rate.unwrap_or(DEFAULT_SMART_PACE_HZ));
+        }
+    }
+    if metalfx_framegen {
+        return Some(display_rate.unwrap_or(DEFAULT_SMART_PACE_HZ));
+    }
+    None
+}
+
+fn effective_frame_cap(
+    config: &Config,
+    display_rate: Option<u32>,
+    env_override: Option<&str>,
+) -> Option<u32> {
+    effective_frame_cap_for(
+        config.settings.vr_mode.is_enabled(),
+        config.settings.frame_cap,
+        config.settings.metalfx_framegen,
+        config.settings.metalfx_spatial,
+        config
+            .settings
+            .variables
+            .get(SMART_PACING_ENV)
+            .map(String::as_str),
+        display_rate,
+        env_override,
+    )
+}
+
+fn resolved_frame_cap(config: &Config) -> Option<u32> {
+    let process_pacing = if config.settings.host_smart_pacing.is_none() {
+        std::env::var(SMART_PACING_ENV).ok()
+    } else {
+        None
+    };
+    effective_frame_cap(
+        config,
+        config
+            .settings
+            .display_rate
+            .or_else(crate::launch_settings::display_rate),
+        config
+            .settings
+            .host_smart_pacing
+            .as_deref()
+            .or(process_pacing.as_deref()),
+    )
+}
 
 /// Voile's Linux engine (`voile-wine`).
 pub(super) struct LinuxEngine;
@@ -141,6 +274,8 @@ static FACTS: Facts = Facts {
             "NPT_DEBUG",
             "NPT_WSD_PACING",
             "NPT_MAX_FRAME_LATENCY",
+            "NPT_PRESENT_QUEUE",
+            "NPT_VR_HEADLESS_MIRROR",
             super::SCROLL_PERCENT,
             // The launcher sets them for DXMT's render server alone.
             "DXMT_APP_NAME",
@@ -470,6 +605,17 @@ impl Adapter for LinuxEngine {
         let guest = Guest::of(config, additions.steam_client);
         let executable = guest_path(game.install, &program).ok_or(Error::NotExecutable)?;
         let mut environment = environment;
+        let hud_mode = crate::metal_hud::resolve_mode_with_host(
+            config.settings.performance_hud,
+            Some(&config.settings.variables),
+            config.settings.host_metal_hud.as_deref(),
+            config.settings.host_metal_hud_log.as_deref(),
+        );
+        if hud_mode == crate::metal_hud::Mode::Off {
+            for key in crate::metal_hud::ALL_KEYS {
+                environment.remove(key);
+            }
+        }
         environment.insert(
             APP_NAME.to_owned(),
             super::app_name(game.title, &launched.executable),
@@ -514,6 +660,14 @@ impl Adapter for LinuxEngine {
             if config.settings.metalfx_framegen {
                 arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
             }
+            if config.settings.low_latency {
+                arguments.extend([
+                    "--low-latency".to_owned(),
+                    "on".to_owned(),
+                    "--max-drawables".to_owned(),
+                    "2".to_owned(),
+                ]);
+            }
         } else if config.settings.vr_headless {
             arguments.extend(["--headless".to_owned(), "on".to_owned()]);
         }
@@ -524,8 +678,24 @@ impl Adapter for LinuxEngine {
         if !config.settings.game_mode {
             arguments.extend(["--game-mode".to_owned(), "off".to_owned()]);
         }
-        if let Some(cap) = config.settings.frame_cap {
+        if let Some(cap) = resolved_frame_cap(config) {
             arguments.extend(["--frame-rate".to_owned(), cap.to_string()]);
+        } else {
+            arguments.extend(["--frame-rate".to_owned(), "0".to_owned()]);
+        }
+        match hud_mode {
+            crate::metal_hud::Mode::Visible => {
+                arguments.extend(["--metal-hud".to_owned(), "on".to_owned()]);
+            }
+            crate::metal_hud::Mode::LogOnly => {
+                arguments.extend(["--metal-hud".to_owned(), "log".to_owned()]);
+            }
+            crate::metal_hud::Mode::Off => {}
+        }
+        match effective_dxmt_msaa_discard(config) {
+            Some(true) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "on".to_owned()]),
+            Some(false) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "off".to_owned()]),
+            None => {}
         }
         // DXMT picks its fixes for a game by its program's name, which its
         // render server, outside the guest, cannot see.
@@ -728,19 +898,44 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
         ("NPT_DEBUG", "force_vtest".into()),
     ];
     // wsd holds a game to its frame cap: Neptune's swapchain waits for it
-    // even without vsync, and OpenGL asks for the same rate through
+    // when latch pacing is active, and OpenGL asks for the same rate through
     // WINE_GL_FRAME_LOCK, which reads a value under 20 as a divisor.
-    let frame_cap = config.settings.frame_cap.into_iter().flat_map(|cap| {
-        let gl_frame_lock = (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));
-        std::iter::once(("NPT_WSD_PACING".to_owned(), "latch".to_owned())).chain(gl_frame_lock)
-    });
+    // In low-latency mode without FrameGen, avoid forcing NPT_WSD_PACING=latch
+    // so pacing ack stays decoupled from buffer release.
+    let force_latch = !config.settings.low_latency || config.settings.metalfx_framegen;
+    let frame_cap = match resolved_frame_cap(config) {
+        Some(cap) => {
+            let wsd_pacing =
+                force_latch.then(|| ("NPT_WSD_PACING".to_owned(), "latch".to_owned()));
+            let gl_frame_lock =
+                (cap >= 20).then(|| ("WINE_GL_FRAME_LOCK".to_owned(), cap.to_string()));
+            [wsd_pacing, gl_frame_lock]
+        }
+        None => [Some(("NPT_WSD_PACING".to_owned(), "off".to_owned())), None],
+    };
     // Neptune's swapchain lets the game queue one frame ahead, not three (desktop mode only).
     let low_latency = (config.settings.low_latency && !config.settings.vr_mode.is_enabled())
         .then(|| ("NPT_MAX_FRAME_LATENCY".to_owned(), "1".to_owned()));
+    let vr_env = if config.settings.vr_mode.is_enabled() {
+        if config.settings.vr_headless {
+            [
+                Some(("NPT_VR_HEADLESS_MIRROR".to_owned(), "1".to_owned())),
+                Some(("NPT_PRESENT_QUEUE".to_owned(), "0".to_owned())),
+            ]
+        } else {
+            [
+                Some(("NPT_PRESENT_QUEUE".to_owned(), "3".to_owned())),
+                None,
+            ]
+        }
+    } else {
+        [None, None]
+    };
     own.into_iter()
         .map(|(name, value)| (name.to_owned(), value))
-        .chain(frame_cap)
+        .chain(frame_cap.into_iter().flatten())
         .chain(low_latency)
+        .chain(vr_env.into_iter().flatten())
         .chain(super::scroll_percent(config))
         .chain(locale)
         .chain(config.settings.variables.clone())

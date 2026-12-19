@@ -330,12 +330,16 @@ fn a_frame_cap_reaches_the_window_server_and_holds_the_guest_s_frames_to_it() {
     };
 
     let uncapped = started(None, &[]);
-    assert!(options(&uncapped, "--frame-rate").is_empty());
+    assert_eq!(options(&uncapped, "--frame-rate"), ["0"]);
+    let uncapped_vars = options(&uncapped, "--env");
     assert!(
-        !options(&uncapped, "--env")
+        uncapped_vars.contains(&"NPT_WSD_PACING=off"),
+        "{uncapped_vars:?}"
+    );
+    assert!(
+        !uncapped_vars
             .iter()
-            .any(|variable| variable.starts_with("NPT_WSD_PACING=")
-                || variable.starts_with("WINE_GL_FRAME_LOCK="))
+            .any(|variable| variable.starts_with("WINE_GL_FRAME_LOCK="))
     );
 
     let capped = started(Some(48), &[]);
@@ -391,9 +395,20 @@ fn dxmt_s_render_server_knows_the_game_s_program_and_keeps_its_shaders_per_game(
     assert_eq!(lines[3], "Game.exe");
     assert!(
         lines[4].starts_with('/')
-            && lines[4].ends_with("/com.zagrios.obelisk.game.My-Game.dxmt/dxmt"),
+            && lines[4].ends_with("/com.zagrios.obelisk/dxmt-cache/My-Game"),
         "{}",
         lines[4]
+    );
+
+    let (_, server_with_home) = run_launcher(
+        &root,
+        &["--program", "Game.exe"],
+        &[("OBELISK_APP_NAME", "My Game"), ("HOME", root.to_str().unwrap())],
+    );
+    let home_lines: Vec<&str> = server_with_home.lines().collect();
+    assert_eq!(
+        home_lines[4],
+        format!("{}/Library/Caches/com.zagrios.obelisk/dxmt-cache/My-Game", root.display())
     );
 
     // D3DMetal's server is no DXMT, and a launch that names no program
@@ -429,6 +444,10 @@ fn low_input_delay_reaches_neptune_s_swapchain_in_the_guest() {
     let (on, off) = (started(true), started(false));
 
     assert!(options(&on, "--env").contains(&"NPT_MAX_FRAME_LATENCY=1"));
+    assert_eq!(options(&on, "--low-latency"), ["on"]);
+    assert!(options(&off, "--low-latency").is_empty());
+    assert_eq!(options(&on, "--max-drawables"), ["2"]);
+    assert!(options(&off, "--max-drawables").is_empty());
     config.settings.scroll_percent = 50;
     let slower = wine::target::<Plain>(
         &config,
@@ -1180,13 +1199,29 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
     let flat_target =
         wine::target::<Plain>(&flat, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert!(options(&flat_target, "--headless").is_empty());
+    let flat_vars = options(&flat_target, "--env");
+    assert!(!flat_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"));
+    assert!(
+        !flat_vars
+            .iter()
+            .any(|v| v.starts_with("NPT_PRESENT_QUEUE=")),
+        "{flat_vars:?}"
+    );
 
     let mut vr = linux_config(&root);
     vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
     vr.settings.vr_headless = true;
+    vr.settings.low_latency = true;
     let vr_target =
         wine::target::<Plain>(&vr, &game(&install), &launched, HashMap::new(), None).unwrap();
     assert_eq!(options(&vr_target, "--headless"), vec!["on"]);
+    assert_eq!(options(&vr_target, "--frame-rate"), vec!["0"]);
+    assert!(options(&vr_target, "--low-latency").is_empty());
+    assert!(options(&vr_target, "--max-drawables").is_empty());
+    let vr_vars = options(&vr_target, "--env");
+    assert!(vr_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"), "{vr_vars:?}");
+    assert!(vr_vars.contains(&"NPT_PRESENT_QUEUE=0"), "{vr_vars:?}");
+    assert!(vr_vars.contains(&"NPT_WSD_PACING=off"), "{vr_vars:?}");
 
     let mut vr_visible = linux_config(&root);
     vr_visible.settings.vr_mode = crate::vr::VrMode::OpenXr;
@@ -1195,6 +1230,11 @@ fn vr_headless_passes_headless_flag_only_in_vr_mode() {
         wine::target::<Plain>(&vr_visible, &game(&install), &launched, HashMap::new(), None)
             .unwrap();
     assert!(options(&visible_target, "--headless").is_empty());
+    assert_eq!(options(&visible_target, "--frame-rate"), vec!["0"]);
+    let visible_vars = options(&visible_target, "--env");
+    assert!(!visible_vars.contains(&"NPT_VR_HEADLESS_MIRROR=1"));
+    assert!(visible_vars.contains(&"NPT_WSD_PACING=off"), "{visible_vars:?}");
+    assert!(visible_vars.contains(&"NPT_PRESENT_QUEUE=3"), "{visible_vars:?}");
 }
 
 #[test]
@@ -1294,4 +1334,425 @@ fn ready_runs_storefront_prerequisites_in_the_linux_engine_and_records_successes
     assert!(!second.contains("oalinst.exe"), "{second}");
     assert!(!second.contains("VC_redist.x64.exe"), "{second}");
     assert!(second.contains("fail.exe"), "{second}");
+}
+
+#[test]
+fn metal_hud_is_disabled_by_default_and_scoped_to_wsd_when_opted_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Default: no --metal-hud flag and inherited MTL_HUD_ENABLED is stripped.
+    let config = linux_config(&root);
+    let target = wine::target::<Plain>(
+        &config,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::from([(crate::metal_hud::ENABLED.to_owned(), "1".to_owned())]),
+        None,
+    )
+    .unwrap();
+    assert!(options(&target, "--metal-hud").is_empty());
+    assert!(!target.environment.contains_key(crate::metal_hud::ENABLED));
+
+    // Launch Settings toggle emits --metal-hud on; log-only variable emits --metal-hud log.
+    let mut visible_cfg = linux_config(&root);
+    visible_cfg.settings.performance_hud = true;
+    let visible_target = wine::target::<Plain>(
+        &visible_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&visible_target, "--metal-hud"), ["on"]);
+
+    let mut log_cfg = linux_config(&root);
+    log_cfg.settings.variables.insert(
+        crate::metal_hud::TELEMETRY_OPT_IN.to_owned(),
+        "1".to_owned(),
+    );
+    let log_target = wine::target::<Plain>(
+        &log_cfg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&log_target, "--metal-hud"), ["log"]);
+
+    // Verify launch.sh strips inherited MTL_HUD_ENABLED and isolates opt-in to wsd only.
+    let runtime = recording_runtime(&root);
+    let wsd = runtime.join("engine/wsd");
+    fs::write(
+        &wsd,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/wsd-hud.txt"
+printf '%s\n' "$@" > "$OBELISK_TEST_ROOT/wsd.txt"
+exec /usr/bin/nc -lU "$2/wsd.sock"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wsd, fs::Permissions::from_mode(0o755)).unwrap();
+    let vtest = runtime.join("graphics/bin/virgl_test_server");
+    fs::write(
+        &vtest,
+        r#"#!/bin/sh
+printf '%s:%s\n' "${MTL_HUD_ENABLED-unset}" "${MTL_HUD_OPACITY-unset}" > "$OBELISK_TEST_ROOT/vtest-hud.txt"
+exec /usr/bin/nc -lU "$4"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&vtest, fs::Permissions::from_mode(0o755)).unwrap();
+
+    run_launcher_of(&runtime, &root, &[], &[("MTL_HUD_ENABLED", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "on"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &["--metal-hud", "log"], &[]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    run_launcher_of(&runtime, &root, &[], &[("OBELISK_METAL_HUD_LOG", "1")]);
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:0"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("vtest-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    // Explicit --metal-hud off overrides inherited OBELISK_METAL_HUD=1.
+    run_launcher_of(
+        &runtime,
+        &root,
+        &["--metal-hud", "off"],
+        &[("OBELISK_METAL_HUD", "1"), ("OBELISK_METAL_HUD_LOG", "1")],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "unset:unset"
+    );
+
+    // Mixed-case / whitespace OBELISK_METAL_HUD=" True " and '=' in OBELISK_APP_NAME work cleanly.
+    run_launcher_of(
+        &runtime,
+        &root,
+        &[],
+        &[("OBELISK_METAL_HUD", " True "), ("OBELISK_APP_NAME", "Game=Test")],
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("wsd-hud.txt")).unwrap().trim(),
+        "1:1"
+    );
+
+    // Invalid --metal-hud value exits with 2.
+    let status = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(LAUNCHER)
+        .arg("obelisk-linux-engine")
+        .arg(&runtime)
+        .arg(root.join("home"))
+        .arg(root.join("install"))
+        .arg("/opt/game")
+        .args(["--metal-hud", "invalid", "--", "/opt/game/Game.exe"])
+        .env_clear()
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn smart_frame_pacing_matches_display_refresh_for_metalfx_and_respects_overrides() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    fs::write(install.join("Game.exe"), pe()).unwrap();
+
+    // Base config without MetalFX or explicit cap stays uncapped.
+    let base = linux_config(&root);
+    assert_eq!(effective_frame_cap(&base, Some(60), None), None);
+    assert_eq!(effective_frame_cap(&base, Some(120), None), None);
+
+    // MetalFX FrameGen auto-matches display refresh (falling back to 60 Hz when unknown).
+    let mut fg = linux_config(&root);
+    fg.settings.metalfx_framegen = true;
+    assert_eq!(effective_frame_cap(&fg, Some(60), None), Some(60));
+    assert_eq!(effective_frame_cap(&fg, Some(120), None), Some(120));
+    assert_eq!(effective_frame_cap(&fg, None, None), Some(60));
+
+    // MetalFX Spatial without FrameGen stays uncapped regardless of panel refresh.
+    let mut spatial = linux_config(&root);
+    spatial.settings.metalfx_spatial = true;
+    assert_eq!(effective_frame_cap(&spatial, Some(60), None), None);
+    assert_eq!(effective_frame_cap(&spatial, Some(120), None), None);
+
+    // Explicit OBELISK_SMART_PACING=0/off disables auto-pacing; =1 or Hz forces it.
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("0")), None);
+    assert_eq!(effective_frame_cap(&fg, Some(60), Some("off")), None);
+    assert_eq!(effective_frame_cap(&base, Some(60), Some("1")), Some(60));
+    assert_eq!(effective_frame_cap(&base, Some(120), Some("72")), Some(72));
+
+    // Per-game variable override beats host environment override.
+    let mut var_off = fg.clone();
+    var_off
+        .settings
+        .variables
+        .insert(SMART_PACING_ENV.to_owned(), "0".to_owned());
+    assert_eq!(effective_frame_cap(&var_off, Some(60), Some("1")), None);
+
+    // Explicit Launch Settings frame_cap always wins over smart pacing.
+    let mut explicit = fg.clone();
+    explicit.settings.frame_cap = Some(48);
+    assert_eq!(effective_frame_cap(&explicit, Some(60), Some("0")), Some(48));
+
+    // VR mode never applies desktop smart pacing.
+    let mut vr = fg.clone();
+    vr.settings.vr_mode = crate::vr::VrMode::OpenXr;
+    assert_eq!(effective_frame_cap(&vr, Some(60), None), None);
+
+    // Zero display_rate must never trigger <= 60 Hz Spatial cap of 0 Hz.
+    assert_eq!(effective_frame_cap(&spatial, Some(0), None), None);
+
+    // Supervisor handoff fields (`display_rate`, `host_smart_pacing`, `host_metal_hud*`)
+    // take effect even inside `.env_clear()` supervisors without GUI atomics or host env.
+    let mut fg_supervised = fg.clone();
+    fg_supervised.settings.display_rate = Some(120);
+    let fg_supervised_target = wine::target::<Plain>(
+        &fg_supervised,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&fg_supervised_target, "--frame-rate"), ["120"]);
+    let fg_vars = options(&fg_supervised_target, "--env");
+    assert!(fg_vars.contains(&"NPT_WSD_PACING=latch"), "{fg_vars:?}");
+    assert!(fg_vars.contains(&"WINE_GL_FRAME_LOCK=120"), "{fg_vars:?}");
+
+    let mut spatial_60 = spatial.clone();
+    spatial_60.settings.display_rate = Some(60);
+    spatial_60.settings.host_metal_hud = Some("1".to_owned());
+    let spatial_target = wine::target::<Plain>(
+        &spatial_60,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&spatial_target, "--frame-rate"), ["0"]);
+    assert_eq!(options(&spatial_target, "--metal-hud"), ["on"]);
+    assert!(
+        options(&spatial_target, "--env").contains(&"NPT_WSD_PACING=off"),
+        "{:?}",
+        options(&spatial_target, "--env")
+    );
+
+    let mut host_pacing = base.clone();
+    host_pacing.settings.host_smart_pacing = Some("72".to_owned());
+    host_pacing.settings.host_metal_hud_log = Some("1".to_owned());
+    let host_target = wine::target::<Plain>(
+        &host_pacing,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&host_target, "--frame-rate"), ["72"]);
+    assert_eq!(options(&host_target, "--metal-hud"), ["log"]);
+
+    // Low-latency capped Spatial without FrameGen emits --frame-rate + --max-drawables 2
+    // without forcing NPT_WSD_PACING=latch.
+    let mut low_lat_spatial = spatial_60.clone();
+    low_lat_spatial.settings.frame_cap = Some(60);
+    low_lat_spatial.settings.low_latency = true;
+    let low_lat_target = wine::target::<Plain>(
+        &low_lat_spatial,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(options(&low_lat_target, "--frame-rate"), ["60"]);
+    assert_eq!(options(&low_lat_target, "--low-latency"), ["on"]);
+    assert_eq!(options(&low_lat_target, "--max-drawables"), ["2"]);
+    let low_lat_vars = options(&low_lat_target, "--env");
+    assert!(
+        !low_lat_vars.iter().any(|v| v.starts_with("NPT_WSD_PACING=")),
+        "{low_lat_vars:?}"
+    );
+    assert!(low_lat_vars.contains(&"WINE_GL_FRAME_LOCK=60"), "{low_lat_vars:?}");
+
+    // End-to-end wine::target emits --frame-rate and NPT_WSD_PACING=latch for FrameGen.
+    let fg_target = wine::target::<Plain>(
+        &fg,
+        &game(&install),
+        &launch_target(&install.join("Game.exe"), &[]),
+        HashMap::new(),
+        None,
+    )
+    .unwrap();
+    let expected_rate = crate::launch_settings::display_rate()
+        .unwrap_or(60)
+        .to_string();
+    assert_eq!(options(&fg_target, "--frame-rate"), [expected_rate.as_str()]);
+    let vars = options(&fg_target, "--env");
+    assert!(vars.contains(&"NPT_WSD_PACING=latch"), "{vars:?}");
+    assert!(
+        vars.contains(&format!("WINE_GL_FRAME_LOCK={expected_rate}").as_str()),
+        "{vars:?}"
+    );
+}
+
+#[test]
+fn dxmt_msaa_discard_respects_vr_defaults_overrides_and_backend() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("Game.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    // Desktop default without overrides omits --dxmt-msaa-discard.
+    let desktop = linux_config(&root);
+    assert_eq!(effective_dxmt_msaa_discard(&desktop), None);
+    let desktop_target =
+        wine::target::<Plain>(&desktop, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert!(options(&desktop_target, "--dxmt-msaa-discard").is_empty());
+
+    // VR default (Installation::new sets vr_dxmt_msaa_discard=true when toggle file is missing)
+    // enables --dxmt-msaa-discard on.
+    let locations = crate::wine::tests::locations(&root);
+    let mut vr_choices = crate::launch_settings::Choices::default();
+    vr_choices.engine = Some(wine::Engine::Linux);
+    vr_choices.graphics = Some(wine::Graphics::Dxmt);
+    vr_choices.vr_mode = Some(crate::vr::VrMode::OpenXr);
+    let vr_view = crate::launch_settings::View {
+        settings: Settings {
+            engine: wine::Engine::Linux,
+            graphics: wine::Graphics::Dxmt,
+            vr_mode: crate::vr::VrMode::OpenXr,
+            ..Settings::default()
+        },
+        choices: vr_choices,
+        default_engine: wine::Engine::Linux,
+        default_graphics: [wine::Graphics::Dxmt; crate::launch_settings::ENGINES.len()],
+        minimum_voile: None,
+    };
+    let vr_inst = wine::Installation::new(
+        &locations,
+        crate::profile::Game::Steam { app_id: 438100 },
+        &install,
+        vr_view.clone(),
+    )
+    .unwrap();
+    let vr_cfg = wine::Config {
+        runtime: desktop.runtime.clone(),
+        prefix: vr_inst.prefix().to_path_buf(),
+        log: desktop.log.clone(),
+        settings: vr_inst.settings.clone(),
+    };
+    assert_eq!(effective_dxmt_msaa_discard(&vr_cfg), Some(true));
+    let vr_target =
+        wine::target::<Plain>(&vr_cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&vr_target, "--dxmt-msaa-discard"), ["on"]);
+
+    // VR toggle off disables vr_dxmt_msaa_discard.
+    fs::create_dir_all(&locations.vr_data).unwrap();
+    fs::write(locations.vr_data.join("msaa-discard-toggle.txt"), "0\n").unwrap();
+    let vr_off_inst = wine::Installation::new(
+        &locations,
+        crate::profile::Game::Steam { app_id: 438100 },
+        &install,
+        vr_view,
+    )
+    .unwrap();
+    let vr_off_cfg = wine::Config {
+        runtime: desktop.runtime.clone(),
+        prefix: vr_off_inst.prefix().to_path_buf(),
+        log: desktop.log.clone(),
+        settings: vr_off_inst.settings.clone(),
+    };
+    assert_eq!(effective_dxmt_msaa_discard(&vr_off_cfg), None);
+    let vr_off_target =
+        wine::target::<Plain>(&vr_off_cfg, &game(&install), &launched, HashMap::new(), None)
+            .unwrap();
+    assert!(options(&vr_off_target, "--dxmt-msaa-discard").is_empty());
+
+    // Variable override beats both VR default and host override.
+    let mut var_off = vr_cfg.clone();
+    var_off
+        .settings
+        .variables
+        .insert(DXMT_MSAA_DISCARD_ENV.to_owned(), "0".to_owned());
+    var_off.settings.host_dxmt_msaa_discard = Some("1".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&var_off), Some(false));
+    let var_off_target =
+        wine::target::<Plain>(&var_off, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&var_off_target, "--dxmt-msaa-discard"), ["off"]);
+
+    // Host env opt-in enables it on Desktop DXMT.
+    let mut host_on = desktop.clone();
+    host_on.settings.host_dxmt_msaa_discard = Some("true".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&host_on), Some(true));
+    let host_on_target =
+        wine::target::<Plain>(&host_on, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&host_on_target, "--dxmt-msaa-discard"), ["on"]);
+
+    // D3DMetal and compatibility mode skip DXMT MSAA discard even in VR or with host override.
+    let mut d3dmetal = vr_cfg.clone();
+    d3dmetal.settings.graphics = wine::Graphics::D3DMetal;
+    d3dmetal.settings.host_dxmt_msaa_discard = Some("1".to_owned());
+    assert_eq!(effective_dxmt_msaa_discard(&d3dmetal), None);
+    let d3dmetal_target =
+        wine::target::<Plain>(&d3dmetal, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert!(options(&d3dmetal_target, "--dxmt-msaa-discard").is_empty());
+
+    let mut compat = vr_cfg.clone();
+    compat.settings.compatibility = true;
+    assert_eq!(effective_dxmt_msaa_discard(&compat), None);
 }

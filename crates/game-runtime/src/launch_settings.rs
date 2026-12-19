@@ -121,6 +121,31 @@ pub struct Settings {
     /// Linux-engine game in VR for maximum VR performance.
     #[serde(default)]
     pub vr_headless: bool,
+    /// Refresh rate of the Mac's main display in Hz when launch settings were
+    /// resolved in the GUI process, carried across the `.env_clear()` supervisor
+    /// boundary for display-matched smart frame pacing.
+    #[serde(default)]
+    pub display_rate: Option<u32>,
+    /// Host-process `OBELISK_METAL_HUD` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_metal_hud: Option<String>,
+    /// Host-process `OBELISK_METAL_HUD_LOG` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_metal_hud_log: Option<String>,
+    /// Host-process `OBELISK_SMART_PACING` override captured in the GUI process
+    /// before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_smart_pacing: Option<String>,
+    /// Enable `DXMT_MSAA_DISCARD_AFTER_RESOLVE` in VR mode when toggled on in
+    /// the VR hub.
+    #[serde(default)]
+    pub vr_dxmt_msaa_discard: bool,
+    /// Host-process `DXMT_MSAA_DISCARD_AFTER_RESOLVE` override captured in the
+    /// GUI process before spawning the `.env_clear()` supervisor.
+    #[serde(default)]
+    pub host_dxmt_msaa_discard: Option<String>,
 }
 
 /// How a game no profile names runs without choices: in Rosetta's Wine,
@@ -185,6 +210,28 @@ impl Settings {
             started.arguments.extend(dx11_args);
         }
         started
+    }
+
+    /// Captures host-process Metal HUD and smart frame-pacing overrides while
+    /// still in Obelisk's GUI process, before spawning `.env_clear()`
+    /// supervisors.
+    pub(crate) fn capture_host_overrides(&mut self) {
+        self.capture_host_overrides_from(|key| std::env::var(key).ok());
+    }
+
+    pub(crate) fn capture_host_overrides_from(&mut self, read: impl Fn(&str) -> Option<String>) {
+        if self.host_metal_hud.is_none() {
+            self.host_metal_hud = read(crate::metal_hud::OPT_IN);
+        }
+        if self.host_metal_hud_log.is_none() {
+            self.host_metal_hud_log = read(crate::metal_hud::TELEMETRY_OPT_IN);
+        }
+        if self.host_smart_pacing.is_none() {
+            self.host_smart_pacing = read(crate::wine::linux_engine::SMART_PACING_ENV);
+        }
+        if self.host_dxmt_msaa_discard.is_none() {
+            self.host_dxmt_msaa_discard = read(crate::wine::linux_engine::DXMT_MSAA_DISCARD_ENV);
+        }
     }
 }
 
@@ -282,7 +329,8 @@ pub fn of(
     display_rate: Option<u32>,
 ) -> View {
     let profile = profile::of(game, install);
-    View::new(game, &profile, load(library, game, install), locale, display_rate)
+    let choices = load_for_display(library, game, install, display_rate);
+    View::new(game, &profile, choices, locale, display_rate)
 }
 
 /// Keeps `choices` for that installation, without those its profile or its
@@ -633,6 +681,12 @@ impl Choices {
             locale: None,
             vr_mode,
             vr_headless: false,
+            display_rate: None,
+            host_metal_hud: None,
+            host_metal_hud_log: None,
+            host_smart_pacing: None,
+            vr_dxmt_msaa_discard: false,
+            host_dxmt_msaa_discard: None,
         };
         settings.metalfx_spatial = self.metalfx_spatial
             && (offered.metalfx || settings.takes(GraphicsOption::MetalFxSpatial));
@@ -729,13 +783,19 @@ fn file(library: &Path, install: &Path) -> Option<PathBuf> {
 /// First-time launch setting defaults for games that benefit from pre-tuned
 /// desktop settings out of the box (applied only before the player saves any
 /// choices; desktop-only options are automatically skipped when VR mode is on).
-fn first_time_choices(game: profile::Game<'_>) -> Choices {
+fn default_metalfx_framegen(display_rate: Option<u32>, low_latency: bool) -> bool {
+    !low_latency && display_rate.is_some_and(|hz| hz > 60)
+}
+
+fn first_time_choices(game: profile::Game<'_>, display_rate: Option<u32>) -> Choices {
     if matches!(game, profile::Game::Steam { app_id: 438100 }) {
+        let low_latency = true;
         Choices {
             render_percent: Some(50),
             metalfx_spatial: true,
-            metalfx_framegen: true,
-            low_latency: true,
+            metalfx_framegen: default_metalfx_framegen(display_rate, low_latency),
+            low_latency,
+            frame_cap: Some(DISPLAY_FRAME_CAP),
             ..Choices::default()
         }
     } else {
@@ -746,12 +806,23 @@ fn first_time_choices(game: profile::Game<'_>) -> Choices {
 /// The player's choices for the installation in `install`. When no choices
 /// file exists yet, returns the game's first-time defaults.
 fn load(library: &Path, game: profile::Game<'_>, install: &Path) -> Choices {
+    load_for_display(library, game, install, None)
+}
+
+fn load_for_display(
+    library: &Path,
+    game: profile::Game<'_>,
+    install: &Path,
+    display_rate: Option<u32>,
+) -> Choices {
     let Some(path) = file(library, install) else {
-        return first_time_choices(game);
+        return first_time_choices(game, display_rate);
     };
     match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => first_time_choices(game),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            first_time_choices(game, display_rate)
+        }
         Err(_) => Choices::default(),
     }
 }
@@ -769,7 +840,7 @@ fn save(
     let Some(file) = file(library, install) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
-    if choices.is_empty() && first_time_choices(game).is_empty() {
+    if choices.is_empty() && first_time_choices(game, None).is_empty() {
         return remove(library, install);
     }
     fs::create_dir_all(library.join(FOLDER))?;
@@ -816,8 +887,10 @@ impl View {
         locale: Option<&str>,
         display_rate: Option<u32>,
     ) -> Self {
+        let display_rate = display_rate.filter(|&hz| hz > 0);
         let mut settings = choices.apply(profile);
         settings.locale = locale.map(str::to_owned);
+        settings.display_rate = display_rate;
         settings.frame_cap = choices
             .frame_cap
             .filter(|_| settings.takes(GraphicsOption::FrameCap))

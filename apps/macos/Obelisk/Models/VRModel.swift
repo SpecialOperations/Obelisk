@@ -82,6 +82,9 @@ enum VRAudioRouting: String, CaseIterable, Identifiable, Sendable {
 enum VRFoveation: String, CaseIterable, Identifiable, Sendable {
     case off, light, medium, strong
 
+    /// Balanced foveation profile (level 2, activates fp16 sbs_bin_fov_nv12).
+    static let balanced: VRFoveation = .medium
+
     var id: String { rawValue }
 
     var title: String {
@@ -132,6 +135,7 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
     case off = 0
     case autoFill = 1
     case spaceWarp = 2
+    case macOpticalFlow = 3
 
     var id: Int { rawValue }
 
@@ -140,6 +144,16 @@ enum VRFrameGenMode: Int, CaseIterable, Identifiable, Sendable {
         case .off: L10n.string("ui.vr.framegen.off")
         case .autoFill: L10n.string("ui.vr.framegen.auto_fill")
         case .spaceWarp: L10n.string("ui.vr.framegen.spacewarp")
+        case .macOpticalFlow: L10n.string("ui.vr.framegen.mac_optical_flow")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .off: L10n.string("ui.vr.framegen.off_detail")
+        case .autoFill: L10n.string("ui.vr.framegen.auto_fill_detail")
+        case .spaceWarp: L10n.string("ui.vr.framegen.spacewarp_detail")
+        case .macOpticalFlow: L10n.string("ui.vr.framegen.mac_optical_flow_detail")
         }
     }
 }
@@ -359,6 +373,26 @@ struct VRALVRStatusEvent: Sendable {
     let pct: Int?
     let plugged: Bool?
     let message: String?
+}
+
+struct VRVDStatusEvent: Sendable {
+    let event: String
+    let displayName: String?
+    let ip: String?
+    let codec: String?
+    let source: String?
+    let permission: String?
+    let encrypted: Bool?
+    let pairing: Bool?
+    let message: String?
+    let sent: Int?
+    let dropped: Int?
+    let mbps: Double?
+    let sendMsAvg: Double?
+    let trackingHz: Double?
+    let audioPkts: Int?
+    let audioDrops: Int?
+    let streams: Int?
 }
 
 /// Discovers Apple Vision Pro (and other ALVR clients) advertising `_alvr._tcp.` via macOS Bonjour.
@@ -590,6 +624,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
         let onRecordingUpdate: @Sendable (VRRecordingStatusUpdate) -> Void
         let onOverlayUpdate: @Sendable (VROverlayConfigUpdate) -> Void
         let onALVRUpdate: @Sendable (VRALVRStatusEvent) -> Void
+        let onVDUpdate: @Sendable (VRVDStatusEvent) -> Void
     }
 
     private let runningState = OSAllocatedUnfairLock(initialState: false)
@@ -880,6 +915,27 @@ private final class VRNetworkBridge: @unchecked Sendable {
                             message: obj["message"] as? String
                         )
                         self.handlers.onALVRUpdate(ev)
+                    case "vd":
+                        let ev = VRVDStatusEvent(
+                            event: (obj["event"] as? String) ?? "",
+                            displayName: obj["displayName"] as? String,
+                            ip: obj["ip"] as? String,
+                            codec: obj["codec"] as? String,
+                            source: (obj["source"] as? String) ?? (obj["mode"] as? String),
+                            permission: obj["permission"] as? String,
+                            encrypted: obj["encrypted"] as? Bool,
+                            pairing: obj["pairing"] as? Bool,
+                            message: obj["message"] as? String,
+                            sent: (obj["sent"] as? NSNumber)?.intValue,
+                            dropped: (obj["dropped"] as? NSNumber)?.intValue,
+                            mbps: (obj["mbps"] as? NSNumber)?.doubleValue,
+                            sendMsAvg: (obj["sendMsAvg"] as? NSNumber)?.doubleValue,
+                            trackingHz: (obj["trackingHz"] as? NSNumber)?.doubleValue,
+                            audioPkts: (obj["audioPkts"] as? NSNumber)?.intValue,
+                            audioDrops: (obj["audioDrops"] as? NSNumber)?.intValue,
+                            streams: (obj["streams"] as? NSNumber)?.intValue
+                        )
+                        self.handlers.onVDUpdate(ev)
                     default:
                         break
                     }
@@ -908,6 +964,7 @@ final class VRModel {
         VREyeResolution(width: 1024, height: 1024),
         VREyeResolution(width: 1280, height: 1280),
         VREyeResolution(width: 1440, height: 1440),
+        VREyeResolution(width: 1440, height: 1584),
         VREyeResolution(width: 1440, height: 1600),
         VREyeResolution(width: 1536, height: 1536),
         VREyeResolution(width: 1800, height: 1920),
@@ -1203,6 +1260,15 @@ final class VRModel {
         }
     }
 
+    /// Enables `DXMT_MSAA_DISCARD_AFTER_RESOLVE` on `dxmt-native` in VR mode so Apple Silicon GPUs
+    /// skip storing resolved MSAA color and depth buffers back to RAM.
+    var dxmtMsaaDiscardInVR: Bool {
+        didSet {
+            defaults.set(dxmtMsaaDiscardInVR, forKey: Keys.dxmtMsaaDiscardInVR)
+            persistDxmtMsaaDiscardToggle(dxmtMsaaDiscardInVR)
+        }
+    }
+
     var faceTrackingOSC: Bool {
         didSet {
             defaults.set(faceTrackingOSC, forKey: Keys.faceTrackingOSC)
@@ -1477,6 +1543,87 @@ final class VRModel {
     var alvrDiscoveredDevices: [VRALVRDevice] = []
     @ObservationIgnored private var alvrBrowser: ALVRBonjourBrowser?
 
+    // MARK: Native Virtual Desktop Bridge
+
+    var vdEnabled: Bool {
+        didSet {
+            defaults.set(vdEnabled, forKey: Keys.vdEnabled)
+            if vdEnabled {
+                if isRunning { restartServer() }
+            } else {
+                vdConnected = false
+                vdDisplayName = ""
+                vdPeerIP = ""
+                vdCodec = ""
+                vdSourceMode = ""
+                vdPermissionHint = nil
+                vdPairing = false
+                vdError = nil
+                vdPendingPair = false
+                if isRunning { restartServer() }
+            }
+        }
+    }
+
+    var vdConnected = false
+    var vdDisplayName = ""
+    var vdPeerIP = ""
+    var vdCodec = ""
+    var vdSourceMode = ""
+    var vdPermissionHint: String?
+    var vdEncrypted = true
+    var vdPairing = false
+    var vdError: String?
+    private(set) var officialVDStreamerRunning = false
+    @ObservationIgnored private var vdPendingPair = false
+    @ObservationIgnored private var vdCommandRev = 0
+    @ObservationIgnored private var alvrCommandRev = 0
+
+    nonisolated static let officialVDStreamerBundleID = "com.virtualdesktop.streamer"
+
+    var vdStreamerInstalled: Bool {
+        let fm = FileManager.default
+        let sys = "/Applications/Virtual Desktop Streamer.app"
+        let usr = (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Virtual Desktop Streamer.app")
+        return fm.fileExists(atPath: sys) || fm.fileExists(atPath: usr)
+    }
+
+    func isOfficialVDStreamerRunning() -> Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID).isEmpty
+    }
+
+    func refreshOfficialVDStreamerStatus() {
+        officialVDStreamerRunning = isOfficialVDStreamerRunning()
+    }
+
+    func quitOfficialVDStreamer() {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID)
+        for app in apps {
+            app.terminate()
+        }
+        refreshOfficialVDStreamerStatus()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let self else { return }
+            let remaining = NSRunningApplication.runningApplications(withBundleIdentifier: Self.officialVDStreamerBundleID)
+            for app in remaining where !app.isTerminated {
+                app.forceTerminate()
+            }
+            if !remaining.isEmpty {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            self.refreshOfficialVDStreamerStatus()
+            if !self.officialVDStreamerRunning {
+                if self.vdError?.contains("Virtual Desktop Streamer") == true || self.vdError?.contains("Port ") == true {
+                    self.vdError = nil
+                }
+                if self.isRunning && self.vdEnabled {
+                    self.restartServer()
+                }
+            }
+        }
+    }
+
     var resolvedRecordingSaveDir: String {
         let trimmed = recordingSaveDir.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
@@ -1578,6 +1725,7 @@ final class VRModel {
         static let showHeadsetHud = "obelisk.vr.showHeadsetHud"
         static let hudToggleRev = "obelisk.vr.hudToggleRev"
         static let hideDesktopWindowInVR = "obelisk.vr.hideDesktopWindowInVR"
+        static let dxmtMsaaDiscardInVR = "obelisk.vr.dxmtMsaaDiscardInVR"
         static let faceTrackingOSC = "obelisk.vr.faceTrackingOSC"
         static let slimeVRFeeder = "obelisk.vr.slimeVRFeeder"
         static let frameGenMode = "obelisk.vr.frameGenMode"
@@ -1618,6 +1766,7 @@ final class VRModel {
         static let alvrEnabled = "obelisk.vr.alvr.enabled"
         static let alvrAutoConnect = "obelisk.vr.alvr.autoConnect"
         static let alvrManualIP = "obelisk.vr.alvr.manualIP"
+        static let vdEnabled = "obelisk.vr.vd.enabled"
         static let steamVRPath = "obelisk.vr.steamVRPath"
         static let dismissedVRminTag = "obelisk.vr.dismissedVRminTag"
         static let lastQuestWiFiIP = "obelisk.vr.lastQuestWiFiIP"
@@ -1627,24 +1776,42 @@ final class VRModel {
     }
 
     private var currentSignature: String {
-        "\(eye)x\(eyeH)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)-\(alvrEnabled)"
+        "\(eye)x\(eyeH)-\(fps)-\(mbps)-\(codec.rawValue)-\(foveation.envValue(centerSuffix: foveationCenterSuffix))-\(audioRouting.rawValue)-\(cableOnly)-\(alvrEnabled)-\(vdEnabled)"
     }
 
     var dataDirectory: URL { URL(fileURLWithPath: locations.vrData) }
+    private let isBaseAppleSilicon: Bool
 
-    init(locations: ObeliskLocations = .live, defaults: UserDefaults = .standard) {
+    init(
+        locations: ObeliskLocations = .live,
+        defaults: UserDefaults = .standard,
+        isBaseAppleSilicon: Bool? = nil
+    ) {
         self.locations = locations
         self.defaults = defaults
+        let baseSilicon = isBaseAppleSilicon ?? MacHardware.current.isBaseAppleSilicon
+        self.isBaseAppleSilicon = baseSilicon
         let savedModel = defaults.string(forKey: Keys.lastDetectedHeadsetModel) ?? ""
         detectedHeadsetModel = savedModel
         let initialNative = Self.nativeResolution(forModel: savedModel)?.resolution ?? VREyeResolution(width: 1832, height: 1920)
         let userChoseEye = defaults.bool(forKey: Keys.userChoseEyeResolution)
         let rawPreset = VRQualityPreset(rawValue: defaults.string(forKey: Keys.preset) ?? "")
-        let savedPreset: VRQualityPreset = userChoseEye ? (rawPreset ?? .native) : .native
-        preset = savedPreset
-        let defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
         let storedEye = defaults.integer(forKey: Keys.eye)
         let storedEyeH = defaults.integer(forKey: Keys.eyeH)
+        let useBaseDefaults = baseSilicon && !userChoseEye && storedEye == 0 && (rawPreset == nil || rawPreset == .custom)
+        let savedPreset: VRQualityPreset
+        if useBaseDefaults {
+            savedPreset = .custom
+        } else {
+            savedPreset = userChoseEye ? (rawPreset ?? .native) : .native
+        }
+        preset = savedPreset
+        let defaultParams: (eye: Int, eyeH: Int, fps: Int, mbps: Int, foveation: VRFoveation)
+        if useBaseDefaults {
+            defaultParams = (1440, 1584, 72, 80, .balanced)
+        } else {
+            defaultParams = savedPreset.parameters(native: initialNative) ?? (initialNative.width, initialNative.height, 90, 150, .off)
+        }
         if userChoseEye && storedEye > 0 {
             eye = storedEye
             eyeH = storedEyeH > 0 ? storedEyeH : storedEye
@@ -1666,7 +1833,8 @@ final class VRModel {
         audioRouting = VRAudioRouting(rawValue: defaults.string(forKey: Keys.audioRouting) ?? "") ?? .quest
         cableOnly = defaults.bool(forKey: Keys.cableOnly)
         showHeadsetHud = defaults.bool(forKey: Keys.showHeadsetHud)
-        hideDesktopWindowInVR = defaults.bool(forKey: Keys.hideDesktopWindowInVR)
+        hideDesktopWindowInVR = defaults.object(forKey: Keys.hideDesktopWindowInVR) as? Bool ?? baseSilicon
+        dxmtMsaaDiscardInVR = defaults.object(forKey: Keys.dxmtMsaaDiscardInVR) as? Bool ?? true
         faceTrackingOSC = defaults.object(forKey: Keys.faceTrackingOSC) as? Bool ?? true
         slimeVRFeeder = defaults.object(forKey: Keys.slimeVRFeeder) as? Bool
             ?? FileManager.default.fileExists(atPath: "/Applications/SlimeVR.app")
@@ -1713,6 +1881,7 @@ final class VRModel {
         alvrEnabled = defaults.object(forKey: Keys.alvrEnabled) as? Bool ?? false
         alvrAutoConnect = defaults.object(forKey: Keys.alvrAutoConnect) as? Bool ?? true
         alvrManualIP = defaults.string(forKey: Keys.alvrManualIP) ?? ""
+        vdEnabled = defaults.object(forKey: Keys.vdEnabled) as? Bool ?? false
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
         customSteamVRPath = savedSteamVRPath
         dismissedVRminTag = defaults.string(forKey: Keys.dismissedVRminTag) ?? ""
@@ -1738,6 +1907,7 @@ final class VRModel {
             persistTongueCalActive(false)
             persistQuestMicToggle(useQuestMic)
             persistHideDesktopWindowToggle(hideDesktopWindowInVR)
+            persistDxmtMsaaDiscardToggle(dxmtMsaaDiscardInVR)
             persistCableOnlyToggle(cableOnly, bumpRev: false)
             persistPlayHeight(playHeightM, bumpRev: false)
             persistSpaceDrag(spaceDragMode, bumpRev: false)
@@ -1745,6 +1915,7 @@ final class VRModel {
             persistRecordingConfig(bumpRev: false)
             persistOverlayConfig(bumpRev: false)
             refreshMicDriverStatus()
+            refreshOfficialVDStreamerStatus()
             refreshExpandedTongueInstallState()
             reloadTongueCalibration()
             startNetworkBridge()
@@ -1953,6 +2124,7 @@ final class VRModel {
 
     func refreshRuntimeInfo() {
         guard !AppIdentity.isTestHost else { return }
+        refreshOfficialVDStreamerStatus()
         let loc = locations
         let custom = customSteamVRPath.isEmpty ? nil : customSteamVRPath
         Task {
@@ -2018,6 +2190,13 @@ final class VRModel {
         }
 
         lastError = nil
+        refreshOfficialVDStreamerStatus()
+        if vdEnabled && officialVDStreamerRunning {
+            vdError = "Official Virtual Desktop Streamer is running and holds ports 38810–38850. Quit it so Obelisk's bridge can bind."
+            appendLog("[vd] Official Virtual Desktop Streamer is running; quit it before starting Obelisk's Virtual Desktop bridge.")
+        } else {
+            vdError = nil
+        }
         if autoFixUsbNcm {
             ensureUsbNcmAsync(force: true)
             startUsbNcmWatchdog()
@@ -2050,6 +2229,7 @@ final class VRModel {
         env["VR_ABR"] = adaptiveBitrate ? "1" : "0"
         env["VR_DISPLAY_LOCK"] = displayLockPacing ? "1" : "0"
         env["VR_HEADSET_UPSCALE"] = headsetUpscale ? "1" : "0"
+        env["VR_METALFX_FRAMEGEN"] = frameGenMode == .macOpticalFlow ? "1" : "0"
         env["VR_FACE_TRACKING"] = faceTrackingOSC ? "1" : "0"
         env["VR_SLIMEVR_VMC"] = slimeVRFeeder ? "1" : "0"
         env["VR_MIC"] = useQuestMic ? "quest" : ""
@@ -2059,12 +2239,18 @@ final class VRModel {
         if alvrEnabled && !trimmedAlvrIp.isEmpty {
             env["VR_ALVR_IP"] = trimmedAlvrIp
         }
+        env["VR_VD"] = vdEnabled ? "1" : "0"
+        env["VR_VD_SSW"] = Self.vdSpacewarpEnvValue(for: frameGenMode)
+        if vdEnabled && vdPendingPair {
+            env["VR_VD_PAIR"] = "1"
+            vdPendingPair = false
+        }
         env["VRMIN_LANG"] = L10n.languageCode == "es" ? "es" : "en"
         process.environment = env
         persistFaceTrackingToggle(faceTrackingOSC)
         persistSlimeVRToggle(slimeVRFeeder)
         persistQuestMicToggle(useQuestMic)
-        if frameGenMode != .off { persistFrameGenMode(frameGenMode) }
+        persistFrameGenMode(frameGenMode, bumpRev: false)
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -2096,6 +2282,14 @@ final class VRModel {
                 self.alvrDisplayName = ""
                 self.alvrPeerIP = ""
                 self.alvrBatteryPct = nil
+                self.vdConnected = false
+                self.vdDisplayName = ""
+                self.vdPeerIP = ""
+                self.vdCodec = ""
+                self.vdSourceMode = ""
+                self.vdPermissionHint = nil
+                self.vdPairing = false
+                self.vdError = nil
                 self.liveWiFiQuestDevice = nil
                 self.gameStreaming = false
                 self.faceTrackingActive = false
@@ -2198,6 +2392,7 @@ final class VRModel {
     /// `com.vrmin.app` version, combines with live Wi-Fi VRmin version reports, and checks
     /// GitHub for the latest `SpecialOperations/VRmin` release.
     func refreshVRminStatus(forceReleaseFetch: Bool = false) {
+        if !AppIdentity.isTestHost { refreshOfficialVDStreamerStatus() }
         guard !AppIdentity.isTestHost, !isUpdatingVRmin, !isCheckingVRminStatus else { return }
         isCheckingVRminStatus = true
         if forceReleaseFetch {
@@ -2884,6 +3079,13 @@ final class VRModel {
         pkillAlvr.standardError = FileHandle.nullDevice
         if (try? pkillAlvr.run()) != nil { pkillAlvr.waitUntilExit() }
 
+        let pkillVd = Process()
+        pkillVd.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkillVd.arguments = ["-TERM", "-x", "ObeliskVDBridge"]
+        pkillVd.standardOutput = FileHandle.nullDevice
+        pkillVd.standardError = FileHandle.nullDevice
+        if (try? pkillVd.run()) != nil { pkillVd.waitUntilExit() }
+
         let pkill = Process()
         pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
         pkill.arguments = ["-TERM", "-x", "ObeliskVRRenderer"]
@@ -3134,8 +3336,44 @@ final class VRModel {
     private func writeALVRCommand(_ obj: [String: Any]) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        var payload = obj
+        alvrCommandRev += 1
+        payload["rev"] = alvrCommandRev
         let file = dataDirectory.appendingPathComponent("alvr-connect.json")
-        if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) {
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    // MARK: Virtual Desktop Control
+
+    func vdStartPairing() {
+        vdError = nil
+        if !vdEnabled { vdEnabled = true }
+        if isRunning {
+            writeVDCommand(["type": "pair", "on": true])
+        } else {
+            vdPendingPair = true
+            startServer()
+        }
+    }
+
+    func vdDisconnect() {
+        writeVDCommand(["type": "disconnect"])
+    }
+
+    func vdSwitchSource(_ mode: String) {
+        writeVDCommand(["type": "set_source", "mode": mode == "vr" ? "vr" : "desktop"])
+    }
+
+    private func writeVDCommand(_ obj: [String: Any]) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        var payload = obj
+        vdCommandRev += 1
+        payload["rev"] = vdCommandRev
+        let file = dataDirectory.appendingPathComponent("vd-command.json")
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
             try? data.write(to: file, options: .atomic)
         }
     }
@@ -3206,10 +3444,26 @@ final class VRModel {
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
+    static func vdSpacewarpEnvValue(for mode: VRFrameGenMode) -> String {
+        switch mode {
+        case .off: "off"
+        case .autoFill: "headset"
+        case .spaceWarp: "on"
+        case .macOpticalFlow: "off"
+        }
+    }
+
     private func persistHideDesktopWindowToggle(_ on: Bool) {
         guard !AppIdentity.isTestHost else { return }
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         let file = dataDirectory.appendingPathComponent("hide-desktop-window.txt")
+        try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private func persistDxmtMsaaDiscardToggle(_ on: Bool) {
+        guard !AppIdentity.isTestHost else { return }
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let file = dataDirectory.appendingPathComponent("msaa-discard-toggle.txt")
         try? "\(on ? 1 : 0)\n".write(to: file, atomically: true, encoding: .utf8)
     }
 
@@ -3318,7 +3572,7 @@ final class VRModel {
             defaults.set(pretty, forKey: Keys.lastDetectedHeadsetModel)
         }
         let userChose = defaults.bool(forKey: Keys.userChoseEyeResolution)
-        guard !userChose || preset == .native else { return }
+        guard preset == .native || (!userChose && !isBaseAppleSilicon) else { return }
         if eye != native.resolution.width || eyeH != native.resolution.height {
             applyingPreset = true
             eye = native.resolution.width
@@ -3628,6 +3882,86 @@ final class VRModel {
                         if let pl = ev.plugged { self.alvrBatteryPlugged = pl }
                     case "error":
                         self.alvrError = ev.message
+                    default:
+                        break
+                    }
+                }
+            },
+            onVDUpdate: { [weak self] ev in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch ev.event {
+                    case "listening":
+                        if let enc = ev.encrypted { self.vdEncrypted = enc }
+                        if let pair = ev.pairing { self.vdPairing = pair }
+                        self.vdError = nil
+                    case "pairing":
+                        if let pair = ev.pairing { self.vdPairing = pair }
+                    case "connected":
+                        self.vdConnected = true
+                        self.vdDisplayName = ev.displayName ?? "Virtual Desktop Headset"
+                        self.vdPeerIP = ev.ip ?? ""
+                        self.vdCodec = ev.codec ?? ""
+                        self.vdSourceMode = ev.source ?? "desktop"
+                        self.vdPermissionHint = nil
+                        if let enc = ev.encrypted { self.vdEncrypted = enc }
+                        self.vdPairing = false
+                        self.vdError = nil
+                        let codecLabel = self.vdCodec.isEmpty ? self.codec.rawValue.uppercased() : self.vdCodec.uppercased()
+                        let modeLabel = self.vdSourceMode == "vr" ? "VR" : "Desktop"
+                        self.appendLog("[vd] Connected: \(self.vdDisplayName) (\(self.vdPeerIP)) · \(codecLabel) · \(modeLabel) mode")
+                    case "source":
+                        if let src = ev.source, !src.isEmpty {
+                            self.vdSourceMode = src
+                            self.appendLog("[vd] Streaming mode -> \(src == "vr" ? "VR" : "Desktop")")
+                        }
+                    case "permission":
+                        if ev.permission == "screen_recording" {
+                            self.vdPermissionHint = "Grant Screen Recording access in System Settings > Privacy & Security > Screen & System Audio Recording so Obelisk can stream your macOS desktop."
+                        } else if ev.permission == "accessibility" {
+                            self.vdPermissionHint = "Grant Accessibility access in System Settings > Privacy & Security > Accessibility so Quest pointer and keyboard input control macOS."
+                        }
+                        if let hint = self.vdPermissionHint {
+                            self.appendLog("[vd] \(hint)")
+                        }
+                    case "disconnected":
+                        self.vdConnected = false
+                        self.vdSourceMode = ""
+                        self.vdPermissionHint = nil
+                        if !self.questConnected {
+                            self.statsLine = ""
+                        }
+                    case "offer_refused":
+                        self.vdError = "Unpaired headset tried to connect. Click Pair New Headset and reconnect from Virtual Desktop."
+                    case "error":
+                        self.vdError = ev.message
+                        if let msg = ev.message, !msg.isEmpty {
+                            self.appendLog("[vd] Error: \(msg)")
+                        }
+                    case "stats":
+                        if let src = ev.source, !src.isEmpty {
+                            self.vdSourceMode = src
+                        }
+                        if self.vdConnected && !self.questConnected {
+                            let codecLabel = (ev.codec ?? (self.vdCodec.isEmpty ? self.codec.rawValue : self.vdCodec)).uppercased()
+                            let streams = ev.streams ?? 2
+                            let mbps = ev.mbps ?? 0
+                            let trkHz = Int((ev.trackingHz ?? 0).rounded())
+                            let avgMs = ev.sendMsAvg ?? 0
+                            let dropped = ev.dropped ?? 0
+                            if self.vdSourceMode == "desktop" {
+                                self.statsLine = String(
+                                    format: "VD Desktop %@ %dx · %.1f Mbps · send %.1f ms · %d drop",
+                                    codecLabel, streams, mbps, avgMs, dropped
+                                )
+                            } else {
+                                self.statsLine = String(
+                                    format: "VD VR %@ %dx · %d poses/s · %.1f Mbps · send %.1f ms · %d drop",
+                                    codecLabel, streams, trkHz, mbps, avgMs, dropped
+                                )
+                            }
+                            self.audioOK = (ev.audioPkts ?? 0) > 0 && (ev.audioDrops ?? 0) == 0
+                        }
                     default:
                         break
                     }

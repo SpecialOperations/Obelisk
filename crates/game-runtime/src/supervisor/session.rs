@@ -758,11 +758,24 @@ async fn run<L: Launch>(
             );
             service
         });
-    // Metal reports the game's frames to its log, and shows them over the
-    // game only to a player who asked in its launch settings.
-    let shown = wine.as_ref().is_some_and(|wine| wine.settings.performance_hud);
+    // Metal Performance HUD is disabled by default to avoid libMTLHud's extra
+    // per-frame command buffer; enable only when requested in Launch Settings
+    // or via explicit OBELISK_METAL_HUD / OBELISK_METAL_HUD_LOG opt-in.
+    let hud_mode = match wine.as_ref() {
+        Some(wine) => crate::metal_hud::resolve_mode_with_host(
+            wine.settings.performance_hud,
+            Some(&wine.settings.variables),
+            wine.settings.host_metal_hud.as_deref(),
+            wine.settings.host_metal_hud_log.as_deref(),
+        ),
+        None => crate::metal_hud::resolve_mode(false, None),
+    };
+    for key in crate::metal_hud::ALL_KEYS {
+        prepared.environment.remove(key);
+    }
     prepared.environment.extend(
-        crate::metal_hud::environment(shown)
+        crate::metal_hud::environment_for(hud_mode)
+            .into_iter()
             .map(|(name, value)| (name.to_owned(), value.to_owned())),
     );
     // Inject Obelisk's Metal nil-resource guard when D3DMetal + Ray Tracing is

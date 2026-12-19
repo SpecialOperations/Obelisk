@@ -28,7 +28,9 @@ import Vision
 import CoreML
 import CoreImage
 import MetalFX
+import IOSurface
 import IOKit.ps
+import Synchronization
 
 /// Idioma de los mensajes que se ven en el Quest: inglés (por defecto) o español (VRMIN_LANG=es, lo pasa VRmin Host)
 let IDIOMA_ES = ProcessInfo.processInfo.environment["VRMIN_LANG"] == "es"
@@ -94,6 +96,433 @@ let SW = EYE * 2, SH = EYE_H                          // lo que dibuja el juego 
 let W = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(0.5)) * 2 : SW   // lo que se codifica y se manda
 let H = FOVEA.on ? round16(Double(EYE_H) * FOVEA.ratio(FOVEA.cy)) : SH
 
+/// Watches a config file and its parent directory via kqueue vnode events to eliminate 1 Hz lstat polling.
+final class VnodeWatcher: @unchecked Sendable {
+    private let path: String
+    private let dirPath: String
+    private let queue = DispatchQueue(label: "vr.vnode.watch", qos: .utility)
+    private let lock = NSLock()
+    private var fileSource: DispatchSourceFileSystemObject?
+    private var dirSource: DispatchSourceFileSystemObject?
+    private var fileInode: UInt64 = 0
+    private var dirty = true
+    private var active = false
+
+    init(path: String) {
+        self.path = path
+        let parent = (path as NSString).deletingLastPathComponent
+        self.dirPath = parent.isEmpty ? "." : parent
+        setupWatchers()
+    }
+
+    deinit {
+        fileSource?.cancel()
+        dirSource?.cancel()
+    }
+
+    func markDirty() {
+        lock.lock()
+        dirty = true
+        lock.unlock()
+    }
+
+    func takeDirty() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if !active { return true }
+        let d = dirty
+        dirty = false
+        return d
+    }
+
+    private func setupWatchers() {
+        let dirFd = Darwin.open(dirPath, O_EVTONLY)
+        if dirFd >= 0 {
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: dirFd,
+                eventMask: [.write, .rename, .delete, .revoke],
+                queue: queue
+            )
+            src.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.markDirty()
+                self.rearmFileWatcherIfNeeded()
+            }
+            src.setCancelHandler { Darwin.close(dirFd) }
+            lock.lock()
+            dirSource = src
+            active = true
+            lock.unlock()
+            src.resume()
+        }
+        armFileWatcher()
+    }
+
+    private func currentInode() -> UInt64 {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return 0 }
+        return UInt64(st.st_ino)
+    }
+
+    private func rearmFileWatcherIfNeeded() {
+        let ino = currentInode()
+        lock.lock()
+        let needsRearm = (fileSource == nil && ino != 0) || (ino != 0 && ino != fileInode)
+        lock.unlock()
+        if needsRearm {
+            armFileWatcher()
+        }
+    }
+
+    private func armFileWatcher() {
+        let fd = Darwin.open(path, O_EVTONLY)
+        guard fd >= 0 else {
+            lock.lock()
+            let old = fileSource
+            fileSource = nil
+            fileInode = 0
+            lock.unlock()
+            old?.cancel()
+            return
+        }
+        var st = stat()
+        let ino: UInt64 = fstat(fd, &st) == 0 ? UInt64(st.st_ino) : 0
+        let src = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .rename, .delete, .revoke],
+            queue: queue
+        )
+        src.setEventHandler { [weak self, weak src] in
+            guard let self else { return }
+            self.markDirty()
+            if let flags = src?.data, flags.contains(.rename) || flags.contains(.delete) || flags.contains(.revoke) {
+                self.armFileWatcher()
+            }
+        }
+        src.setCancelHandler { Darwin.close(fd) }
+        lock.lock()
+        let old = fileSource
+        fileSource = src
+        fileInode = ino
+        active = true
+        lock.unlock()
+        old?.cancel()
+        src.resume()
+    }
+}
+
+/// Caches parsed contents of a toggle/config file in memory, refreshing only on VnodeWatcher kqueue events.
+private final class WatchedFileCache<T>: @unchecked Sendable {
+    private let path: String
+    private let watcher: VnodeWatcher
+    private let lock = NSLock()
+    private var value: T
+    private let parse: @Sendable (String?, T) -> T
+
+    init(path: String, initial: T, parse: @escaping @Sendable (String?, T) -> T) {
+        self.path = path
+        self.watcher = VnodeWatcher(path: path)
+        self.value = initial
+        self.parse = parse
+    }
+
+    func invalidate() {
+        watcher.markDirty()
+    }
+
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        if watcher.takeDirty() {
+            let txt = try? String(contentsOfFile: path, encoding: .utf8)
+            value = parse(txt, value)
+        }
+        return value
+    }
+}
+
+/// Reusable userspace RX buffer so 4-byte length headers and message bodies
+/// coalesce into single recv() syscalls without per-message buffer allocations.
+private final class BufferedIpcReader {
+    private var rxBuf: [UInt8]
+    private var rxPos = 0
+    private var rxEnd = 0
+    private var largeBuf: [UInt8] = []
+    private let nonBlocking: Bool
+
+    init(capacity: Int = 65536, nonBlocking: Bool = false) {
+        self.rxBuf = [UInt8](repeating: 0, count: max(64, capacity))
+        self.nonBlocking = nonBlocking
+    }
+
+    func readExact(_ fd: Int32, into dst: UnsafeMutablePointer<UInt8>, count: Int) -> Bool {
+        var got = 0
+        while got < count {
+            if rxPos < rxEnd {
+                let take = min(rxEnd - rxPos, count - got)
+                _ = rxBuf.withUnsafeBytes { raw in
+                    memcpy(dst + got, raw.baseAddress! + rxPos, take)
+                }
+                rxPos += take
+                got += take
+                continue
+            }
+            let rem = count - got
+            let n: Int
+            if rem >= rxBuf.count / 2 {
+                n = Darwin.recv(fd, dst + got, rem, 0)
+            } else {
+                n = rxBuf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress!, $0.count, 0) }
+                if n > 0 {
+                    rxPos = 0
+                    rxEnd = n
+                    continue
+                }
+            }
+            if n > 0 {
+                got += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if nonBlocking && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, -1)
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    func readTaggedFrame(_ fd: Int32, maxLen: Int) -> (tag: UInt8, body: Data)? {
+        while rxEnd - rxPos < 4 {
+            if !fillBuffer(fd, minBytes: 4) { return nil }
+        }
+        let len = rxBuf.withUnsafeBytes { raw -> Int in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + rxPos
+            return Int(p[0]) << 24 | Int(p[1]) << 16 | Int(p[2]) << 8 | Int(p[3])
+        }
+        rxPos += 4
+        guard len > 0 && len <= maxLen else { return nil }
+        if len <= rxBuf.count {
+            while rxEnd - rxPos < len {
+                if !fillBuffer(fd, minBytes: len) { return nil }
+            }
+            let tag = rxBuf[rxPos]
+            let body = len > 1
+                ? rxBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + rxPos + 1, count: len - 1) }
+                : Data()
+            rxPos += len
+            return (tag, body)
+        }
+        if largeBuf.count < len {
+            largeBuf = [UInt8](repeating: 0, count: len)
+        }
+        let ok = largeBuf.withUnsafeMutableBytes { raw -> Bool in
+            readExact(fd, into: raw.baseAddress!.assumingMemoryBound(to: UInt8.self), count: len)
+        }
+        guard ok else { return nil }
+        let tag = largeBuf[0]
+        let body = len > 1
+            ? largeBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + 1, count: len - 1) }
+            : Data()
+        return (tag, body)
+    }
+
+    func readLengthPrefixedData(_ fd: Int32, maxLen: Int) -> Data? {
+        while rxEnd - rxPos < 4 {
+            if !fillBuffer(fd, minBytes: 4) { return nil }
+        }
+        let len = rxBuf.withUnsafeBytes { raw -> Int in
+            let p = raw.baseAddress!.assumingMemoryBound(to: UInt8.self) + rxPos
+            return Int(p[0]) << 24 | Int(p[1]) << 16 | Int(p[2]) << 8 | Int(p[3])
+        }
+        rxPos += 4
+        guard len > 0 && len <= maxLen else { return nil }
+        if len <= rxBuf.count {
+            while rxEnd - rxPos < len {
+                if !fillBuffer(fd, minBytes: len) { return nil }
+            }
+            let d = rxBuf.withUnsafeBytes { Data(bytes: $0.baseAddress! + rxPos, count: len) }
+            rxPos += len
+            return d
+        }
+        var d = Data(count: len)
+        let ok = d.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return readExact(fd, into: base, count: len)
+        }
+        return ok ? d : nil
+    }
+
+    private func fillBuffer(_ fd: Int32, minBytes: Int) -> Bool {
+        if rxPos > 0 {
+            let rem = rxEnd - rxPos
+            if rem > 0 {
+                rxBuf.withUnsafeMutableBytes { raw in
+                    let b = raw.baseAddress!
+                    memmove(b, b + rxPos, rem)
+                }
+            }
+            rxPos = 0
+            rxEnd = rem
+        }
+        while rxEnd < minBytes {
+            let space = rxBuf.count - rxEnd
+            let n = rxBuf.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress! + rxEnd, space, 0) }
+            if n > 0 {
+                rxEnd += n
+            } else if n < 0 && errno == EINTR {
+                continue
+            } else if nonBlocking && n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&pfd, 1, -1)
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+private func ipcWritev(_ fd: Int32, iovPtr: UnsafeMutablePointer<iovec>, count: Int) -> Bool {
+    guard fd >= 0, count > 0 else { return false }
+    var idx = 0
+    while idx < count {
+        let n = Darwin.writev(fd, iovPtr.advanced(by: idx), Int32(count - idx))
+        if n > 0 {
+            var rem = n
+            while idx < count && rem >= iovPtr[idx].iov_len {
+                rem -= iovPtr[idx].iov_len
+                idx += 1
+            }
+            if idx < count && rem > 0 {
+                iovPtr[idx].iov_base = iovPtr[idx].iov_base!.advanced(by: rem)
+                iovPtr[idx].iov_len -= rem
+            }
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+@discardableResult
+private func ipcWritevHeader(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
+    guard fd >= 0 else { return false }
+    return payload.withUnsafeBytes { raw in
+        let hasPayload = raw.count > 0 && raw.baseAddress != nil
+        var iovs = (
+            iovec(iov_base: UnsafeMutableRawPointer(mutating: header), iov_len: headerCount),
+            hasPayload ? iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: raw.count) : iovec()
+        )
+        let count = hasPayload ? 2 : 1
+        return withUnsafeMutableBytes(of: &iovs) { iovRaw in
+            ipcWritev(fd, iovPtr: iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self), count: count)
+        }
+    }
+}
+
+@discardableResult
+private func ipcWritevHeader2(_ fd: Int32, header: UnsafePointer<UInt8>, headerCount: Int, payload1: Data, payload2: Data) -> Bool {
+    guard fd >= 0 else { return false }
+    return payload1.withUnsafeBytes { r1 in
+        payload2.withUnsafeBytes { r2 in
+            var iovs = (
+                iovec(iov_base: UnsafeMutableRawPointer(mutating: header), iov_len: headerCount),
+                iovec(),
+                iovec()
+            )
+            var count = 1
+            if r1.count > 0, let b1 = r1.baseAddress {
+                iovs.1 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b1), iov_len: r1.count)
+                count += 1
+            }
+            if r2.count > 0, let b2 = r2.baseAddress {
+                if count == 1 {
+                    iovs.1 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b2), iov_len: r2.count)
+                } else {
+                    iovs.2 = iovec(iov_base: UnsafeMutableRawPointer(mutating: b2), iov_len: r2.count)
+                }
+                count += 1
+            }
+            return withUnsafeMutableBytes(of: &iovs) { iovRaw in
+                ipcWritev(fd, iovPtr: iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self), count: count)
+            }
+        }
+    }
+}
+
+/// Checks whether any running process executable path or argv contains `needle` via proc_listpids + KERN_PROCARGS2.
+func processRunningMatching(_ needle: String, caseInsensitive: Bool = false) -> Bool {
+    let target = caseInsensitive ? needle.lowercased() : needle
+    let byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+    guard byteCount > 0 else { return false }
+    let cap = Int(byteCount) / MemoryLayout<pid_t>.stride + 64
+    var pids = [pid_t](repeating: 0, count: cap)
+    let actualBytes = pids.withUnsafeMutableBytes { buf -> Int32 in
+        proc_listpids(UInt32(PROC_ALL_PIDS), 0, buf.baseAddress, Int32(buf.count))
+    }
+    guard actualBytes > 0 else { return false }
+    let count = Int(actualBytes) / MemoryLayout<pid_t>.stride
+
+    var argMax: Int32 = 0
+    var argMaxSize = MemoryLayout<Int32>.size
+    var mibArgMax: [Int32] = [CTL_KERN, KERN_ARGMAX]
+    if sysctl(&mibArgMax, 2, &argMax, &argMaxSize, nil, 0) != 0 || argMax <= 0 {
+        argMax = 262_144
+    }
+    var argBuf = [UInt8](repeating: 0, count: min(Int(argMax), 262_144))
+    var pathBuf = [CChar](repeating: 0, count: 4096)
+
+    for i in 0..<count {
+        let pid = pids[i]
+        guard pid > 0 else { continue }
+        var size = argBuf.count
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        let ok = argBuf.withUnsafeMutableBytes { raw in
+            sysctl(&mib, 3, raw.baseAddress, &size, nil, 0) == 0
+        }
+        if ok && size > MemoryLayout<Int32>.size {
+            let matched = argBuf.withUnsafeBytes { raw -> Bool in
+                let argc = raw.loadUnaligned(fromByteOffset: 0, as: Int32.self)
+                let bytes = raw.bindMemory(to: UInt8.self)
+                var pos = MemoryLayout<Int32>.size
+                let end = min(size, bytes.count)
+                func nextCString() -> String? {
+                    while pos < end && bytes[pos] == 0 { pos += 1 }
+                    guard pos < end else { return nil }
+                    let start = pos
+                    while pos < end && bytes[pos] != 0 { pos += 1 }
+                    let s = String(decoding: bytes[start..<pos], as: UTF8.self)
+                    pos += 1
+                    return s
+                }
+                if let execPath = nextCString() {
+                    let hay = caseInsensitive ? execPath.lowercased() : execPath
+                    if hay.contains(target) { return true }
+                }
+                var seenArgs: Int32 = 0
+                while seenArgs < max(0, argc), let arg = nextCString() {
+                    seenArgs += 1
+                    let hay = caseInsensitive ? arg.lowercased() : arg
+                    if hay.contains(target) { return true }
+                }
+                return false
+            }
+            if matched { return true }
+        } else if proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count)) > 0 {
+            let p = String(cString: pathBuf)
+            let hay = caseInsensitive ? p.lowercased() : p
+            if hay.contains(target) { return true }
+        }
+    }
+    return false
+}
+
 /// Achica el borde de cada ojo (foveated encoding) en la GPU: de la imagen completa (con mipmaps, para que lo
 /// achicado no titile) a la imagen codificada
 final class Foveator {
@@ -103,9 +532,32 @@ final class Foveator {
     struct QuadVertex { var pos: SIMD4<Float>; var uv: SIMD2<Float>; var pad: SIMD2<Float> }
     /// (siempre: también agranda con MetalFX la imagen del juego dibujada más chica y la ubica si se recortó el campo de visión)
     static let shared: Foveator? = Foveator()
-    let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture
-    let eyesNv12Pipe: MTLComputePipelineState, sbsNv12Pipe: MTLComputePipelineState, bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
+    private static let _vdFoveationActive = Atomic<Bool>(false)
+    static var vdFoveationActive: Bool {
+        get { _vdFoveationActive.load(ordering: .relaxed) }
+        set { _vdFoveationActive.store(newValue, ordering: .relaxed) }
+    }
+    static func vdForward(_ u: Double) -> Double {
+        let x = min(1.0, max(0.0, u))
+        if x < 0.125 { return sqrt(0.5 * x) }
+        if x < 0.875 { return 0.25 + (x - 0.125) * (2.0 / 3.0) }
+        return 1.0 - sqrt(0.5 * max(0.0, 1.0 - x))
+    }
+    let dev: MTLDevice, queue: MTLCommandQueue, pipe: MTLRenderPipelineState, copyPipe: MTLRenderPipelineState, quadPipe: MTLRenderPipelineState, lut: MTLTexture, vdLut: MTLTexture
+    let eyesNv12Pipe: MTLComputePipelineState, eyesNv12LinearPipe: MTLComputePipelineState
+    let sbsNv12Pipe: MTLComputePipelineState, sbsNv12LinearPipe: MTLComputePipelineState
+    let bgraNv12Pipe: MTLComputePipelineState, fovNv12Pipe: MTLComputePipelineState
+    let eyesBinFovNv12Pipe: MTLComputePipelineState, eyesBinFovNv12LinearPipe: MTLComputePipelineState
+    let sbsBinFovNv12Pipe: MTLComputePipelineState, sbsBinFovNv12LinearPipe: MTLComputePipelineState
     let cache: CVMetalTextureCache
+    private static let nv12WriteAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
+    private let texCacheLock = NSLock()
+    private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
+    private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
+    private var nonSrgbViews: [ObjectIdentifier: MTLTexture] = [:]
+    private var binKey: SIMD4<Int> = .zero
+    private var binIsVD = false
+    private var bxLBuf: MTLBuffer?, bxRBuf: MTLBuffer?, byBuf: MTLBuffer?
     private var src: MTLTexture?
     private let sourceMipLevels: Int
     init?() {
@@ -114,6 +566,7 @@ final class Foveator {
         let code = """
         #include <metal_stdlib>
         using namespace metal;
+        constant bool kIsLinear [[function_constant(0)]];
         struct FO { float4 pos [[position]]; };
         vertex FO fvert(uint vid [[vertex_id]]) {
             float2 p = float2(float((vid << 1) & 2), float(vid & 2));
@@ -124,15 +577,37 @@ final class Foveator {
             float a = l.read(uint2(i, row)).r, b = l.read(uint2(i + 1, row)).r;
             d = (b - a) * 1023.0; return mix(a, b, t);
         }
+        static inline half3 sanitize_half3(half3 v) {
+            return select(half3(0.0h), v, isfinite(v));
+        }
+        static inline float3 sanitize_float3(float3 v) {
+            return select(float3(0.0f), v, isfinite(v));
+        }
+        // Branch-free minimax Estrin polynomial in v^(1/4) matching sRGB OETF to <= 0.0008 in fp16 (applied only to linear inputs)
+        static inline half3 to_srgb3(half3 v) {
+            half3 vc = clamp(sanitize_half3(v), half3(0.0h), half3(1.0h));
+            half3 s2 = sqrt(vc);
+            half3 s1 = sqrt(s2);
+            half3 lin = 12.92h * vc;
+            half3 lo = fma(half3(0.25830078h), s1, half3(-0.07196045h));
+            half3 hi = fma(half3(-0.13439941h), s1, half3(0.94775391h));
+            half3 gam = fma(hi, s2, lo);
+            return select(lin, gam, vc >= half3(0.0031308h));
+        }
         // copiar una imagen a una parte de otra (el tamaño lo da el viewport)
         struct FC { float4 pos [[position]]; float2 uv; };
         vertex FC cvert(uint vid [[vertex_id]]) {
             float2 p = float2(float((vid << 1) & 2), float(vid & 2));
             FC o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o;
         }
-        fragment float4 fcopy(FC in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+        fragment float4 fcopy(FC in [[stage_in]], texture2d<float> src [[texture(0)]], constant uint &isLinear [[buffer(0)]]) {
             constexpr sampler smp(filter::linear, address::clamp_to_edge);
-            return src.sample(smp, in.uv);
+            float4 c = src.sample(smp, in.uv);
+            float3 rgb = clamp(sanitize_float3(c.rgb), 0.0f, 1.0f);
+            if (isLinear != 0u) {
+                rgb = float3(to_srgb3(half3(rgb)));
+            }
+            return float4(rgb, c.a);
         }
         // panel flotante del juego (menú, HUD): 4 esquinas ya proyectadas en el ojo; fl: 1 mezcla, 2 premultiplicado
         struct QV { float4 pos; float2 uv; float2 pad; };
@@ -178,19 +653,143 @@ final class Foveator {
                              constant float4 &p [[buffer(0)]]) {
             return sampleFov(src, lut, p, in.pos.xy);
         }
-        // Rec.709 video-range (limited range: Y in [16,235], Cb/Cr in [16,240]) for zero-conversion VideoToolbox NV12
-        static inline float rgbToY709(float3 c) {
-            return clamp(0.06274510 + dot(c, float3(0.18258588, 0.61423059, 0.06200706)), 0.06274510, 0.92156863);
+        // Rec.709 video-range (limited range: Y in [16,235], Cb/Cr in [16,240]) in fp16
+        static inline half rgbToY709(half3 c) {
+            return clamp(0.06274510h + dot(c, half3(0.18258588h, 0.61423059h, 0.06200706h)), 0.06274510h, 0.92156863h);
         }
-        static inline float2 rgbToUV709(float3 c) {
-            float cb = 0.50196078 + dot(c, float3(-0.10064373, -0.33857195,  0.43921569));
-            float cr = 0.50196078 + dot(c, float3( 0.43921569, -0.39894216, -0.04027352));
-            return clamp(float2(cb, cr), float2(0.06274510), float2(0.94117647));
+        static inline half2 rgbToUV709(half3 c) {
+            half cb = 0.50196078h + dot(c, half3(-0.10064373h, -0.33857195h,  0.43921569h));
+            half cr = 0.50196078h + dot(c, half3( 0.43921569h, -0.39894216h, -0.04027352h));
+            return clamp(half2(cb, cr), half2(0.06274510h), half2(0.94117647h));
         }
-        kernel void eyes_to_nv12(texture2d<float, access::sample> eyeL [[texture(0)]],
-                                 texture2d<float, access::sample> eyeR [[texture(1)]],
-                                 texture2d<float, access::write> dstY [[texture(2)]],
-                                 texture2d<float, access::write> dstUV [[texture(3)]],
+        constexpr sampler box_sampler(coord::pixel, address::clamp_to_edge, filter::linear);
+        static inline half3 eval_bin_pixel(texture2d<half, access::sample> src,
+                                           uint b0, uint b1, uint b2, uint b3,
+                                           uint xOff) {
+            uint xmin = min(b0, b1);
+            uint xmax = max(max(b0, b1), xmin + 1u);
+            uint ymin = min(b2, b3);
+            uint ymax = max(max(b2, b3), ymin + 1u);
+            uint dx = xmax - xmin;
+            uint dy = ymax - ymin;
+            half3 acc = half3(0.0h);
+            if (dx == 1u && dy == 1u) {
+                acc = sanitize_half3(src.read(uint2(xOff + xmin, ymin)).rgb);
+            } else if (dx <= 4u && dy <= 4u) {
+                float xf = float(xOff + xmin);
+                float yf = float(ymin);
+                float x0 = xf + 0.5f * float(min(dx, 2u));
+                float y0 = yf + 0.5f * float(min(dy, 2u));
+                if (dx <= 2u && dy <= 2u) {
+                    acc = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                } else if (dy <= 2u) {
+                    float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
+                    half3 s0 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s1 = sanitize_half3(src.sample(box_sampler, float2(x1, y0)).rgb);
+                    half wx0 = half(2.0f / float(dx));
+                    acc = s0 * wx0 + s1 * (1.0h - wx0);
+                } else if (dx <= 2u) {
+                    float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
+                    half3 s0 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s1 = sanitize_half3(src.sample(box_sampler, float2(x0, y1)).rgb);
+                    half wy0 = half(2.0f / float(dy));
+                    acc = s0 * wy0 + s1 * (1.0h - wy0);
+                } else {
+                    float x1 = xf + 2.0f + 0.5f * float(dx - 2u);
+                    float y1 = yf + 2.0f + 0.5f * float(dy - 2u);
+                    half3 s00 = sanitize_half3(src.sample(box_sampler, float2(x0, y0)).rgb);
+                    half3 s10 = sanitize_half3(src.sample(box_sampler, float2(x1, y0)).rgb);
+                    half3 s01 = sanitize_half3(src.sample(box_sampler, float2(x0, y1)).rgb);
+                    half3 s11 = sanitize_half3(src.sample(box_sampler, float2(x1, y1)).rgb);
+                    half wx0 = half(2.0f / float(dx)), wx1 = 1.0h - wx0;
+                    half wy0 = half(2.0f / float(dy)), wy1 = 1.0h - wy0;
+                    half3 r0 = s00 * wx0 + s10 * wx1;
+                    half3 r1 = s01 * wx0 + s11 * wx1;
+                    acc = r0 * wy0 + r1 * wy1;
+                }
+            } else {
+                float xf = float(xOff + xmin);
+                float yf = float(ymin);
+                float fx = float(dx), fy = float(dy);
+                float qx0 = xf + 0.25f * fx, qx1 = xf + 0.75f * fx;
+                float qy0 = yf + 0.25f * fy, qy1 = yf + 0.75f * fy;
+                half3 q00 = sanitize_half3(src.sample(box_sampler, float2(qx0, qy0)).rgb);
+                half3 q10 = sanitize_half3(src.sample(box_sampler, float2(qx1, qy0)).rgb);
+                half3 q01 = sanitize_half3(src.sample(box_sampler, float2(qx0, qy1)).rgb);
+                half3 q11 = sanitize_half3(src.sample(box_sampler, float2(qx1, qy1)).rgb);
+                acc = (q00 + q10 + q01 + q11) * 0.25h;
+            }
+            half3 colour = clamp(acc, half3(0.0h), half3(1.0h));
+            return kIsLinear ? to_srgb3(colour) : colour;
+        }
+        struct BinFovArgs {
+            uint eyeW;
+            uint eyeH;
+            uint srcEyeW;
+            uint srcEyeH;
+        };
+        kernel void eyes_bin_fov_nv12(texture2d<half, access::sample> eyeL [[texture(0)]],
+                                      texture2d<half, access::sample> eyeR [[texture(1)]],
+                                      texture2d<half, access::write> dstY [[texture(2)]],
+                                      texture2d<half, access::write> dstUV [[texture(3)]],
+                                      device const ushort *bxL [[buffer(0)]],
+                                      device const ushort *bxR [[buffer(1)]],
+                                      device const ushort *by [[buffer(2)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint eyeW = dstY.get_width() / 2u;
+            bool rightEye = (x0 >= eyeW);
+            uint ex0 = rightEye ? (x0 - eyeW) : x0;
+            device const ushort *bx = rightEye ? bxR : bxL;
+            uint bx0 = uint(bx[ex0]), bx1 = uint(bx[ex0 + 1u]), bx2 = uint(bx[ex0 + 2u]);
+            uint by0 = uint(by[y0]), by1 = uint(by[y0 + 1u]), by2 = uint(by[y0 + 2u]);
+            texture2d<half, access::sample> src = rightEye ? eyeR : eyeL;
+            half3 c00 = eval_bin_pixel(src, bx0, bx1, by0, by1, 0u);
+            half3 c10 = eval_bin_pixel(src, bx1, bx2, by0, by1, 0u);
+            half3 c01 = eval_bin_pixel(src, bx0, bx1, by1, by2, 0u);
+            half3 c11 = eval_bin_pixel(src, bx1, bx2, by1, by2, 0u);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
+        }
+        kernel void sbs_bin_fov_nv12(texture2d<half, access::sample> sbs [[texture(0)]],
+                                     texture2d<half, access::write> dstY [[texture(1)]],
+                                     texture2d<half, access::write> dstUV [[texture(2)]],
+                                     device const ushort *bxL [[buffer(0)]],
+                                     device const ushort *bxR [[buffer(1)]],
+                                     device const ushort *by [[buffer(2)]],
+                                     constant BinFovArgs &args [[buffer(3)]],
+                                     uint2 gid [[thread_position_in_grid]]) {
+            uint hw = dstUV.get_width(), hh = dstUV.get_height();
+            if (gid.x >= hw || gid.y >= hh) return;
+            uint x0 = gid.x * 2u, y0 = gid.y * 2u;
+            uint eyeW = dstY.get_width() / 2u;
+            bool rightEye = (x0 >= eyeW);
+            uint ex0 = rightEye ? (x0 - eyeW) : x0;
+            uint xOff = rightEye ? args.srcEyeW : 0u;
+            device const ushort *bx = rightEye ? bxR : bxL;
+            uint bx0 = uint(bx[ex0]), bx1 = uint(bx[ex0 + 1u]), bx2 = uint(bx[ex0 + 2u]);
+            uint by0 = uint(by[y0]), by1 = uint(by[y0 + 1u]), by2 = uint(by[y0 + 2u]);
+            half3 c00 = eval_bin_pixel(sbs, bx0, bx1, by0, by1, xOff);
+            half3 c10 = eval_bin_pixel(sbs, bx1, bx2, by0, by1, xOff);
+            half3 c01 = eval_bin_pixel(sbs, bx0, bx1, by1, by2, xOff);
+            half3 c11 = eval_bin_pixel(sbs, bx1, bx2, by1, by2, xOff);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
+        }
+        kernel void eyes_to_nv12(texture2d<half, access::sample> eyeL [[texture(0)]],
+                                 texture2d<half, access::sample> eyeR [[texture(1)]],
+                                 texture2d<half, access::write> dstY [[texture(2)]],
+                                 texture2d<half, access::write> dstUV [[texture(3)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
@@ -199,13 +798,13 @@ final class Foveator {
             uint fullH = dstY.get_height();
             bool rightEye = (x0 >= eyeW);
             uint ex0 = rightEye ? (x0 - eyeW) : x0;
-            float invW = 1.0 / float(eyeW), invH = 1.0 / float(fullH);
+            float invW = 1.0f / float(eyeW), invH = 1.0f / float(fullH);
             constexpr sampler smp(filter::linear, address::clamp_to_edge);
-            float2 u00 = float2((float(ex0) + 0.5) * invW, (float(y0) + 0.5) * invH);
-            float2 u10 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0) + 0.5) * invH);
-            float2 u01 = float2((float(ex0) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
-            float2 u11 = float2((float(ex0 + 1u) + 0.5) * invW, (float(y0 + 1u) + 0.5) * invH);
-            float3 c00, c10, c01, c11;
+            float2 u00 = float2((float(ex0) + 0.5f) * invW, (float(y0) + 0.5f) * invH);
+            float2 u10 = float2((float(ex0 + 1u) + 0.5f) * invW, (float(y0) + 0.5f) * invH);
+            float2 u01 = float2((float(ex0) + 0.5f) * invW, (float(y0 + 1u) + 0.5f) * invH);
+            float2 u11 = float2((float(ex0 + 1u) + 0.5f) * invW, (float(y0 + 1u) + 0.5f) * invH);
+            half3 c00, c10, c01, c11;
             if (rightEye) {
                 c00 = eyeR.sample(smp, u00).rgb; c10 = eyeR.sample(smp, u10).rgb;
                 c01 = eyeR.sample(smp, u01).rgb; c11 = eyeR.sample(smp, u11).rgb;
@@ -213,18 +812,24 @@ final class Foveator {
                 c00 = eyeL.sample(smp, u00).rgb; c10 = eyeL.sample(smp, u10).rgb;
                 c01 = eyeL.sample(smp, u01).rgb; c11 = eyeL.sample(smp, u11).rgb;
             }
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            if (kIsLinear) {
+                c00 = to_srgb3(c00); c10 = to_srgb3(c10); c01 = to_srgb3(c01); c11 = to_srgb3(c11);
+            } else {
+                c00 = clamp(sanitize_half3(c00), 0.0h, 1.0h); c10 = clamp(sanitize_half3(c10), 0.0h, 1.0h);
+                c01 = clamp(sanitize_half3(c01), 0.0h, 1.0h); c11 = clamp(sanitize_half3(c11), 0.0h, 1.0h);
+            }
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         // Zero-blit fast path: sample directly from side-by-side shared game texture into Rec.709 NV12
         // dims = (ew, eh, srcW, srcH)
-        kernel void sbs_to_nv12(texture2d<float, access::sample> sbs [[texture(0)]],
-                                texture2d<float, access::write> dstY [[texture(1)]],
-                                texture2d<float, access::write> dstUV [[texture(2)]],
+        kernel void sbs_to_nv12(texture2d<half, access::sample> sbs [[texture(0)]],
+                                texture2d<half, access::write> dstY [[texture(1)]],
+                                texture2d<half, access::write> dstUV [[texture(2)]],
                                 constant uint4 &dims [[buffer(0)]],
                                 uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
@@ -235,62 +840,68 @@ final class Foveator {
             uint eye = (x0 >= outEyeW) ? 1u : 0u;
             uint ex0 = eye ? (x0 - outEyeW) : x0;
             float ew = float(dims.x), eh = float(dims.y);
-            float invSrcW = 1.0 / float(dims.z), invSrcH = 1.0 / float(dims.w);
+            float invSrcW = 1.0f / float(dims.z), invSrcH = 1.0f / float(dims.w);
             float sx = ew / float(outEyeW), sy = eh / float(outH);
             float baseX = float(eye * dims.x);
             constexpr sampler smp(filter::linear, address::clamp_to_edge);
-            float u0 = (baseX + (float(ex0) + 0.5) * sx) * invSrcW;
-            float u1 = (baseX + (float(ex0 + 1u) + 0.5) * sx) * invSrcW;
-            float v0 = ((float(y0) + 0.5) * sy) * invSrcH;
-            float v1 = ((float(y0 + 1u) + 0.5) * sy) * invSrcH;
-            float3 c00 = sbs.sample(smp, float2(u0, v0)).rgb;
-            float3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
-            float3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
-            float3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            float u0 = (baseX + (float(ex0) + 0.5f) * sx) * invSrcW;
+            float u1 = (baseX + (float(ex0 + 1u) + 0.5f) * sx) * invSrcW;
+            float v0 = ((float(y0) + 0.5f) * sy) * invSrcH;
+            float v1 = ((float(y0 + 1u) + 0.5f) * sy) * invSrcH;
+            half3 c00 = sbs.sample(smp, float2(u0, v0)).rgb;
+            half3 c10 = sbs.sample(smp, float2(u1, v0)).rgb;
+            half3 c01 = sbs.sample(smp, float2(u0, v1)).rgb;
+            half3 c11 = sbs.sample(smp, float2(u1, v1)).rgb;
+            if (kIsLinear) {
+                c00 = to_srgb3(c00); c10 = to_srgb3(c10); c01 = to_srgb3(c01); c11 = to_srgb3(c11);
+            } else {
+                c00 = clamp(sanitize_half3(c00), 0.0h, 1.0h); c10 = clamp(sanitize_half3(c10), 0.0h, 1.0h);
+                c01 = clamp(sanitize_half3(c01), 0.0h, 1.0h); c11 = clamp(sanitize_half3(c11), 0.0h, 1.0h);
+            }
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
-        kernel void bgra_to_nv12(texture2d<float, access::read> src [[texture(0)]],
-                                 texture2d<float, access::write> dstY [[texture(1)]],
-                                 texture2d<float, access::write> dstUV [[texture(2)]],
+        kernel void bgra_to_nv12(texture2d<half, access::read> src [[texture(0)]],
+                                 texture2d<half, access::write> dstY [[texture(1)]],
+                                 texture2d<half, access::write> dstUV [[texture(2)]],
                                  uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
             uint x0 = gid.x * 2u, y0 = gid.y * 2u;
-            float3 c00 = src.read(uint2(x0, y0)).rgb;
-            float3 c10 = src.read(uint2(x0 + 1u, y0)).rgb;
-            float3 c01 = src.read(uint2(x0, y0 + 1u)).rgb;
-            float3 c11 = src.read(uint2(x0 + 1u, y0 + 1u)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            half3 c00 = src.read(uint2(x0, y0)).rgb;
+            half3 c10 = src.read(uint2(x0 + 1u, y0)).rgb;
+            half3 c01 = src.read(uint2(x0, y0 + 1u)).rgb;
+            half3 c11 = src.read(uint2(x0 + 1u, y0 + 1u)).rgb;
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         kernel void ffov_nv12(texture2d<float> src [[texture(0)]],
                               texture2d<float, access::read> lut [[texture(1)]],
-                              texture2d<float, access::write> dstY [[texture(2)]],
-                              texture2d<float, access::write> dstUV [[texture(3)]],
+                              texture2d<half, access::write> dstY [[texture(2)]],
+                              texture2d<half, access::write> dstUV [[texture(3)]],
                               constant float4 &p [[buffer(0)]],
                               uint2 gid [[thread_position_in_grid]]) {
             uint hw = dstUV.get_width(), hh = dstUV.get_height();
             if (gid.x >= hw || gid.y >= hh) return;
             uint x0 = gid.x * 2u, y0 = gid.y * 2u;
-            float3 c00 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0) + 0.5)).rgb;
-            float3 c10 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0) + 0.5)).rgb;
-            float3 c01 = sampleFov(src, lut, p, float2(float(x0) + 0.5, float(y0 + 1u) + 0.5)).rgb;
-            float3 c11 = sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5, float(y0 + 1u) + 0.5)).rgb;
-            dstY.write(float4(rgbToY709(c00), 0, 0, 1), uint2(x0, y0));
-            dstY.write(float4(rgbToY709(c10), 0, 0, 1), uint2(x0 + 1u, y0));
-            dstY.write(float4(rgbToY709(c01), 0, 0, 1), uint2(x0, y0 + 1u));
-            dstY.write(float4(rgbToY709(c11), 0, 0, 1), uint2(x0 + 1u, y0 + 1u));
-            float2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25);
-            dstUV.write(float4(uv.x, uv.y, 0, 1), gid);
+            half3 c00 = half3(sampleFov(src, lut, p, float2(float(x0) + 0.5f, float(y0) + 0.5f)).rgb);
+            half3 c10 = half3(sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5f, float(y0) + 0.5f)).rgb);
+            half3 c01 = half3(sampleFov(src, lut, p, float2(float(x0) + 0.5f, float(y0 + 1u) + 0.5f)).rgb);
+            half3 c11 = half3(sampleFov(src, lut, p, float2(float(x0 + 1u) + 0.5f, float(y0 + 1u) + 0.5f)).rgb);
+            dstY.write(half4(rgbToY709(c00), 0.0h, 0.0h, 1.0h), uint2(x0, y0));
+            dstY.write(half4(rgbToY709(c10), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0));
+            dstY.write(half4(rgbToY709(c01), 0.0h, 0.0h, 1.0h), uint2(x0, y0 + 1u));
+            dstY.write(half4(rgbToY709(c11), 0.0h, 0.0h, 1.0h), uint2(x0 + 1u, y0 + 1u));
+            half2 uv = rgbToUV709((c00 + c10 + c01 + c11) * 0.25h);
+            dstUV.write(half4(uv.x, uv.y, 0.0h, 1.0h), gid);
         }
         """
         do {
@@ -314,10 +925,23 @@ final class Foveator {
             qd.colorAttachments[0].sourceRGBBlendFactor = .one; qd.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             qd.colorAttachments[0].sourceAlphaBlendFactor = .one; qd.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             quadPipe = try d.makeRenderPipelineState(descriptor: qd)
-            eyesNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "eyes_to_nv12")!)
-            sbsNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "sbs_to_nv12")!)
+            func makeLinearPair(_ name: String) throws -> (MTLComputePipelineState, MTLComputePipelineState) {
+                let c0 = MTLFunctionConstantValues()
+                var f = false
+                c0.setConstantValue(&f, type: .bool, index: 0)
+                let p0 = try d.makeComputePipelineState(function: lib.makeFunction(name: name, constantValues: c0))
+                let c1 = MTLFunctionConstantValues()
+                var t = true
+                c1.setConstantValue(&t, type: .bool, index: 0)
+                let p1 = try d.makeComputePipelineState(function: lib.makeFunction(name: name, constantValues: c1))
+                return (p0, p1)
+            }
+            (eyesNv12Pipe, eyesNv12LinearPipe) = try makeLinearPair("eyes_to_nv12")
+            (sbsNv12Pipe, sbsNv12LinearPipe) = try makeLinearPair("sbs_to_nv12")
             bgraNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "bgra_to_nv12")!)
             fovNv12Pipe = try d.makeComputePipelineState(function: lib.makeFunction(name: "ffov_nv12")!)
+            (eyesBinFovNv12Pipe, eyesBinFovNv12LinearPipe) = try makeLinearPair("eyes_bin_fov_nv12")
+            (sbsBinFovNv12Pipe, sbsBinFovNv12LinearPipe) = try makeLinearPair("sbs_bin_fov_nv12")
         } catch { print("ERROR (foveated encoding): \(error)"); return nil }
         let ld = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: 1024, height: 3, mipmapped: false)
         ld.usage = .shaderRead
@@ -337,7 +961,15 @@ final class Foveator {
             v.withUnsafeBytes { l.replace(region: MTLRegionMake2D(0, row, 1024, 1), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: 4096) }
         }
         lut = l
-        sourceMipLevels = 1 + Int(ceil(log2(maxFootprint)))
+        guard let vl = d.makeTexture(descriptor: ld) else { return nil }
+        let vdRow = (0..<1024).map { Float(Self.vdForward(Double($0) / 1023.0)) }
+        vdRow.withUnsafeBytes { raw in
+            for row in 0..<3 {
+                vl.replace(region: MTLRegionMake2D(0, row, 1024, 1), mipmapLevel: 0, withBytes: raw.baseAddress!, bytesPerRow: 4096)
+            }
+        }
+        vdLut = vl
+        sourceMipLevels = max(5, 1 + Int(ceil(log2(maxFootprint))))
         var tc: CVMetalTextureCache?
         CVMetalTextureCacheCreate(nil, nil, d, nil, &tc)
         guard let t = tc else { return nil }
@@ -356,7 +988,8 @@ final class Foveator {
     }
     /// De la imagen completa a la codificada (en el mismo buffer de comandos)
     func warp(_ cb: MTLCommandBuffer, _ s: MTLTexture, into dst: MTLTexture) {
-        if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: s); b.endEncoding() }
+        let vdFov = Foveator.vdFoveationActive
+        if FOVEA.on || vdFov, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: s); b.endEncoding() }
         let rp = MTLRenderPassDescriptor()
         rp.colorAttachments[0].texture = dst
         rp.colorAttachments[0].loadAction = .dontCare
@@ -364,7 +997,7 @@ final class Foveator {
         guard let e = cb.makeRenderCommandEncoder(descriptor: rp) else { return }
         e.setRenderPipelineState(pipe)
         e.setFragmentTexture(s, index: 0)
-        e.setFragmentTexture(lut, index: 1)
+        e.setFragmentTexture(vdFov ? vdLut : lut, index: 1)
         var p = SIMD4<Float>(Float(W / 2), Float(H), Float(s.width / 2), Float(s.height))
         e.setFragmentBytes(&p, length: 16, index: 0)
         e.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -379,6 +1012,85 @@ final class Foveator {
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: w, height: h, mipmapped: false)
         td.usage = usage; td.storageMode = mode
         return dev.makeTexture(descriptor: td)
+    }
+    private struct BinFovArgs {
+        var eyeW: UInt32
+        var eyeH: UInt32
+        var srcEyeW: UInt32
+        var srcEyeH: UInt32
+    }
+    private func buildBinEdges(outDim: Int, srcDim: Int, center: Double) -> [UInt16] {
+        let E = FOVEA.cumulative(center), tot = E.last ?? 1.0, n = E.count - 1
+        var edges = [UInt16](repeating: 0, count: outDim + 1)
+        var j = 0
+        var prev: UInt16 = 0
+        for i in 0...outDim {
+            let e = (Double(i) / Double(max(outDim, 1))) * tot
+            while j < n - 1 && E[j + 1] < e { j += 1 }
+            let a = E[j], b = E[j + 1], k = b > a ? (e - a) / (b - a) : 0.0
+            let t = (Double(j) + k) / Double(n)
+            var px = UInt16(max(0, min(srcDim, Int((t * Double(srcDim)).rounded(.down)))))
+            if i == outDim { px = UInt16(min(srcDim, Int(UInt16.max))) }
+            if px < prev { px = prev }
+            edges[i] = px
+            prev = px
+        }
+        return edges
+    }
+    private func buildVDBinEdges(outDim: Int, srcDim: Int) -> [UInt16] {
+        var edges = [UInt16](repeating: 0, count: outDim + 1)
+        var prev: UInt16 = 0
+        let maxInterior = UInt16(max(srcDim - 1, 0))
+        for i in 0...outDim {
+            if i == outDim {
+                edges[i] = UInt16(min(max(srcDim, 0), Int(UInt16.max)))
+            } else {
+                let t = Self.vdForward(Double(i) / Double(max(outDim, 1)))
+                var px = UInt16(min(max(0, Int((t * Double(srcDim)).rounded(.down))), Int(maxInterior)))
+                if px < prev { px = prev }
+                edges[i] = px
+                prev = px
+            }
+        }
+        return edges
+    }
+    private func ensureBinTables(srcEyeW: Int, srcEyeH: Int, outEyeW: Int, outH: Int) -> (MTLBuffer, MTLBuffer, MTLBuffer)? {
+        let key = SIMD4<Int>(srcEyeW, srcEyeH, outEyeW, outH)
+        let isVD = Foveator.vdFoveationActive
+        if binKey == key && binIsVD == isVD, let l = bxLBuf, let r = bxRBuf, let y = byBuf {
+            return (l, r, y)
+        }
+        let bL = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[0])
+        let bR = isVD ? buildVDBinEdges(outDim: outEyeW, srcDim: srcEyeW) : buildBinEdges(outDim: outEyeW, srcDim: srcEyeW, center: FOVEA.cx[1])
+        let bY = isVD ? buildVDBinEdges(outDim: outH, srcDim: srcEyeH) : buildBinEdges(outDim: outH, srcDim: srcEyeH, center: FOVEA.cy)
+        guard let bufL = dev.makeBuffer(bytes: bL, length: bL.count * MemoryLayout<UInt16>.stride, options: .storageModeShared),
+              let bufR = dev.makeBuffer(bytes: bR, length: bR.count * MemoryLayout<UInt16>.stride, options: .storageModeShared),
+              let bufY = dev.makeBuffer(bytes: bY, length: bY.count * MemoryLayout<UInt16>.stride, options: .storageModeShared) else {
+            return nil
+        }
+        binKey = key
+        binIsVD = isVD
+        bxLBuf = bufL; bxRBuf = bufR; byBuf = bufY
+        return (bufL, bufR, bufY)
+    }
+    private func cachedNonSrgbView(for src: MTLTexture, targetFormat: MTLPixelFormat) -> MTLTexture? {
+        if src.pixelFormat == targetFormat { return src }
+        let key = ObjectIdentifier(src)
+        texCacheLock.lock()
+        if let hit = nonSrgbViews[key], hit.parent === src, hit.pixelFormat == targetFormat {
+            texCacheLock.unlock()
+            return hit
+        }
+        texCacheLock.unlock()
+        guard let view = src.makeTextureView(pixelFormat: targetFormat) else { return nil }
+        texCacheLock.lock()
+        if nonSrgbViews.count >= 16 { nonSrgbViews.removeAll(keepingCapacity: true) }
+        nonSrgbViews[key] = view
+        texCacheLock.unlock()
+        return view
+    }
+    private func isLinearPixelFormat(_ fmt: MTLPixelFormat) -> Bool {
+        fmt == .rgba16Float || fmt == .rgba32Float || fmt == .bgra8Unorm_srgb || fmt == .rgba8Unorm_srgb
     }
     private func scaler(_ iw: Int, _ ih: Int, _ ow: Int, _ oh: Int, _ fmt: MTLPixelFormat) -> MTLFXSpatialScaler? {
         let k = "\(iw)x\(ih)>\(ow)x\(oh)/\(fmt.rawValue)"
@@ -463,50 +1175,54 @@ final class Foveator {
     /// skipMacUpscale: when true (Headset SGSR upscale enabled), skip MetalFX and encode directly at rendered size.
     @discardableResult
     func warpTexture(_ src: MTLTexture, ew: Int, eh: Int, rects: [SIMD4<Float>], into pb: CVPixelBuffer, quads: [GameQuad] = [],
-                     skipMacUpscale: Bool = false, onSourceRead: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil) -> Bool {
+                     skipMacUpscale: Bool = false, waitEvent: MTLSharedEvent? = nil, waitValue: UInt64 = 0,
+                     onSourceRead: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil) -> Bool {
         // (se lee como colores sin convertir, igual que los píxeles por memoria)
         let view: MTLPixelFormat = src.pixelFormat == .rgba8Unorm_srgb ? .rgba8Unorm : src.pixelFormat == .bgra8Unorm_srgb ? .bgra8Unorm : src.pixelFormat
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
-        let needsMetalFX = !skipMacUpscale && (outW / 2 > ew + 8 || outH > eh + 8)
-        // Zero-blit single-pass fast path: sample directly from the shared NEPTUNE_DMTX texture into NV12
-        // without copying into intermediate eyeIn[0..1] textures or launching a second cbFill command buffer.
-        if isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
-            && src.usage.contains(.shaderRead) && (src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
-            let srcSample: MTLTexture? = (src.pixelFormat == view) ? src : src.makeTextureView(pixelFormat: view)
-            if let sTex = srcSample {
-                let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-                var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-                let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
-                let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
-                if ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
-                   let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv),
+        let vdFov = Foveator.vdFoveationActive
+        let fovActive = FOVEA.on || vdFov
+        let targetEyeW = FOVEA.on ? EYE : outW / 2
+        let targetH = FOVEA.on ? SH : outH
+        let needsMetalFX = !skipMacUpscale && (targetEyeW > ew + 8 || targetH > eh + 8)
+        // Zero-blit single-pass fast path (both unfoveated SBS and foveated integer bx/by bin table dispatch):
+        // sample directly from the shared game texture into NV12 without intermediate eyeIn blit, source pass, or mipmaps.
+        let useBinFov = fovActive && !VRRecorder.shared.isRecording
+        if isNv12 && (!fovActive || useBinFov) && quads.isEmpty && fullCoverage && !needsMetalFX && (outW % 4 == 0) && (outH % 2 == 0)
+            && src.usage.contains(.shaderRead) && (useBinFov || src.pixelFormat == view || src.usage.contains(.pixelFormatView)) {
+            if useBinFov, let bins = ensureBinTables(srcEyeW: ew, srcEyeH: eh, outEyeW: outW / 2, outH: outH) {
+                let sTex = src
+                if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
                    let cb = queue.makeCommandBuffer() {
-                    var dims = SIMD4<UInt32>(UInt32(ew), UInt32(eh), UInt32(sTex.width), UInt32(sTex.height))
-                    dispatchNv12(cb, pipe: sbsNv12Pipe, w: outW, h: outH) { ce in
+                    let ty = nv12.y, tuv = nv12.uv
+                    if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
+                    var bArgs = BinFovArgs(eyeW: UInt32(outW / 2), eyeH: UInt32(outH),
+                                           srcEyeW: UInt32(ew), srcEyeH: UInt32(eh))
+                    let pipeToUse = isLinearPixelFormat(sTex.pixelFormat) ? sbsBinFovNv12LinearPipe : sbsBinFovNv12Pipe
+                    dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                         ce.setTexture(sTex, index: 0)
                         ce.setTexture(ty, index: 1)
                         ce.setTexture(tuv, index: 2)
-                        ce.setBytes(&dims, length: 16, index: 0)
+                        ce.setBuffer(bins.0, offset: 0, index: 0)
+                        ce.setBuffer(bins.1, offset: 0, index: 1)
+                        ce.setBuffer(bins.2, offset: 0, index: 2)
+                        ce.setBytes(&bArgs, length: MemoryLayout<BinFovArgs>.stride, index: 3)
                     }
-                    let keepRefs: [AnyObject] = [cy, cuv, sTex]
+                    let keepRefs: [AnyObject] = nv12.keep + [sTex]
                     if let onComplete {
                         cb.addCompletedHandler { [weak self] doneCb in
                             withExtendedLifetime(keepRefs) { }
-                            onSourceRead?()
+                            defer { onSourceRead?() }
                             let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime ? (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000 : 0
                             if let self {
-                                self.lastGpuMs = gpuMs
                                 if doneCb.status == .error {
-                                    self.fail("la GPU dio un error: \(doneCb.error.map { "\($0)" } ?? "?")")
+                                    self.recordGpuError(gpuMs: gpuMs, error: doneCb.error)
                                     onComplete(false, gpuMs)
                                     return
                                 }
-                                self.okFrames += 1
-                                if self.okFrames == 1 {
-                                    print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(outW)x\(outH) (NV12 directo desde textura compartida, sin blit)")
-                                }
+                                self.recordSuccess(gpuMs: gpuMs, firstMessage: "[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(outW)x\(outH) (NV12 foveado fp16 directo por bins, sin blit ni mipmaps)")
                             }
                             onComplete(doneCb.status != .error, gpuMs)
                         }
@@ -517,9 +1233,51 @@ final class Foveator {
                     cb.waitUntilCompleted()
                     withExtendedLifetime(keepRefs) { }
                     onSourceRead?()
-                    lastGpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : 0
-                    if cb.status == .error { fail("la GPU dio un error: \(cb.error.map { "\($0)" } ?? "?")"); return false }
-                    okFrames += 1
+                    let gpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : 0
+                    if cb.status == .error { recordGpuError(gpuMs: gpuMs, error: cb.error); return false }
+                    recordSuccess(gpuMs: gpuMs, firstMessage: nil)
+                    return true
+                }
+            }
+            if !useBinFov, let sTex = cachedNonSrgbView(for: src, targetFormat: view) {
+                if let nv12 = nv12Textures(for: pb, outW: outW, outH: outH),
+                   let cb = queue.makeCommandBuffer() {
+                    let ty = nv12.y, tuv = nv12.uv
+                    if let waitEvent, waitValue > 0 { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
+                    var dims = SIMD4<UInt32>(UInt32(ew), UInt32(eh), UInt32(sTex.width), UInt32(sTex.height))
+                    let pipeToUse = isLinearPixelFormat(sTex.pixelFormat) ? sbsNv12LinearPipe : sbsNv12Pipe
+                    dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
+                        ce.setTexture(sTex, index: 0)
+                        ce.setTexture(ty, index: 1)
+                        ce.setTexture(tuv, index: 2)
+                        ce.setBytes(&dims, length: 16, index: 0)
+                    }
+                    let keepRefs: [AnyObject] = nv12.keep + [sTex]
+                    if let onComplete {
+                        cb.addCompletedHandler { [weak self] doneCb in
+                            withExtendedLifetime(keepRefs) { }
+                            defer { onSourceRead?() }
+                            let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime ? (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000 : 0
+                            if let self {
+                                if doneCb.status == .error {
+                                    self.recordGpuError(gpuMs: gpuMs, error: doneCb.error)
+                                    onComplete(false, gpuMs)
+                                    return
+                                }
+                                self.recordSuccess(gpuMs: gpuMs, firstMessage: "[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(outW)x\(outH) (NV12 directo desde textura compartida, sin blit)")
+                            }
+                            onComplete(doneCb.status != .error, gpuMs)
+                        }
+                        cb.commit()
+                        return true
+                    }
+                    cb.commit()
+                    cb.waitUntilCompleted()
+                    withExtendedLifetime(keepRefs) { }
+                    onSourceRead?()
+                    let gpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - cb.gpuStartTime) * 1000 : 0
+                    if cb.status == .error { recordGpuError(gpuMs: gpuMs, error: cb.error); return false }
+                    recordSuccess(gpuMs: gpuMs, firstMessage: nil)
                     return true
                 }
             }
@@ -538,13 +1296,82 @@ final class Foveator {
             linearEyeViews($0, offset: src.bufferOffset, pitch: src.bufferBytesPerRow, format: src.pixelFormat, ew: ew, eh: eh)
         } : nil
         return warpCore(ew: ew, eh: eh, store: src.pixelFormat, view: view, inMode: .private, rects: rects, into: pb, quads: qt,
-                        skipMacUpscale: skipMacUpscale, onFilled: onSourceRead, onComplete: onComplete, linearEyes: eyes) { cb, e, inT in
+                        skipMacUpscale: skipMacUpscale, waitEvent: waitEvent, waitValue: waitValue,
+                        onFilled: onSourceRead, onComplete: onComplete, linearEyes: eyes) { cb, e, inT in
             guard let b = cb.makeBlitCommandEncoder() else { return }
             b.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: e * ew, y: 0, z: 0), sourceSize: MTLSize(width: ew, height: eh, depth: 1),
                    to: inT, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
             b.endEncoding()
         }
     }
+    func resetPixelBufferTextureCache() {
+        texCacheLock.lock()
+        nv12TexCache.removeAll(keepingCapacity: true)
+        bgraTexCache.removeAll(keepingCapacity: true)
+        nonSrgbViews.removeAll(keepingCapacity: true)
+        texCacheLock.unlock()
+    }
+
+    private func nv12Textures(for pb: CVPixelBuffer, outW: Int, outH: Int) -> (y: MTLTexture, uv: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            texCacheLock.lock()
+            if let hit = nv12TexCache[sid], hit.w == outW, hit.h == outH {
+                texCacheLock.unlock()
+                return (hit.y, hit.uv, [pb, hit.y, hit.uv])
+            }
+            texCacheLock.unlock()
+            let dy = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: outW, height: outH, mipmapped: false)
+            dy.storageMode = .shared
+            dy.usage = [.shaderWrite]
+            let duv = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: outW / 2, height: outH / 2, mipmapped: false)
+            duv.storageMode = .shared
+            duv.usage = [.shaderWrite]
+            if let ty = dev.makeTexture(descriptor: dy, iosurface: surf, plane: 0),
+               let tuv = dev.makeTexture(descriptor: duv, iosurface: surf, plane: 1) {
+                texCacheLock.lock()
+                if nv12TexCache.count >= 16 { nv12TexCache.removeAll(keepingCapacity: true) }
+                nv12TexCache[sid] = (outW, outH, ty, tuv)
+                texCacheLock.unlock()
+                return (ty, tuv, [pb, ty, tuv])
+            }
+        }
+        var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
+        let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, Self.nv12WriteAttrs, .r8Unorm, outW, outH, 0, &cvtY)
+        let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, Self.nv12WriteAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
+        guard ry == kCVReturnSuccess, ruv == kCVReturnSuccess, let cy = cvtY, let cuv = cvtUV,
+              let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
+            return nil
+        }
+        return (ty, tuv, [cy, cuv])
+    }
+
+    private func bgraTexture(for pb: CVPixelBuffer, outW: Int, outH: Int) -> (tex: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            texCacheLock.lock()
+            if let hit = bgraTexCache[sid], hit.w == outW, hit.h == outH {
+                texCacheLock.unlock()
+                return (hit.tex, [pb, hit.tex])
+            }
+            texCacheLock.unlock()
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: outW, height: outH, mipmapped: false)
+            td.storageMode = .shared
+            td.usage = [.renderTarget, .shaderWrite, .shaderRead]
+            if let tex = dev.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                texCacheLock.lock()
+                if bgraTexCache.count >= 16 { bgraTexCache.removeAll(keepingCapacity: true) }
+                bgraTexCache[sid] = (outW, outH, tex)
+                texCacheLock.unlock()
+                return (tex, [pb, tex])
+            }
+        }
+        var cvt: CVMetalTexture?
+        let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, outW, outH, 0, &cvt)
+        guard cr == kCVReturnSuccess, let c = cvt, let dst = CVMetalTextureGetTexture(c) else { return nil }
+        return (dst, [c])
+    }
+
     private var eyeView: [MTLTexture?] = [nil, nil]
     /// store: formato de la imagen de cada ojo · view: cómo se lee (sin pasar de sRGB a lineal) · fill: la llena (en cb)
     /// inMode: memoria de la imagen de cada ojo (compartida si la llena la CPU; privada si la llena la GPU)
@@ -558,44 +1385,45 @@ final class Foveator {
         ce.endEncoding()
     }
     private func warpCore(ew: Int, eh: Int, store: MTLPixelFormat, view: MTLPixelFormat, inMode: MTLStorageMode, rects: [SIMD4<Float>], into pb: CVPixelBuffer,
-                          quads: [(MTLTexture, GameQuad)] = [], skipMacUpscale: Bool = false, onFilled: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil,
+                          quads: [(MTLTexture, GameQuad)] = [], skipMacUpscale: Bool = false, waitEvent: MTLSharedEvent? = nil, waitValue: UInt64 = 0,
+                          onFilled: (() -> Void)? = nil, onComplete: ((Bool, Double) -> Void)? = nil,
                           linearEyes: [MTLTexture]? = nil, fill: (MTLCommandBuffer, Int, MTLTexture) -> Void) -> Bool {
         let fmt = view
         let outW = CVPixelBufferGetWidth(pb), outH = CVPixelBufferGetHeight(pb)
         let isNv12 = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let fullCoverage = rects.count >= 2 && rects[0].z > 0.999 && rects[0].w > 0.999 && rects[1].z > 0.999 && rects[1].w > 0.999
-        let directEyesNv12 = isNv12 && !FOVEA.on && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
-        let directToDst = !isNv12 && !FOVEA.on && outW == SW && outH == SH
-        let fullTex: MTLTexture? = (directToDst || directEyesNv12) ? nil : source(SW, SH, .bgra8Unorm)
-        if !(directToDst || directEyesNv12) && fullTex == nil { fail("no se pudo crear la imagen completa"); return false }
+        let vdFov = Foveator.vdFoveationActive
+        let fovActive = FOVEA.on || vdFov
+        let canDirectBinFov = isNv12 && fovActive && quads.isEmpty && fullCoverage && !VRRecorder.shared.isRecording && (outW % 4 == 0) && (outH % 2 == 0)
+        let directEyesNv12 = isNv12 && !fovActive && quads.isEmpty && fullCoverage && (outW % 4 == 0) && (outH % 2 == 0)
+        let directToDst = !isNv12 && !fovActive && outW == SW && outH == SH
 
         var keepRefs: [AnyObject] = []
         var dstBgra: MTLTexture? = nil
         var dstY: MTLTexture? = nil
         var dstUV: MTLTexture? = nil
         if isNv12 {
-            let writeAttrs = [kCVMetalTextureUsage as String: MTLTextureUsage.shaderWrite.rawValue] as CFDictionary
-            var cvtY: CVMetalTexture?, cvtUV: CVMetalTexture?
-            let ry = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .r8Unorm, outW, outH, 0, &cvtY)
-            let ruv = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, writeAttrs, .rg8Unorm, outW / 2, outH / 2, 1, &cvtUV)
-            guard let cy = cvtY, let cuv = cvtUV,
-                  let ty = CVMetalTextureGetTexture(cy), let tuv = CVMetalTextureGetTexture(cuv) else {
-                fail("la imagen NV12 a codificar no se pudo usar en la GPU (\(ry)/\(ruv))"); return false
+            guard let nv12 = nv12Textures(for: pb, outW: outW, outH: outH) else {
+                fail("la imagen NV12 a codificar no se pudo usar en la GPU"); return false
             }
-            dstY = ty; dstUV = tuv
-            keepRefs = [cy, cuv]
+            dstY = nv12.y; dstUV = nv12.uv
+            keepRefs = nv12.keep
         } else {
-            var cvt: CVMetalTexture?
-            let cr = CVMetalTextureCacheCreateTextureFromImage(nil, cache, pb, nil, .bgra8Unorm, outW, outH, 0, &cvt)
-            guard let c = cvt, let dst = CVMetalTextureGetTexture(c) else { fail("la imagen a codificar no se pudo usar en la GPU (\(cr))"); return false }
-            dstBgra = dst
-            keepRefs = [c]
+            guard let bgra = bgraTexture(for: pb, outW: outW, outH: outH) else {
+                fail("la imagen a codificar no se pudo usar en la GPU"); return false
+            }
+            dstBgra = bgra.tex
+            keepRefs = bgra.keep
         }
 
         // Blitted inputs can be released after the copy. Direct eye views
         // share the game slot until the scaling command buffer completes.
         guard let cb = queue.makeCommandBuffer(),
               let cbFill = linearEyes == nil ? queue.makeCommandBuffer() : cb else { fail("sin buffer de comandos"); return false }
+        if let waitEvent, waitValue > 0 {
+            cbFill.encodeWaitForEvent(waitEvent, value: waitValue)
+            if cb !== cbFill { cb.encodeWaitForEvent(waitEvent, value: waitValue) }
+        }
         var draw: [(MTLTexture, MTLViewport)] = []
         for e in 0..<2 {
             let r = rects[e]
@@ -621,18 +1449,44 @@ final class Foveator {
                 sc.outputTexture = up
                 sc.inputContentWidth = ew; sc.inputContentHeight = eh
                 sc.encode(commandBuffer: cb)
+                sc.colorTexture = nil
+                sc.outputTexture = nil
                 use = up
                 let msg = "\(ew)x\(eh) → \(tw)x\(th)"
                 if msg != loggedUp { loggedUp = msg; print("[juego] Escala de render: el juego dibuja \(ew)x\(eh) por ojo y MetalFX lo agranda a \(tw)x\(th)") }
             }
             draw.append((use, MTLViewport(originX: Double(e * EYE + tx), originY: Double(ty), width: Double(tw), height: Double(th), znear: 0, zfar: 1)))
         }
+
+        let directBinFovBins = (canDirectBinFov && draw.count == 2 &&
+            draw[0].0.width == draw[1].0.width && draw[0].0.height == draw[1].0.height)
+            ? ensureBinTables(srcEyeW: draw[0].0.width, srcEyeH: draw[0].0.height, outEyeW: outW / 2, outH: outH)
+            : nil
+        let directBinFov = directBinFovBins != nil
+        let fullTex: MTLTexture? = (directToDst || directEyesNv12 || directBinFov) ? nil : source(SW, SH, .bgra8Unorm)
+        if !(directToDst || directEyesNv12 || directBinFov) && fullTex == nil {
+            fail("no se pudo crear la imagen completa")
+            return false
+        }
+
         if let onFilled { cbFill.addCompletedHandler { _ in onFilled() } }
         if linearEyes == nil { cbFill.commit() }
 
-        if directEyesNv12, let ty = dstY, let tuv = dstUV {
+        if directBinFov, let bins = directBinFovBins, let ty = dstY, let tuv = dstUV {
+            let pipeToUse = isLinearPixelFormat(draw[0].0.pixelFormat) ? eyesBinFovNv12LinearPipe : eyesBinFovNv12Pipe
+            dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
+                ce.setTexture(draw[0].0, index: 0)
+                ce.setTexture(draw[1].0, index: 1)
+                ce.setTexture(ty, index: 2)
+                ce.setTexture(tuv, index: 3)
+                ce.setBuffer(bins.0, offset: 0, index: 0)
+                ce.setBuffer(bins.1, offset: 0, index: 1)
+                ce.setBuffer(bins.2, offset: 0, index: 2)
+            }
+        } else if directEyesNv12, let ty = dstY, let tuv = dstUV {
             // Single compute pass: eyeL + eyeR -> Rec.709 video-range NV12 directly (zero intermediate BGRA texture, zero VideoToolbox conversion!)
-            dispatchNv12(cb, pipe: eyesNv12Pipe, w: outW, h: outH) { ce in
+            let pipeToUse = isLinearPixelFormat(draw[0].0.pixelFormat) ? eyesNv12LinearPipe : eyesNv12Pipe
+            dispatchNv12(cb, pipe: pipeToUse, w: outW, h: outH) { ce in
                 ce.setTexture(draw[0].0, index: 0)
                 ce.setTexture(draw[1].0, index: 1)
                 ce.setTexture(ty, index: 2)
@@ -648,8 +1502,10 @@ final class Foveator {
             if let enc = cb.makeRenderCommandEncoder(descriptor: rp) {
                 enc.setRenderPipelineState(copyPipe)
                 for (t, vp) in draw {
+                    var isLin: UInt32 = isLinearPixelFormat(t.pixelFormat) ? 1 : 0
                     enc.setViewport(vp)
                     enc.setFragmentTexture(t, index: 0)
+                    enc.setFragmentBytes(&isLin, length: 4, index: 0)
                     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                 }
                 if !quads.isEmpty {   // los paneles flotantes, proyectados en cada ojo (en su rectángulo)
@@ -673,16 +1529,16 @@ final class Foveator {
                 enc.endEncoding()
             }
             var recDoneFovea: (() -> Void)? = nil
-            if FOVEA.on, let full = fullTex, VRRecorder.shared.isRecording {
+            if fovActive, let full = fullTex, VRRecorder.shared.isRecording {
                 recDoneFovea = VRRecorder.shared.encodeLinearBgra(full, on: cb)
             }
             if isNv12, let full = fullTex, let ty = dstY, let tuv = dstUV {
-                if FOVEA.on || W != SW || H != SH {
-                    if FOVEA.on, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
+                if fovActive || W != SW || H != SH {
+                    if fovActive, let b = cb.makeBlitCommandEncoder() { b.generateMipmaps(for: full); b.endEncoding() }
                     var p = SIMD4<Float>(Float(W / 2), Float(H), Float(full.width / 2), Float(full.height))
                     dispatchNv12(cb, pipe: fovNv12Pipe, w: W, h: H) { ce in
                         ce.setTexture(full, index: 0)
-                        ce.setTexture(lut, index: 1)
+                        ce.setTexture(vdFov ? vdLut : lut, index: 1)
                         ce.setTexture(ty, index: 2)
                         ce.setTexture(tuv, index: 3)
                         ce.setBytes(&p, length: 16, index: 0)
@@ -713,16 +1569,12 @@ final class Foveator {
                 let gpuMs = doneCb.gpuEndTime > doneCb.gpuStartTime
                     ? (doneCb.gpuEndTime - (start > 0 ? min(start, doneCb.gpuStartTime) : doneCb.gpuStartTime)) * 1000 : 0
                 if let self {
-                    self.lastGpuMs = gpuMs
                     if doneCb.status == .error {
-                        self.fail("la GPU dio un error: \(doneCb.error.map { "\($0)" } ?? "?")")
+                        self.recordGpuError(gpuMs: gpuMs, error: doneCb.error)
                         onComplete(false, gpuMs)
                         return
                     }
-                    self.okFrames += 1
-                    if self.okFrames == 1 {
-                        print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)")
-                    }
+                    self.recordSuccess(gpuMs: gpuMs, firstMessage: "[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)")
                 }
                 onComplete(doneCb.status != .error, gpuMs)
             }
@@ -732,20 +1584,375 @@ final class Foveator {
         cb.commit()
         cb.waitUntilCompleted()
         withExtendedLifetime(keepRefs) { }
-        lastGpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - min(cb.gpuStartTime, cbFill.gpuStartTime > 0 ? cbFill.gpuStartTime : cb.gpuStartTime)) * 1000 : 0
-        if cb.status == .error { fail("la GPU dio un error: \(cb.error.map { "\($0)" } ?? "?")"); return false }
-        okFrames += 1
-        if okFrames == 1 { print("[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)") }
+        let gpuMs = cb.gpuEndTime > cb.gpuStartTime ? (cb.gpuEndTime - min(cb.gpuStartTime, cbFill.gpuStartTime > 0 ? cbFill.gpuStartTime : cb.gpuStartTime)) * 1000 : 0
+        if cb.status == .error { recordGpuError(gpuMs: gpuMs, error: cb.error); return false }
+        recordSuccess(gpuMs: gpuMs, firstMessage: "[juego] Imagen del juego en la GPU: \(ew)x\(eh) por ojo → \(W)x\(H) para el visor\(pathDesc)")
         return true
     }
+    private let statsLock = NSLock()
     private var okFrames = 0, failCount = 0, lastFail = ""
+    private var _lastGpuMs = 0.0
     /// Lo que la GPU tardó en armar el último cuadro (ms)
-    private(set) var lastGpuMs = 0.0
+    var lastGpuMs: Double {
+        statsLock.lock(); defer { statsLock.unlock() }
+        return _lastGpuMs
+    }
+    private func recordSuccess(gpuMs: Double, firstMessage: @autoclosure () -> String? = nil) {
+        var msg: String? = nil
+        statsLock.lock()
+        _lastGpuMs = gpuMs
+        okFrames += 1
+        if okFrames == 1 { msg = firstMessage() }
+        statsLock.unlock()
+        if let msg { print(msg) }
+    }
+    private func recordGpuError(gpuMs: Double, error: Error?) {
+        statsLock.lock()
+        _lastGpuMs = gpuMs
+        statsLock.unlock()
+        fail("la GPU dio un error: \(error.map { "\($0)" } ?? "?")")
+    }
     private func fail(_ why: String) {
+        var countToPrint: Int? = nil
+        statsLock.lock()
         failCount += 1
-        if why != lastFail || failCount % 300 == 1 { lastFail = why; print("[juego] ERROR armando la imagen del juego: \(why) (\(failCount) veces)") }
+        if why != lastFail || failCount % 300 == 1 {
+            lastFail = why
+            countToPrint = failCount
+        }
+        statsLock.unlock()
+        if let countToPrint { print("[juego] ERROR armando la imagen del juego: \(why) (\(countToPrint) veces)") }
     }
 }
+
+/// Opt-in per-eye Mac-side MTLFXFrameInterpolator VR FrameGen (`VR_METALFX_FRAMEGEN=0|1`,
+/// `VRFrameGenMode.macOpticalFlow = 3`, default OFF). Uses two isolated per-eye `ew x eh`
+/// `.private` interpolators with 2-frame history and auto-bypasses when GPU budget or native
+/// game FPS is already near refresh rate (overridable with `OBELISK_VR_HOST_FG_FORCE=1`).
+final class HostFrameGen: @unchecked Sendable {
+    static let shared: HostFrameGen? = Foveator.shared.flatMap { HostFrameGen(device: $0.dev, queue: $0.queue) }
+
+    private let dev: MTLDevice
+    private let queue: MTLCommandQueue
+    private let lock = NSLock()
+    private var enabled: Bool
+    private var curW = 0
+    private var curH = 0
+    private var curFmt: MTLPixelFormat = .invalid
+    private var interps: [MTLFXFrameInterpolator?] = [nil, nil]
+    private var hist0: [MTLTexture?] = [nil, nil]
+    private var hist1: [MTLTexture?] = [nil, nil]
+    private var outEye: [MTLTexture?] = [nil, nil]
+    private var sbsOut: MTLTexture? = nil
+    private var curIdx = 0
+    private static let disengageStreakRequired = 12
+    private static let engageStreakRequired = 8
+    private static let bypassCooldownNs: UInt64 = 2_000_000_000
+    private static let bypassGpuRatio = 0.72
+    private static let resumeGpuRatio = 0.58
+    private static let bypassFpsRatio = 0.92
+    private static let resumeFpsRatio = 0.84
+
+    var onModeChange: ((Int) -> Void)?
+    private var hasHistory = false
+    private var needResetHistory = true
+    private var prevPoseId: UInt32 = 0
+    private var lastFrameNs: UInt64 = 0
+    private var lastInterpGpuMs: Double = 0
+    private var lastToggleRev = 0
+    private var inBypass = false
+    private var overBudgetStreak = 0
+    private var underBudgetStreak = 0
+    private var bypassUntilNs: UInt64 = 0
+    private var loggedBypass = false
+    private var loggedActive = false
+
+    private let toggleCache = WatchedFileCache<(mode: Int, rev: Int)>(
+        path: "framegen-toggle.txt", initial: (-1, 0)
+    ) { txt, _ in
+        guard let txt else { return (-1, 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            return (max(0, min(3, mode)), rev)
+        }
+        return (-1, 0)
+    }
+
+    init?(device: MTLDevice, queue: MTLCommandQueue) {
+        guard MTLFXFrameInterpolatorDescriptor.supportsDevice(device) else { return nil }
+        self.dev = device
+        self.queue = queue
+        self.enabled = env["VR_METALFX_FRAMEGEN"] == "1"
+        self.lastToggleRev = toggleCache.get().rev
+    }
+
+    var isEnabled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return enabled
+    }
+
+    func setEnabled(_ on: Bool) {
+        lock.lock()
+        let changed = (enabled != on)
+        enabled = on
+        if !on && changed {
+            releaseResourcesLocked()
+            loggedActive = false
+            loggedBypass = false
+        }
+        lock.unlock()
+        if changed {
+            print("[juego] Mac Optical Flow FrameGen: \(on ? "activado" : "apagado")")
+        }
+    }
+
+    func pollConfig() -> Int? {
+        let entry = toggleCache.get()
+        guard entry.rev > 0 else { return nil }
+        lock.lock()
+        let changed = entry.rev != lastToggleRev
+        let callback = changed ? onModeChange : nil
+        if changed { lastToggleRev = entry.rev }
+        lock.unlock()
+        if changed {
+            setEnabled(entry.mode == 3)
+            callback?(entry.mode)
+            return entry.mode
+        }
+        return nil
+    }
+
+    func resetHistory() {
+        lock.lock()
+        hasHistory = false
+        needResetHistory = true
+        prevPoseId = 0
+        lastFrameNs = 0
+        lock.unlock()
+    }
+
+    private func releaseResourcesLocked() {
+        interps = [nil, nil]
+        hist0 = [nil, nil]
+        hist1 = [nil, nil]
+        outEye = [nil, nil]
+        sbsOut = nil
+        curW = 0; curH = 0; curFmt = .invalid
+        curIdx = 0
+        hasHistory = false
+        needResetHistory = true
+        prevPoseId = 0
+        lastFrameNs = 0
+        lastInterpGpuMs = 0
+        inBypass = false
+        overBudgetStreak = 0
+        underBudgetStreak = 0
+        bypassUntilNs = 0
+    }
+
+    private func ensureResourcesLocked(ew: Int, eh: Int, fmt: MTLPixelFormat) -> Bool {
+        if curW == ew && curH == eh && curFmt == fmt,
+           interps[0] != nil, interps[1] != nil, sbsOut != nil {
+            return true
+        }
+        releaseResourcesLocked()
+        let d = MTLFXFrameInterpolatorDescriptor()
+        d.colorTextureFormat = fmt
+        d.outputTextureFormat = fmt
+        d.depthTextureFormat = .invalid
+        d.motionTextureFormat = .invalid
+        d.uiTextureFormat = .invalid
+        d.inputWidth = ew
+        d.inputHeight = eh
+        d.outputWidth = ew
+        d.outputHeight = eh
+        guard let iL = d.makeFrameInterpolator(device: dev),
+              let iR = d.makeFrameInterpolator(device: dev) else {
+            return false
+        }
+        let colorUsage = iL.colorTextureUsage.union([.shaderRead, .shaderWrite, .renderTarget])
+        let outUsage = iL.outputTextureUsage.union([.shaderRead, .shaderWrite, .renderTarget])
+        func makeEye(_ usage: MTLTextureUsage) -> MTLTexture? {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: ew, height: eh, mipmapped: false)
+            td.storageMode = .private
+            td.usage = usage
+            return dev.makeTexture(descriptor: td)
+        }
+        let sbsDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: fmt, width: ew * 2, height: eh, mipmapped: false)
+        sbsDesc.storageMode = .private
+        sbsDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        guard let h0L = makeEye(colorUsage), let h0R = makeEye(colorUsage),
+              let h1L = makeEye(colorUsage), let h1R = makeEye(colorUsage),
+              let oL = makeEye(outUsage), let oR = makeEye(outUsage),
+              let sbs = dev.makeTexture(descriptor: sbsDesc) else {
+            return false
+        }
+        interps = [iL, iR]
+        hist0 = [h0L, h0R]
+        hist1 = [h1L, h1R]
+        outEye = [oL, oR]
+        sbsOut = sbs
+        curW = ew; curH = eh; curFmt = fmt
+        return true
+    }
+
+    func prepareAndInterpolate(src: MTLTexture, ew: Int, eh: Int, poseId: UInt32,
+                               waitEvent: MTLSharedEvent?, waitValue: UInt64,
+                               onSourceRead: (() -> Void)? = nil) -> (texture: MTLTexture, poseId: UInt32)? {
+        var committed = false
+        defer { if !committed { onSourceRead?() } }
+        lock.lock(); defer { lock.unlock() }
+        guard enabled, ew >= 64, eh >= 64, src.width >= ew * 2, src.height >= eh else { return nil }
+        let viewFmt: MTLPixelFormat
+        switch src.pixelFormat {
+        case .rgba8Unorm, .rgba8Unorm_srgb: viewFmt = .rgba8Unorm
+        case .bgra8Unorm, .bgra8Unorm_srgb: viewFmt = .bgra8Unorm
+        default: return nil
+        }
+
+        let now = DispatchTime.now().uptimeNanoseconds
+        let periodNs = 1_000_000_000.0 / Double(max(FPS, 30))
+        let warpNs = Double(AdaptiveRelease.shared.hostWarpNs)
+        let hostWarpNs = warpNs > 0 ? warpNs : ((Foveator.shared?.lastGpuMs ?? 0) * 1_000_000.0)
+        let hostGpuNs = hostWarpNs + lastInterpGpuMs * 1_000_000.0
+        let gameFps = Perf.shared.currentGameFps
+        let realPeriodNs = gameFps > 5.0 ? max(periodNs, 1_000_000_000.0 / gameFps) : periodNs
+        if !METALFX_FRAMEGEN_FORCE {
+            let isOverBudget = hostGpuNs > Self.bypassGpuRatio * realPeriodNs || gameFps >= Self.bypassFpsRatio * Double(FPS)
+            let isComfortablyUnder = hostGpuNs <= Self.resumeGpuRatio * realPeriodNs && gameFps < Self.resumeFpsRatio * Double(FPS)
+            if !inBypass {
+                if isOverBudget {
+                    overBudgetStreak += 1
+                    underBudgetStreak = 0
+                } else {
+                    overBudgetStreak = 0
+                }
+                if overBudgetStreak >= Self.disengageStreakRequired {
+                    inBypass = true
+                    bypassUntilNs = now + Self.bypassCooldownNs
+                    overBudgetStreak = 0
+                    underBudgetStreak = 0
+                    hasHistory = false
+                    needResetHistory = true
+                    prevPoseId = 0
+                    lastFrameNs = now
+                    if !loggedBypass {
+                        loggedBypass = true
+                        loggedActive = false
+                        print("[juego] Mac Optical Flow FrameGen en bypass automático (hostGpuMs=\(String(format: "%.2f", hostGpuNs / 1e6)), gameFps=\(Int(gameFps.rounded()))/\(FPS))")
+                    }
+                    return nil
+                }
+            } else {
+                if isComfortablyUnder {
+                    underBudgetStreak += 1
+                    overBudgetStreak = 0
+                } else {
+                    underBudgetStreak = 0
+                }
+                if now >= bypassUntilNs && underBudgetStreak >= Self.engageStreakRequired {
+                    inBypass = false
+                    underBudgetStreak = 0
+                    overBudgetStreak = 0
+                    hasHistory = false
+                    needResetHistory = true
+                    prevPoseId = 0
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        guard ensureResourcesLocked(ew: ew, eh: eh, fmt: viewFmt),
+              let iL = interps[0], let iR = interps[1],
+              let sbs = sbsOut else { return nil }
+        let curr = curIdx == 0 ? hist0 : hist1
+        let prev = curIdx == 0 ? hist1 : hist0
+        guard let cL = curr[0], let cR = curr[1],
+              let pL = prev[0], let pR = prev[1],
+              let oL = outEye[0], let oR = outEye[1],
+              let cb = queue.makeCommandBuffer() else { return nil }
+
+        if let waitEvent, waitValue > 0 {
+            cb.encodeWaitForEvent(waitEvent, value: waitValue)
+        }
+        guard let blitIn = cb.makeBlitCommandEncoder() else { return nil }
+        let eyeSize = MTLSize(width: ew, height: eh, depth: 1)
+        blitIn.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                    to: cL, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitIn.copy(from: src, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: ew, y: 0, z: 0), sourceSize: eyeSize,
+                    to: cR, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitIn.endEncoding()
+
+        if !hasHistory {
+            cb.addCompletedHandler { _ in onSourceRead?() }
+            cb.commit()
+            committed = true
+            hasHistory = true
+            needResetHistory = true
+            prevPoseId = poseId
+            curIdx = 1 - curIdx
+            lastFrameNs = now
+            return nil
+        }
+
+        let rawDt = (lastFrameNs > 0 && now > lastFrameNs) ? Double(now - lastFrameNs) / 1e9 : (1.0 / Double(max(FPS, 30)))
+        let dtSec = Float(min(0.1, max(1.0 / 240.0, rawDt)))
+        let aspect = Float(ew) / Float(max(eh, 1))
+        let pairs: [(MTLFXFrameInterpolator, MTLTexture, MTLTexture, MTLTexture)] = [
+            (iL, cL, pL, oL),
+            (iR, cR, pR, oR)
+        ]
+        for (interp, curTex, prevTex, outTex) in pairs {
+            interp.colorTexture = curTex
+            interp.prevColorTexture = prevTex
+            interp.outputTexture = outTex
+            interp.deltaTime = dtSec
+            interp.nearPlane = 0.05
+            interp.farPlane = 1000.0
+            interp.fieldOfView = 90.0
+            interp.aspectRatio = aspect
+            interp.shouldResetHistory = needResetHistory
+            interp.encode(commandBuffer: cb)
+            interp.colorTexture = nil
+            interp.prevColorTexture = nil
+            interp.outputTexture = nil
+        }
+
+        guard let blitOut = cb.makeBlitCommandEncoder() else { return nil }
+        blitOut.copy(from: oL, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                     to: sbs, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blitOut.copy(from: oR, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: eyeSize,
+                     to: sbs, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: ew, y: 0, z: 0))
+        blitOut.endEncoding()
+        cb.addCompletedHandler { [weak self] doneCb in
+            defer { onSourceRead?() }
+            if doneCb.status != .error && doneCb.gpuEndTime > doneCb.gpuStartTime {
+                let ms = (doneCb.gpuEndTime - doneCb.gpuStartTime) * 1000.0
+                if let self {
+                    self.lock.lock()
+                    self.lastInterpGpuMs = self.lastInterpGpuMs > 0 ? (self.lastInterpGpuMs * 0.75 + ms * 0.25) : ms
+                    self.lock.unlock()
+                }
+            }
+        }
+        cb.commit()
+        committed = true
+
+        let interpPoseId = prevPoseId
+        prevPoseId = poseId
+        curIdx = 1 - curIdx
+        needResetHistory = false
+        lastFrameNs = now
+        if !loggedActive {
+            loggedActive = true
+            loggedBypass = false
+            print("[juego] Mac Optical Flow FrameGen activo (\(ew)x\(eh) por ojo)")
+        }
+        return (sbs, interpPoseId)
+    }
+}
+
 // The socket can close or renegotiate while a Metal completion still
 // owns a slot. Keep its state word mapped through the final release.
 final class FrameMapping {
@@ -765,6 +1972,7 @@ final class SlotRelease {
         self.state = state
         self.mapping = mapping
     }
+    deinit { fire() }
     func fire() {
         lock.lock(); defer { lock.unlock() }
         if done { return }
@@ -794,9 +2002,379 @@ enum GpuShare {
         return device.makeSharedTexture(handle: handle)
     }
 }
-/// Copia directa para el motor Linux (voile-lkd / Neptune): recibe descriptores 'DMTX' v2 + fd shm vía SCM_RIGHTS
-/// desde virgl_render_server y crea una MTLTexture lineal sin copias sobre la misma memoria unificada de Apple Silicon.
+/// Port of vrhost::AdaptiveRelease (--frames-in-flight auto): schedules slot release for GPU-bound games
+/// and applies encode-headroom backoff when frames are superseded faster than the encoder drains them.
+final class AdaptiveRelease: @unchecked Sendable {
+    static let shared = AdaptiveRelease()
+    static let window = 9
+    static let minSamples = 3
+    static let baseMarginNs: UInt64 = 2_000_000
+    static let minThrottleNs: UInt64 = 4_000_000
+    static let maxThrottleNs: UInt64 = 16_000_000
+    static let maxHoldNs: UInt64 = 16_000_000
+    static let idleResetNs: UInt64 = 500_000_000
+    static let baseProbeAfter: UInt32 = 8
+    static let maxProbeAfter: UInt32 = 64
+    static let probeConfirmFrames: UInt32 = 3
+    static let supDecay: Double = 0.85
+    static let supTrigger: Double = 1.45
+
+    private struct Rel { var id: UInt64 = 0; var t: UInt64 = 0 }
+    private struct RingWindow {
+        private typealias Storage9 = (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64)
+        private var ring: Storage9 = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+        private var sorted: Storage9 = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+        var n = 0, pos = 0
+
+        @inline(__always)
+        private static func get(_ s: Storage9, _ i: Int) -> UInt64 {
+            withUnsafeBytes(of: s) { $0.load(fromByteOffset: i * 8, as: UInt64.self) }
+        }
+        @inline(__always)
+        private static func set(_ s: inout Storage9, _ i: Int, _ val: UInt64) {
+            withUnsafeMutableBytes(of: &s) { $0.storeBytes(of: val, toByteOffset: i * 8, as: UInt64.self) }
+        }
+
+        mutating func push(_ x: UInt64) {
+            if n < AdaptiveRelease.window {
+                Self.set(&ring, pos, x)
+                pos = (pos + 1) % AdaptiveRelease.window
+                var i = n
+                while i > 0 {
+                    let prev = Self.get(sorted, i - 1)
+                    if prev <= x { break }
+                    Self.set(&sorted, i, prev)
+                    i -= 1
+                }
+                Self.set(&sorted, i, x)
+                n += 1
+            } else {
+                let old = Self.get(ring, pos)
+                Self.set(&ring, pos, x)
+                pos = (pos + 1) % AdaptiveRelease.window
+                if x == old { return }
+                var idx = 0
+                while idx < AdaptiveRelease.window && Self.get(sorted, idx) != old {
+                    idx += 1
+                }
+                if x < old {
+                    while idx > 0 {
+                        let prev = Self.get(sorted, idx - 1)
+                        if prev <= x { break }
+                        Self.set(&sorted, idx, prev)
+                        idx -= 1
+                    }
+                    Self.set(&sorted, idx, x)
+                } else {
+                    while idx + 1 < AdaptiveRelease.window {
+                        let nxt = Self.get(sorted, idx + 1)
+                        if nxt >= x { break }
+                        Self.set(&sorted, idx, nxt)
+                        idx += 1
+                    }
+                    Self.set(&sorted, idx, x)
+                }
+            }
+        }
+        func median() -> UInt64 {
+            guard n > 0 else { return 0 }
+            return Self.get(sorted, n / 2)
+        }
+        func spread() -> UInt64 {
+            guard n >= AdaptiveRelease.minSamples else { return 0 }
+            return Self.get(sorted, (3 * n) / 4) - Self.get(sorted, n / 4)
+        }
+    }
+
+    let enabled: Bool = env["OBELISK_ADAPTIVE_RELEASE"] != "0"
+    private let lock = NSLock()
+    private var rel = [Rel](repeating: Rel(), count: 16)
+    private var cpu = RingWindow()
+    private var gpu = RingWindow()
+    private var hostWarp = RingWindow()
+    private var inPeriod = RingWindow()
+    private var encPeriod = RingWindow()
+    private var encDur = RingWindow()
+    private var lastId: UInt64 = 0, lastRelId: UInt64 = 0
+    private var lastCopied: UInt64 = 0, lastRelT: UInt64 = 0, lastFrameT: UInt64 = 0
+    private var lastSupT: UInt64 = 0, lastBackoffT: UInt64 = 0, lastEncodedT: UInt64 = 0
+    private var lastEncPeriod: UInt64 = 0, lastEncDur: UInt64 = 0
+    private var throttle: UInt64 = 0
+    private var supPressure: Double = 0.0
+    private var cleanStreak: UInt32 = 0, probeClean: UInt32 = 0
+    private var probeAfter: UInt32 = AdaptiveRelease.baseProbeAfter
+    private var probing = false
+    private var hasRel = false, hasFrameT = false, hasSupT = false, hasBackoffT = false, hasEncodedT = false
+
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        resetSessionLocked()
+    }
+
+    private func resetSessionLocked() {
+        rel = [Rel](repeating: Rel(), count: rel.count)
+        cpu = RingWindow()
+        gpu = RingWindow()
+        hostWarp = RingWindow()
+        inPeriod = RingWindow()
+        encPeriod = RingWindow()
+        encDur = RingWindow()
+        lastId = 0; lastRelId = 0
+        lastCopied = 0; lastRelT = 0; lastFrameT = 0
+        lastSupT = 0; lastBackoffT = 0; lastEncodedT = 0
+        lastEncPeriod = 0; lastEncDur = 0
+        hasRel = false; hasFrameT = false; hasSupT = false; hasEncodedT = false
+        resetThrottleLocked()
+    }
+
+    func released(id: UInt64, t: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        if hasRel && id < lastRelId && ((lastRelId - id) > 1000 || (t > lastRelT && (t - lastRelT) >= Self.idleResetNs)) {
+            resetSessionLocked()
+        }
+        rel[Int(id % UInt64(rel.count))] = Rel(id: id, t: t)
+        if !hasRel || id >= lastRelId {
+            lastRelId = id
+            lastRelT = t
+            hasRel = true
+        }
+    }
+
+    func frame(id: UInt64, submit: UInt64, copied: UInt64, hostGpuNs: UInt64 = 0) {
+        lock.lock(); defer { lock.unlock() }
+        guard copied >= submit else { return }
+        if hasFrameT && copied > lastFrameT && (copied - lastFrameT) >= Self.idleResetNs {
+            resetThrottleLocked()
+            lastId = 0
+            lastCopied = 0
+        } else if lastId != 0 && id < lastId && (lastId - id) > 1000 {
+            resetSessionLocked()
+        }
+        if id > lastId {
+            let r = rel[Int(id % UInt64(rel.count))]
+            if r.id == id && submit >= r.t {
+                cpu.push(submit - r.t)
+            }
+            let g = lastCopied != 0 ? (copied >= max(submit, lastCopied) ? copied - max(submit, lastCopied) : 0) : (copied - submit)
+            gpu.push(g)
+            hostWarp.push(hostGpuNs > 0 ? hostGpuNs : (copied - submit))
+            lastId = id
+            lastCopied = copied
+        }
+        arrivedLocked(copied)
+    }
+
+    func arrived(t: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        arrivedLocked(t)
+    }
+
+    private func arrivedLocked(_ t: UInt64) {
+        if hasFrameT && t > lastFrameT {
+            let dt = t - lastFrameT
+            if dt >= Self.idleResetNs {
+                resetThrottleLocked()
+            } else {
+                inPeriod.push(dt)
+            }
+        }
+        lastFrameT = t
+        hasFrameT = true
+        onCleanFrameLocked()
+    }
+
+    func superseded(t: UInt64, count: UInt64 = 1) {
+        guard count > 0 else { return }
+        lock.lock(); defer { lock.unlock() }
+        if throttle == 0 && hasSupT && t > lastSupT && (t - lastSupT) >= Self.idleResetNs {
+            supPressure = 0.0
+        }
+        lastSupT = t
+        hasSupT = true
+        supPressure += Double(min(count, 8))
+        cleanStreak = 0
+
+        if throttle == 0 {
+            if supPressure < Self.supTrigger { return }
+            var base: UInt64 = Self.minThrottleNs
+            if encDur.n > 0 {
+                base = max(encDur.n >= Self.minSamples ? encDur.median() : 0, lastEncDur)
+            } else if encPeriod.n >= Self.minSamples {
+                base = min(Self.maxThrottleNs, max(encPeriod.median(), lastEncPeriod))
+            } else if hostWarp.n >= Self.minSamples {
+                base = hostWarp.median()
+            }
+            let step = max(Self.baseMarginNs, base / 6)
+            throttle = min(Self.maxThrottleNs, max(Self.minThrottleNs, base + step))
+            lastBackoffT = t; hasBackoffT = true
+            probing = false; probeClean = 0; supPressure = 0.5
+            return
+        }
+
+        if probing {
+            let encTarget = encDur.n >= Self.minSamples ? (encDur.median() + 1_000_000) : 0
+            let bump = max(1_500_000, throttle / 5)
+            throttle = min(Self.maxThrottleNs, max(throttle + bump, encTarget))
+            probeAfter = min(probeAfter * 2, Self.maxProbeAfter)
+            probing = false; probeClean = 0
+            lastBackoffT = t; hasBackoffT = true; supPressure = 0.5
+            return
+        }
+
+        let cooled = !hasBackoffT || (t > lastBackoffT && (t - lastBackoffT) >= max(throttle, 10_000_000))
+        if cooled && supPressure >= 1.0 {
+            let inc = max(1_500_000, throttle / 6)
+            var target = throttle + inc
+            if encDur.n > 0 {
+                let e = max(encDur.n >= Self.minSamples ? encDur.median() : 0, lastEncDur)
+                target = max(target, e + Self.baseMarginNs)
+            } else if encPeriod.n >= Self.minSamples {
+                let e = min(Self.maxThrottleNs, max(encPeriod.median(), lastEncPeriod))
+                target = max(target, e + Self.baseMarginNs)
+            } else if hostWarp.n >= Self.minSamples {
+                target = max(target, hostWarp.median() + Self.baseMarginNs)
+            }
+            throttle = min(Self.maxThrottleNs, target)
+            lastBackoffT = t; hasBackoffT = true; supPressure = 0.5
+        }
+    }
+
+    func encoded(t: UInt64, durationNs: UInt64 = 0) {
+        lock.lock(); defer { lock.unlock() }
+        if hasEncodedT && t > lastEncodedT {
+            let dt = t - lastEncodedT
+            if dt < Self.idleResetNs {
+                lastEncPeriod = dt
+                encPeriod.push(dt)
+            }
+        }
+        lastEncodedT = t; hasEncodedT = true
+        if durationNs > 0 && durationNs < Self.idleResetNs {
+            lastEncDur = durationNs
+            encDur.push(durationNs)
+        }
+        if !hasFrameT { onCleanFrameLocked() }
+    }
+
+    func resetThrottle() {
+        lock.lock(); resetThrottleLocked(); lock.unlock()
+    }
+
+    private func resetThrottleLocked() {
+        throttle = 0; supPressure = 0.0; cleanStreak = 0; probeClean = 0
+        probeAfter = Self.baseProbeAfter; probing = false; hasBackoffT = false
+    }
+
+    func releaseTime(issued: UInt64) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return releaseTimeLocked(issued: issued)
+    }
+
+    func recommendedHoldNs(issued: UInt64? = nil, now: UInt64) -> UInt64 {
+        guard enabled else { return 0 }
+        lock.lock(); defer { lock.unlock() }
+        let effIssued = issued ?? lastRelId
+        let target = releaseTimeLocked(issued: effIssued)
+        guard target > now else { return 0 }
+        return min(Self.maxHoldNs, target - now)
+    }
+
+    private func releaseTimeLocked(issued: UInt64) -> UInt64 {
+        var target: UInt64 = 0
+        if gpuBoundLocked() {
+            let c = cpu.median(), g = hostWarp.median()
+            var done = lastCopied
+            if issued > lastId {
+                let span = UInt64(rel.count)
+                let lo = issued >= span ? max(lastId + 1, issued - span + 1) : (lastId + 1)
+                for id in lo...issued {
+                    let r = rel[Int(id % span)]
+                    if r.id != id { continue }
+                    done = max(r.t + c, done) + g
+                }
+            }
+            let sub = c + marginLocked()
+            target = done > sub ? (done - sub) : 0
+        }
+        if throttle > 0 && issued > 0 {
+            let r = rel[Int(issued % UInt64(rel.count))]
+            if r.id == issued {
+                target = max(target, r.t + throttle)
+            } else if hasRel {
+                target = max(target, lastRelT + throttle)
+            }
+        }
+        return target
+    }
+
+    private func gpuBoundLocked() -> Bool {
+        cpu.n >= Self.minSamples && hostWarp.n >= Self.minSamples && lastCopied != 0 &&
+            hostWarp.median() > cpu.median() + marginLocked()
+    }
+    private func marginLocked() -> UInt64 { Self.baseMarginNs + (cpu.spread() + hostWarp.spread()) / 2 }
+
+    var gpuBound: Bool { lock.lock(); defer { lock.unlock() }; return gpuBoundLocked() }
+    var cpuNs: UInt64 { lock.lock(); defer { lock.unlock() }; return cpu.n >= Self.minSamples ? cpu.median() : 0 }
+    var gpuNs: UInt64 { lock.lock(); defer { lock.unlock() }; return gpu.n >= Self.minSamples ? gpu.median() : 0 }
+    var hostWarpNs: UInt64 { lock.lock(); defer { lock.unlock() }; return hostWarp.n >= Self.minSamples ? hostWarp.median() : 0 }
+    var marginNs: UInt64 { lock.lock(); defer { lock.unlock() }; return marginLocked() }
+    var throttleNs: UInt64 { lock.lock(); defer { lock.unlock() }; return throttle }
+    var throttled: Bool { lock.lock(); defer { lock.unlock() }; return throttle > 0 }
+    var probeInterval: UInt32 { lock.lock(); defer { lock.unlock() }; return probeAfter }
+    var encodeNs: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        if encDur.n >= Self.minSamples { return encDur.median() }
+        if encPeriod.n >= Self.minSamples { return encPeriod.median() }
+        return 0
+    }
+    var lastReleasedId: UInt64 { lock.lock(); defer { lock.unlock() }; return lastRelId }
+
+    private func onCleanFrameLocked() {
+        supPressure *= Self.supDecay
+        if supPressure < 1e-4 { supPressure = 0.0 }
+        if throttle == 0 { return }
+        if probing {
+            probeClean += 1
+            if probeClean >= Self.probeConfirmFrames {
+                probing = false; probeClean = 0
+                probeAfter = max(Self.probeConfirmFrames, probeAfter / 2)
+                cleanStreak = probeAfter
+            } else {
+                return
+            }
+        } else if cleanStreak < Self.maxProbeAfter * 4 {
+            cleanStreak += 1
+        }
+        if cleanStreak < probeAfter { return }
+
+        let encTarget = encDur.n >= Self.minSamples ? (encDur.median() + 1_000_000) : 0
+        var next = throttle
+        if encTarget > 0 && throttle > encTarget + 1_000_000 {
+            let step = max(1_500_000, (throttle - encTarget) / 2)
+            next = max(encTarget, throttle > step ? throttle - step : 0)
+            cleanStreak = probeAfter; probing = false; probeClean = 0
+        } else if encTarget > 0 && throttle + 500_000 >= encTarget && cleanStreak < Self.baseProbeAfter * 2 {
+            return
+        } else {
+            let step = encTarget > 0 ? UInt64(1_000_000) : max(1_500_000, throttle / 6)
+            next = throttle > step ? throttle - step : 0
+            if next < Self.minThrottleNs { next = 0 }
+            cleanStreak = 0; probing = next > 0; probeClean = 0
+        }
+        throttle = next
+        if throttle == 0 {
+            probeAfter = Self.baseProbeAfter; probing = false; probeClean = 0; cleanStreak = 0; supPressure = 0.0
+        }
+    }
+}
+
+/// Copia directa para el motor Linux (voile-lkd / Neptune): recibe descriptores 'NVRD' v1 (shm fd) y v2 (IOSurface + MTLSharedEvent Mach ports).
 enum NeptuneShare {
+    struct OpenResult {
+        let texture: MTLTexture
+        let waitEvent: MTLSharedEvent?
+        let waitValue: UInt64
+    }
     private struct Msg {
         var magic: UInt32 = 0
         var version: UInt32 = 0
@@ -809,27 +2387,153 @@ enum NeptuneShare {
         var size: UInt64 = 0
         var offset: UInt64 = 0
     }
+    private struct MsgV2 {
+        var magic: UInt32 = 0
+        var version: UInt32 = 0
+        var token: UInt64 = 0
+        var width: UInt32 = 0
+        var height: UInt32 = 0
+        var dxgiFormat: UInt32 = 0
+        var flags: UInt32 = 0
+        var iosurfaceId: UInt32 = 0
+        var reserved: UInt32 = 0
+        var machToken: UInt64 = 0
+        var initialVal: UInt64 = 0
+        var stride: UInt64 = 0
+        var size: UInt64 = 0
+    }
     private struct Entry {
-        let base: UnsafeMutableRawPointer
+        let base: UnsafeMutableRawPointer?
         let mappedSize: Int
         let delta: Int
         let width: Int
         let height: Int
         let dxgiFormat: UInt32
         let stride: Int
+        let iosurfaceId: UInt32
+        let machToken: UInt64
+        let initialVal: UInt64
+        let flags: UInt32
     }
+    private struct MachStash {
+        var iosurfPort: mach_port_t
+        var eventPort: mach_port_t
+        var flags: UInt32
+    }
+    private typealias BootstrapRegister2Fn = @convention(c) (mach_port_t, UnsafePointer<CChar>, mach_port_t, UInt64) -> kern_return_t
+    private typealias NewSharedEventMachFn = @convention(c) (AnyObject, Selector, mach_port_t) -> UnsafeMutableRawPointer?
+    private typealias SharedTexAllocFn = @convention(c) (AnyClass, Selector) -> UnsafeMutableRawPointer?
+    private typealias SharedTexInitFn = @convention(c) (UnsafeMutableRawPointer, Selector, mach_port_t) -> UnsafeMutableRawPointer?
+
     private static let cond = NSCondition()
     private static var entries: [String: Entry] = [:]
     private static var order: [String] = []
+    private static var machPorts: [UInt64: MachStash] = [:]
+    private static var machPortOrder: [UInt64] = []
+    private static let maxMachPorts = 64
     private static var started = false
     static let socketPath = "/tmp/obelisk-vr-dmtx-\(getuid()).sock"
+    static let machServiceName = "com.obelisk.vr.dmtx.\(getuid())"
 
     static func start() {
         cond.lock()
         if started { cond.unlock(); return }
         started = true
         cond.unlock()
+        Thread.detachNewThread { runMachServer() }
         Thread.detachNewThread { runServer() }
+    }
+
+    private static func deallocSendPort(_ port: mach_port_t) {
+        guard port != mach_port_t(MACH_PORT_NULL), port != ~mach_port_t(0) else { return }
+        var refs: mach_port_urefs_t = 0
+        if mach_port_get_refs(mach_task_self_, port, MACH_PORT_RIGHT_SEND, &refs) == KERN_SUCCESS, refs > 0 {
+            mach_port_deallocate(mach_task_self_, port)
+            return
+        }
+        var deadRefs: mach_port_urefs_t = 0
+        if mach_port_get_refs(mach_task_self_, port, MACH_PORT_RIGHT_DEAD_NAME, &deadRefs) == KERN_SUCCESS, deadRefs > 0 {
+            mach_port_deallocate(mach_task_self_, port)
+        }
+    }
+
+    private static func runMachServer() {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "bootstrap_register2") else { return }
+        var recvPort: mach_port_t = 0
+        guard mach_port_allocate(mach_task_self_, MACH_PORT_RIGHT_RECEIVE, &recvPort) == KERN_SUCCESS else { return }
+        guard mach_port_insert_right(mach_task_self_, recvPort, recvPort, mach_msg_type_name_t(MACH_MSG_TYPE_MAKE_SEND)) == KERN_SUCCESS else {
+            mach_port_mod_refs(mach_task_self_, recvPort, MACH_PORT_RIGHT_RECEIVE, -1)
+            return
+        }
+        var bp: mach_port_t = 0
+        guard task_get_special_port(mach_task_self_, TASK_BOOTSTRAP_PORT, &bp) == KERN_SUCCESS,
+              bp != mach_port_t(MACH_PORT_NULL) else {
+            mach_port_deallocate(mach_task_self_, recvPort)
+            mach_port_mod_refs(mach_task_self_, recvPort, MACH_PORT_RIGHT_RECEIVE, -1)
+            return
+        }
+        let regFn = unsafeBitCast(sym, to: BootstrapRegister2Fn.self)
+        let kr = machServiceName.withCString { regFn(bp, $0, recvPort, 0) }
+        mach_port_deallocate(mach_task_self_, bp)
+        guard kr == KERN_SUCCESS else {
+            mach_port_deallocate(mach_task_self_, recvPort)
+            mach_port_mod_refs(mach_task_self_, recvPort, MACH_PORT_RIGHT_RECEIVE, -1)
+            return
+        }
+        var raw = [UInt8](repeating: 0, count: 256)
+        while true {
+            raw.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return }
+                memset(base, 0, buf.count)
+                let hdrPtr = base.assumingMemoryBound(to: mach_msg_header_t.self)
+                let mr = mach_msg(hdrPtr, MACH_RCV_MSG, 0, mach_msg_size_t(buf.count), recvPort, 0, mach_port_t(MACH_PORT_NULL))
+                guard mr == KERN_SUCCESS else {
+                    usleep(10_000)
+                    return
+                }
+                let hdr = hdrPtr.pointee
+                let isComplex = (hdr.msgh_bits & UInt32(MACH_MSGH_BITS_COMPLEX)) != 0
+                guard hdr.msgh_id == 0x4E565232, isComplex, hdr.msgh_size >= 72 else {
+                    mach_msg_destroy(hdrPtr)
+                    return
+                }
+                let descCount = (base + 24).loadUnaligned(as: UInt32.self)
+                guard descCount == 2 else { mach_msg_destroy(hdrPtr); return }
+                let p0 = (base + 28).loadUnaligned(as: mach_msg_port_descriptor_t.self)
+                let p1 = (base + 40).loadUnaligned(as: mach_msg_port_descriptor_t.self)
+                guard p0.type == MACH_MSG_PORT_DESCRIPTOR,
+                      p1.type == MACH_MSG_PORT_DESCRIPTOR else {
+                    mach_msg_destroy(hdrPtr)
+                    return
+                }
+                let machToken = (base + 56).loadUnaligned(as: UInt64.self)
+                let flags = (base + 64).loadUnaligned(as: UInt32.self)
+                let iosurfPort = p0.name
+                let eventPort = p1.name
+                guard machToken != 0,
+                      iosurfPort != mach_port_t(MACH_PORT_NULL) || eventPort != mach_port_t(MACH_PORT_NULL) else {
+                    mach_msg_destroy(hdrPtr)
+                    return
+                }
+                cond.lock()
+                if let old = machPorts.removeValue(forKey: machToken) {
+                    deallocSendPort(old.iosurfPort)
+                    deallocSendPort(old.eventPort)
+                    machPortOrder.removeAll { $0 == machToken }
+                }
+                machPorts[machToken] = MachStash(iosurfPort: iosurfPort, eventPort: eventPort, flags: flags)
+                machPortOrder.append(machToken)
+                while machPortOrder.count > maxMachPorts {
+                    let evicted = machPortOrder.removeFirst()
+                    if let old = machPorts.removeValue(forKey: evicted) {
+                        deallocSendPort(old.iosurfPort)
+                        deallocSendPort(old.eventPort)
+                    }
+                }
+                cond.broadcast()
+                cond.unlock()
+            }
+        }
     }
 
     private static func runServer() {
@@ -867,57 +2571,70 @@ enum NeptuneShare {
     }
 
     private static func receiveOne(_ fd: Int32) {
-        var payload = Msg()
+        var raw = [UInt8](repeating: 0, count: 128)
         var cbuf = [UInt8](repeating: 0, count: 64)
         var shmFd: Int32 = -1
-        withUnsafeMutableBytes(of: &payload) { pbuf in
+        var rxBytes: ssize_t = -1
+        raw.withUnsafeMutableBytes { pbuf in
             cbuf.withUnsafeMutableBytes { ctrl in
-                var iov = iovec(iov_base: pbuf.baseAddress, iov_len: MemoryLayout<Msg>.size)
+                var iov = iovec(iov_base: pbuf.baseAddress, iov_len: pbuf.count)
                 var msg = msghdr()
-                var n: ssize_t = -1
                 withUnsafeMutablePointer(to: &iov) { iovPtr in
                     msg.msg_iov = iovPtr
                     msg.msg_iovlen = 1
                     msg.msg_control = ctrl.baseAddress
                     msg.msg_controllen = socklen_t(ctrl.count)
-                    n = recvmsg(fd, &msg, 0)
+                    rxBytes = recvmsg(fd, &msg, 0)
                 }
-                guard n == MemoryLayout<Msg>.size else { return }
                 let hdrAligned = (MemoryLayout<cmsghdr>.size + 3) & ~3
-                guard Int(msg.msg_controllen) >= hdrAligned + MemoryLayout<Int32>.size,
-                      let base = ctrl.baseAddress else { return }
-                let cm = base.assumingMemoryBound(to: cmsghdr.self).pointee
-                guard cm.cmsg_level == SOL_SOCKET, cm.cmsg_type == SCM_RIGHTS,
-                      Int(cm.cmsg_len) >= hdrAligned + MemoryLayout<Int32>.size else { return }
-                shmFd = (base + hdrAligned).loadUnaligned(as: Int32.self)
+                if rxBytes > 0, Int(msg.msg_controllen) >= hdrAligned + MemoryLayout<Int32>.size,
+                   let base = ctrl.baseAddress {
+                    let cm = base.assumingMemoryBound(to: cmsghdr.self).pointee
+                    if cm.cmsg_level == SOL_SOCKET, cm.cmsg_type == SCM_RIGHTS,
+                       Int(cm.cmsg_len) >= hdrAligned + MemoryLayout<Int32>.size {
+                        shmFd = (base + hdrAligned).loadUnaligned(as: Int32.self)
+                    }
+                }
             }
         }
-        if shmFd >= 0 {
-            store(payload, shmFd: shmFd)
+        if rxBytes == MemoryLayout<MsgV2>.size {
+            let v2 = raw.withUnsafeBytes { $0.loadUnaligned(as: MsgV2.self) }
+            storeV2(v2, shmFd: shmFd)
+            return
         }
+        if rxBytes == MemoryLayout<Msg>.size, shmFd >= 0 {
+            let v1 = raw.withUnsafeBytes { $0.loadUnaligned(as: Msg.self) }
+            store(v1, shmFd: shmFd)
+            return
+        }
+        if shmFd >= 0 { close(shmFd) }
     }
 
-    private static func store(_ m: Msg, shmFd: Int32) {
-        defer { close(shmFd) }
-        guard m.magic == 0x4452564E, m.version == 1,
-              m.width > 0, m.height > 0, m.width <= 8192, m.height <= 4096,
-              m.stride >= UInt64(m.width) * 4, m.size >= m.stride * UInt64(m.height) else { return }
-        let page = UInt64(getpagesize())
-        let mapFloor = m.offset & ~(page - 1)
-        let delta = m.offset - mapFloor
-        let mappedSize = (delta + m.size + page - 1) & ~(page - 1)
-        var st = stat()
-        guard fstat(shmFd, &st) == 0, UInt64(st.st_size) >= mapFloor + mappedSize else { return }
-        let mapped = mmap(nil, Int(mappedSize), PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, off_t(mapFloor))
-        guard let base = mapped, base != MAP_FAILED else { return }
+    private static func dropMachTokenLocked(_ machToken: UInt64) {
+        guard machToken != 0 else { return }
+        if let st = machPorts.removeValue(forKey: machToken) {
+            deallocSendPort(st.iosurfPort)
+            deallocSendPort(st.eventPort)
+        }
+        machPortOrder.removeAll { $0 == machToken }
+    }
 
-        let key = String(format: "NEPTUNE_DMTX_%016llx", m.token)
-        let entry = Entry(base: base, mappedSize: Int(mappedSize), delta: Int(delta),
-                          width: Int(m.width), height: Int(m.height),
-                          dxgiFormat: m.dxgiFormat, stride: Int(m.stride))
+    private static func dropMachToken(_ machToken: UInt64) {
+        guard machToken != 0 else { return }
+        cond.lock()
+        dropMachTokenLocked(machToken)
+        cond.unlock()
+    }
+
+    private static func evictEntry(_ old: Entry) {
+        if let base = old.base { munmap(base, old.mappedSize) }
+        dropMachTokenLocked(old.machToken)
+    }
+
+    private static func insertEntry(key: String, entry: Entry) {
         cond.lock()
         if let old = entries.removeValue(forKey: key) {
-            munmap(old.base, old.mappedSize)
+            evictEntry(old)
             order.removeAll { $0 == key }
         }
         entries[key] = entry
@@ -925,17 +2642,94 @@ enum NeptuneShare {
         while order.count > 32 {
             let oldest = order.removeFirst()
             if let old = entries.removeValue(forKey: oldest) {
-                munmap(old.base, old.mappedSize)
+                evictEntry(old)
             }
         }
         cond.broadcast()
         cond.unlock()
     }
 
+    private static func storeV2(_ m: MsgV2, shmFd: Int32) {
+        defer { if shmFd >= 0 { close(shmFd) } }
+        if m.magic == 0x4452564E, m.version == 2, m.width == 0, m.height == 0, m.machToken != 0 {
+            let key = String(format: "NEPTUNE_FENCE_%016llx", m.token)
+            let entry = Entry(base: nil, mappedSize: 0, delta: 0,
+                              width: 0, height: 0,
+                              dxgiFormat: m.dxgiFormat, stride: 0,
+                              iosurfaceId: 0, machToken: m.machToken,
+                              initialVal: m.initialVal, flags: m.flags)
+            insertEntry(key: key, entry: entry)
+            return
+        }
+        guard m.magic == 0x4452564E, m.version == 2,
+              m.width > 0, m.height > 0, m.width <= 8192, m.height <= 4096 else {
+            dropMachToken(m.machToken)
+            return
+        }
+        var basePtr: UnsafeMutableRawPointer? = nil
+        var mappedSize = 0
+        if shmFd >= 0 {
+            let minStride = UInt64(m.width) * 4
+            let (reqBytes, mulOverflow) = m.stride.multipliedReportingOverflow(by: UInt64(m.height))
+            let page = UInt64(getpagesize())
+            let (sumPage, addOverflow) = m.size.addingReportingOverflow(page - 1)
+            if m.stride >= minStride, !mulOverflow, m.size >= reqBytes, !addOverflow {
+                let sz = sumPage & ~(page - 1)
+                var st = stat()
+                if sz > 0, sz <= UInt64(Int.max), fstat(shmFd, &st) == 0, st.st_size >= 0, UInt64(st.st_size) >= sz,
+                   let mapped = mmap(nil, Int(sz), PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0),
+                   mapped != MAP_FAILED {
+                    basePtr = mapped
+                    mappedSize = Int(sz)
+                }
+            }
+        }
+        let key = String(format: "NEPTUNE_DMTX_%016llx", m.token)
+        let entry = Entry(base: basePtr, mappedSize: mappedSize, delta: 0,
+                          width: Int(m.width), height: Int(m.height),
+                          dxgiFormat: m.dxgiFormat, stride: Int(min(m.stride, UInt64(Int.max))),
+                          iosurfaceId: m.iosurfaceId, machToken: m.machToken,
+                          initialVal: m.initialVal, flags: m.flags)
+        insertEntry(key: key, entry: entry)
+    }
+
+    private static func store(_ m: Msg, shmFd: Int32) {
+        defer { close(shmFd) }
+        let (reqBytes, mulOverflow) = m.stride.multipliedReportingOverflow(by: UInt64(m.height))
+        guard m.magic == 0x4452564E, m.version == 1,
+              m.width > 0, m.height > 0, m.width <= 8192, m.height <= 4096,
+              m.stride >= UInt64(m.width) * 4, !mulOverflow, m.size >= reqBytes else { return }
+        let page = UInt64(getpagesize())
+        let mapFloor = m.offset & ~(page - 1)
+        let delta = m.offset - mapFloor
+        let (deltaPlusSize, add1Overflow) = delta.addingReportingOverflow(m.size)
+        guard !add1Overflow else { return }
+        let (sumPage, add2Overflow) = deltaPlusSize.addingReportingOverflow(page - 1)
+        guard !add2Overflow else { return }
+        let mappedSize = sumPage & ~(page - 1)
+        let (endOff, add3Overflow) = mapFloor.addingReportingOverflow(mappedSize)
+        guard !add3Overflow, mappedSize > 0, mappedSize <= UInt64(Int.max) else { return }
+        var st = stat()
+        guard fstat(shmFd, &st) == 0, st.st_size >= 0, UInt64(st.st_size) >= endOff else { return }
+        let mapped = mmap(nil, Int(mappedSize), PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, off_t(mapFloor))
+        guard let base = mapped, base != MAP_FAILED else { return }
+
+        let key = String(format: "NEPTUNE_DMTX_%016llx", m.token)
+        let entry = Entry(base: base, mappedSize: Int(mappedSize), delta: Int(delta),
+                          width: Int(m.width), height: Int(m.height),
+                          dxgiFormat: m.dxgiFormat, stride: Int(m.stride),
+                          iosurfaceId: 0, machToken: 0, initialVal: 0, flags: 0)
+        insertEntry(key: key, entry: entry)
+    }
+
     static func open(_ name: String, device: MTLDevice) -> MTLTexture? {
+        openWithSync(name, device: device)?.texture
+    }
+
+    static func openWithSync(_ name: String, device: MTLDevice) -> OpenResult? {
         let deadline = Date(timeIntervalSinceNow: 0.35)
         cond.lock()
-        while entries[name] == nil {
+        while entries[name] == nil || (entries[name]!.machToken != 0 && machPorts[entries[name]!.machToken] == nil) {
             if !cond.wait(until: deadline) { break }
         }
         guard let e = entries.removeValue(forKey: name) else {
@@ -944,6 +2738,8 @@ enum NeptuneShare {
             return nil
         }
         order.removeAll { $0 == name }
+        let stash = e.machToken != 0 ? machPorts.removeValue(forKey: e.machToken) : nil
+        if e.machToken != 0 { machPortOrder.removeAll { $0 == e.machToken } }
         cond.unlock()
 
         let pixelFormat: MTLPixelFormat
@@ -952,14 +2748,78 @@ enum NeptuneShare {
         case 87, 90, 91: pixelFormat = .bgra8Unorm   // DXGI_FORMAT_B8G8R8A8_{UNORM,TYPELESS,UNORM_SRGB}
         default:
             print("[juego] Copia directa (Neptune): formato DXGI \(e.dxgiFormat) no soportado")
-            munmap(e.base, e.mappedSize)
+            if let base = e.base { munmap(base, e.mappedSize) }
+            if let stash { deallocSendPort(stash.iosurfPort); deallocSendPort(stash.eventPort) }
             return nil
         }
-        guard let buf = device.makeBuffer(bytesNoCopy: e.base, length: e.mappedSize, options: .storageModeShared, deallocator: { ptr, len in
-            munmap(ptr, len)
-        }) else {
+
+        // Try direct IOSurface import first when v2 descriptor + Mach/IOSurfaceID are available
+        var waitEv: MTLSharedEvent? = nil
+        if let stash {
+            if stash.eventPort != mach_port_t(MACH_PORT_NULL) {
+                let sel = NSSelectorFromString("newSharedEventWithMachPort:")
+                if device.responds(to: sel),
+                   let cls = object_getClass(device),
+                   let m = class_getInstanceMethod(cls, sel) {
+                    let fn = unsafeBitCast(method_getImplementation(m), to: NewSharedEventMachFn.self)
+                    if let raw = fn(device, sel, stash.eventPort) {
+                        waitEv = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? MTLSharedEvent
+                    }
+                }
+                deallocSendPort(stash.eventPort)
+            }
+            var surf: IOSurfaceRef? = nil
+            if stash.iosurfPort != mach_port_t(MACH_PORT_NULL) {
+                if (e.flags & 4) != 0,
+                   let cls = NSClassFromString("MTLSharedTextureHandle"),
+                   let am = class_getClassMethod(cls, NSSelectorFromString("alloc")),
+                   let im = class_getInstanceMethod(cls, NSSelectorFromString("initWithMachPort:")),
+                   let raw = unsafeBitCast(method_getImplementation(am), to: SharedTexAllocFn.self)(cls, NSSelectorFromString("alloc")),
+                   let h = unsafeBitCast(method_getImplementation(im), to: SharedTexInitFn.self)(raw, NSSelectorFromString("initWithMachPort:"), stash.iosurfPort) {
+                    let handle = Unmanaged<MTLSharedTextureHandle>.fromOpaque(h).takeRetainedValue()
+                    if let tex = device.makeSharedTexture(handle: handle) {
+                        // initWithMachPort: copies/retains the port without consuming our send right.
+                        deallocSendPort(stash.iosurfPort)
+                        if let base = e.base { munmap(base, e.mappedSize) }
+                        return OpenResult(texture: tex, waitEvent: waitEv, waitValue: e.initialVal)
+                    }
+                }
+                surf = IOSurfaceLookupFromMachPort(stash.iosurfPort)
+                deallocSendPort(stash.iosurfPort)
+            }
+            if surf == nil && e.iosurfaceId != 0 {
+                surf = IOSurfaceLookup(e.iosurfaceId)
+            }
+            if let surf {
+                let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: e.width, height: e.height, mipmapped: false)
+                td.storageMode = .shared
+                td.usage = [.shaderRead]
+                if let tex = device.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                    if let base = e.base { munmap(base, e.mappedSize) }
+                    return OpenResult(texture: tex, waitEvent: waitEv, waitValue: e.initialVal)
+                }
+            }
+        } else if e.iosurfaceId != 0, let surf = IOSurfaceLookup(e.iosurfaceId) {
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: e.width, height: e.height, mipmapped: false)
+            td.storageMode = .shared
+            td.usage = [.shaderRead]
+            if let tex = device.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                if let base = e.base { munmap(base, e.mappedSize) }
+                return OpenResult(texture: tex, waitEvent: nil, waitValue: e.initialVal)
+            }
+        }
+
+        let (reqBytes, mulOverflow) = e.stride.multipliedReportingOverflow(by: e.height)
+        let (totalBytes, addOverflow) = e.delta.addingReportingOverflow(reqBytes)
+        guard (e.delta == 0 || e.machToken == 0),
+              e.stride >= e.width * 4, !mulOverflow, !addOverflow,
+              e.mappedSize >= totalBytes,
+              let base = e.base,
+              let buf = device.makeBuffer(bytesNoCopy: base, length: e.mappedSize, options: .storageModeShared, deallocator: { ptr, len in
+                  munmap(ptr, len)
+              }) else {
             print("[juego] Copia directa (Neptune): makeBuffer falló para «\(name)»")
-            munmap(e.base, e.mappedSize)
+            if let base = e.base { munmap(base, e.mappedSize) }
             return nil
         }
         let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: pixelFormat, width: e.width, height: e.height, mipmapped: false)
@@ -969,9 +2829,56 @@ enum NeptuneShare {
             print("[juego] Copia directa (Neptune): makeTexture falló (\(e.width)x\(e.height), stride=\(e.stride), delta=\(e.delta))")
             return nil
         }
-        return tex
+        return OpenResult(texture: tex, waitEvent: waitEv, waitValue: e.initialVal)
+    }
+
+    static func openFence(_ name: String, device: MTLDevice) -> MTLSharedEvent? {
+        guard name.hasPrefix("NEPTUNE_FENCE_") else { return nil }
+        let hexTok = UInt64(name.dropFirst("NEPTUNE_FENCE_".count), radix: 16) ?? 0
+        let deadline = Date(timeIntervalSinceNow: 0.35)
+        cond.lock()
+        while true {
+            if let e = entries[name], e.machToken != 0, machPorts[e.machToken] != nil { break }
+            if hexTok != 0, machPorts[hexTok] != nil { break }
+            if !cond.wait(until: deadline) { break }
+        }
+        var stash: MachStash? = nil
+        if let e = entries.removeValue(forKey: name) {
+            order.removeAll { $0 == name }
+            if let base = e.base { munmap(base, e.mappedSize) }
+            if e.machToken != 0 {
+                stash = machPorts.removeValue(forKey: e.machToken)
+                machPortOrder.removeAll { $0 == e.machToken }
+            }
+        } else if hexTok != 0 {
+            stash = machPorts.removeValue(forKey: hexTok)
+            machPortOrder.removeAll { $0 == hexTok }
+        }
+        cond.unlock()
+
+        guard let stash else {
+            print("[juego] Copia directa (Neptune): no encontré fence «\(name)»")
+            return nil
+        }
+        var ev: MTLSharedEvent? = nil
+        if stash.eventPort != mach_port_t(MACH_PORT_NULL) {
+            let sel = NSSelectorFromString("newSharedEventWithMachPort:")
+            if device.responds(to: sel),
+               let cls = object_getClass(device),
+               let m = class_getInstanceMethod(cls, sel) {
+                let fn = unsafeBitCast(method_getImplementation(m), to: NewSharedEventMachFn.self)
+                if let raw = fn(device, sel, stash.eventPort) {
+                    ev = Unmanaged<AnyObject>.fromOpaque(raw).takeRetainedValue() as? MTLSharedEvent
+                }
+            }
+            deallocSendPort(stash.eventPort)
+        }
+        deallocSendPort(stash.iosurfPort)
+        return ev
     }
 }
+/// Force Mac-side per-eye MTLFXFrameInterpolator VR FrameGen even when over GPU budget
+let METALFX_FRAMEGEN_FORCE = env["OBELISK_VR_HOST_FG_FORCE"] == "1"
 let FPS = Int(env["VR_FPS"] ?? "") ?? 72
 let BITRATE = (Int(env["VR_MBPS"] ?? "") ?? 25) * 1_000_000
 /// Video transport mode: "auto" (UDP+FEC+LTR when Quest supports it, TCP fallback), "udp", or "tcp"
@@ -1015,7 +2922,7 @@ final class Shared {
     func takeKey() -> Bool { lock.lock(); defer { lock.unlock() }; let k = _forceKey; _forceKey = false; return k }
     func beginFrame() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if _inFlight >= 2 { return false }
+        if _inFlight >= 3 { return false }
         _inFlight += 1
         return true
     }
@@ -1152,10 +3059,22 @@ func configureRec709(_ s: VTCompressionSession) {
     VTSessionSetProperty(s, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
 }
 
+private let rec709Attachments: CFDictionary = [
+    kCVImageBufferColorPrimariesKey: kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunctionKey: kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferYCbCrMatrixKey: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+] as CFDictionary
+
 func tagRec709(_ pb: CVPixelBuffer) {
-    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    if let cp = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, nil),
+       CFEqual(cp, kCVImageBufferColorPrimaries_ITU_R_709_2),
+       let tf = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil),
+       CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_709_2),
+       let ym = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, nil),
+       CFEqual(ym, kCVImageBufferYCbCrMatrix_ITU_R_709_2) {
+        return
+    }
+    CVBufferSetAttachments(pb, rec709Attachments, .shouldPropagate)
 }
 
 /// Hardware-accelerated VTPixelTransferSession scaler using area-averaging downsampling
@@ -1201,11 +3120,21 @@ final class VTScaler {
 
 // MARK: - Tier 2 Transport: GF(256) Cauchy Reed-Solomon FEC, LTR Recovery, Adaptive Bitrate & Display Lock
 
-/// Fast GF(256) Cauchy Reed-Solomon codec (poly 0x11D, 64 KB precomputed mul table).
+@_silgen_name("rs_gf256_xor_neon")
+private func rs_gf256_xor_neon(
+    _ dst: UnsafeMutablePointer<UInt8>,
+    _ src: UnsafePointer<UInt8>,
+    _ len: Int,
+    _ loTbl: UnsafePointer<UInt8>,
+    _ hiTbl: UnsafePointer<UInt8>
+)
+
+/// Fast GF(256) Cauchy Reed-Solomon codec (poly 0x11D, 8 KB split 4-bit nibble tables + ARM64 NEON).
 /// Matches the Quest C++ decoder byte-for-byte for k <= 200 data shards, m <= 55 parity shards.
 final class RSCodec {
     static let shared = RSCodec()
-    private let mulTable: [UInt8]   // 256 * 256 flat table: mulTable[(Int(a) << 8) | Int(b)]
+    private let loTables: [UInt8]   // 256 * 16 low-nibble multiply table
+    private let hiTables: [UInt8]   // 256 * 16 high-nibble multiply table
     private let invTable: [UInt8]
 
     private init() {
@@ -1221,16 +3150,19 @@ final class RSCodec {
         for i in 255..<512 { exp[i] = exp[i - 255] }
         var inv = [UInt8](repeating: 0, count: 256)
         for a in 1..<256 { inv[a] = exp[255 - Int(log[a])] }
-        var tbl = [UInt8](repeating: 0, count: 256 * 256)
+        var lo = [UInt8](repeating: 0, count: 256 * 16)
+        var hi = [UInt8](repeating: 0, count: 256 * 16)
         for a in 1..<256 {
             let la = Int(log[a])
-            let base = a << 8
-            for b in 1..<256 {
-                tbl[base | b] = exp[la + Int(log[b])]
+            let base = a << 4
+            for nibble in 1..<16 {
+                lo[base | nibble] = exp[la + Int(log[nibble])]
+                hi[base | nibble] = exp[la + Int(log[nibble << 4])]
             }
         }
         self.invTable = inv
-        self.mulTable = tbl
+        self.loTables = lo
+        self.hiTables = hi
     }
 
     @inline(__always)
@@ -1242,27 +3174,18 @@ final class RSCodec {
     func encodeParityShard(payload: UnsafePointer<UInt8>, totalLen: Int, k: Int, row r: Int,
                            shardLen: Int, into dst: UnsafeMutablePointer<UInt8>) {
         memset(dst, 0, shardLen)
-        mulTable.withUnsafeBufferPointer { tblPtr in
-            let tbl = tblPtr.baseAddress!
-            for c in 0..<k {
-                let off = c * shardLen
-                if off >= totalLen { break }
-                let copyLen = min(shardLen, totalLen - off)
-                let coeff = Int(cauchyCoeff(k: k, row: r, col: c))
-                if coeff == 0 { continue }
-                let row = tbl + (coeff << 8)
-                let src = payload + off
-                var i = 0
-                while i + 4 <= copyLen {
-                    dst[i]     ^= row[Int(src[i])]
-                    dst[i + 1] ^= row[Int(src[i + 1])]
-                    dst[i + 2] ^= row[Int(src[i + 2])]
-                    dst[i + 3] ^= row[Int(src[i + 3])]
-                    i += 4
-                }
-                while i < copyLen {
-                    dst[i] ^= row[Int(src[i])]
-                    i += 1
+        loTables.withUnsafeBufferPointer { loPtr in
+            hiTables.withUnsafeBufferPointer { hiPtr in
+                let loBase = loPtr.baseAddress!
+                let hiBase = hiPtr.baseAddress!
+                for c in 0..<k {
+                    let off = c * shardLen
+                    if off >= totalLen { break }
+                    let copyLen = min(shardLen, totalLen - off)
+                    let coeff = Int(cauchyCoeff(k: k, row: r, col: c))
+                    if coeff == 0 { continue }
+                    let tOff = coeff << 4
+                    rs_gf256_xor_neon(dst, payload + off, copyLen, loBase + tOff, hiBase + tOff)
                 }
             }
         }
@@ -1692,6 +3615,7 @@ final class Encoder {
     private(set) var encH: Int = H
     private(set) var lastHeadsetSgsr = false
     var onVideoSizeChange: ((Int, Int, Bool) -> Void)?
+    var vdEncoder: VDEyePairEncoder?
     let ltr = LtrTracker()
 
     init?(link: Link, shared: Shared) {
@@ -1773,14 +3697,15 @@ final class Encoder {
             set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel, quiet: true)
         }
         set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-        // Solo priorizar velocidad sobre calidad a tasas bajas; a tasas altas (>=80 Mbps) Apple Silicon codifica en ~2-3 ms con mucha más nitidez
-        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, BITRATE < 80_000_000 ? kCFBooleanTrue : kCFBooleanFalse, quiet: true)
+        set(kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: 0), quiet: true)
+        let qualityEncode = env["VR_QUALITY_ENCODE"] == "1"
+        set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, qualityEncode ? kCFBooleanFalse : kCFBooleanTrue, quiet: true)
         set(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse, quiet: true)
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: BITRATE))
         let burstBytesPerSec = max(2_000_000, Int(Double(BITRATE) / 8.0 * 1.25))
         set(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: burstBytesPerSec), NSNumber(value: 1)] as CFArray, quiet: true)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: FPS))
-        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: FPS * 2))
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: FPS * 5))
         // Enable VideoToolbox Long-Term Reference (LTR) when low-latency rate control is active
         // so UDP packet loss past FEC recovers with a small P-frame instead of a huge IDR spike.
         ltrEnabled = ll && set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue, quiet: true)
@@ -1833,9 +3758,29 @@ final class Encoder {
         return nil
     }
 
+    private static let forceKeyFrameProps: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!
+    ] as CFDictionary
+
     func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64, headsetSgsr: Bool = false) {
         // Never sleep in encodeQueue after a game has already rendered its frame — that only adds
         // dead latency and throttles game submission rate. Encode & transmit immediately.
+        let vdActive = vd.isConnected && vd.isVRMode
+        let otherActive = native.isConnected || alvr.isConnected || link.isConnected
+        if !vdActive && !otherActive {
+            shared.endFrame()
+            return
+        }
+        if vdActive && !otherActive, let vdEnc = vdEncoder {
+            let shared = self.shared
+            vdEnc.encode(pb, frameNo: frameNo, poseId: poseId, forceKey: forceKey, start: start, onlyVD: true) {
+                shared.endFrame()
+            }
+            return
+        }
+        if vdActive {
+            vdEncoder?.encode(pb, frameNo: frameNo, poseId: poseId, forceKey: forceKey, start: start, onlyVD: false, onDone: nil)
+        }
         let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
         var effectiveKey = forceKey
         if pbW != encW || pbH != encH || headsetSgsr != lastHeadsetSgsr {
@@ -1851,27 +3796,32 @@ final class Encoder {
             onVideoSizeChange?(encW, encH, headsetSgsr)
         }
         tagRec709(pb)
-        var propsDict: [String: Any] = [:]
+        var props: CFDictionary? = nil
         var usedLtrRefresh = false
-        if effectiveKey {
-            propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
-        } else if ltrEnabled {
-            ltrLock.lock()
-            let wantRefresh = pendingLtrRefresh
-            pendingLtrRefresh = false
-            ltrLock.unlock()
-            if wantRefresh {
-                propsDict[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
-                usedLtrRefresh = true
+        if effectiveKey && !ltrEnabled {
+            props = Self.forceKeyFrameProps
+        } else if effectiveKey || ltrEnabled {
+            var propsDict: [String: Any] = [:]
+            if effectiveKey {
+                propsDict[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
+            } else {
+                ltrLock.lock()
+                let wantRefresh = pendingLtrRefresh
+                pendingLtrRefresh = false
+                ltrLock.unlock()
+                if wantRefresh {
+                    propsDict[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] = true
+                    usedLtrRefresh = true
+                }
             }
-        }
-        if ltrEnabled {
-            let acks = ltr.drainPendingAcks()
-            if !acks.isEmpty {
-                propsDict[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acks as CFArray
+            if ltrEnabled {
+                let acks = ltr.drainPendingAcks()
+                if !acks.isEmpty {
+                    propsDict[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] = acks as CFArray
+                }
             }
+            if !propsDict.isEmpty { props = propsDict as CFDictionary }
         }
-        let props: CFDictionary? = propsDict.isEmpty ? nil : (propsDict as CFDictionary)
         let pts = CMTime(value: frameNo, timescale: CMTimeScale(FPS))
         let link = self.link, shared = self.shared
         let encT = DispatchTime.now().uptimeNanoseconds
@@ -1883,9 +3833,12 @@ final class Encoder {
             defer { shared.endFrame() }
             self?.note(ok: status == noErr && sb != nil, dropped: flags.contains(.frameDropped))
             guard status == noErr, let sb = sb, let res = Encoder.toAnnexB(sb) else { return }
-            let encMs = Double(DispatchTime.now().uptimeNanoseconds - encT) / 1e6
+            let encDoneNs = DispatchTime.now().uptimeNanoseconds
+            let encNs = encDoneNs >= encT ? (encDoneNs - encT) : 0
+            let encMs = Double(encNs) / 1e6
             Perf.shared.addEnc(encMs)
             DisplayLock.shared.noteMacEncode(encMs)
+            AdaptiveRelease.shared.encoded(t: encDoneNs, durationNs: encNs)
             let annexB = res.0, isKey = res.1
             var wireLtrToken: UInt32 = 0
             if let self, self.ltrEnabled, let vtTok = Encoder.extractLtrToken(sb) {
@@ -1895,25 +3848,34 @@ final class Encoder {
             let elapsedU16 = UInt16(min(65535.0, elapsed))
             if Link.videoSink?(annexB, poseId, isKey, usedLtrRefresh, wireLtrToken, elapsedU16) == true {
                 if link.isConnected {
-                    var payload = Data([1])
-                    var idBE = poseId.bigEndian; payload.append(Data(bytes: &idBE, count: 4))
-                    payload.append(isKey ? 1 : 0)
-                    var msBE = elapsedU16.bigEndian; payload.append(Data(bytes: &msBE, count: 2))
-                    payload.append(annexB)
-                    link.sendWebOnly(payload)
+                    link.sendWebOnly(Encoder.buildVideoPayload(annexB, poseId: poseId, isKey: isKey, elapsedU16: elapsedU16))
                 }
                 return
             }
-            var payload = Data([1])
-            var idBE = poseId.bigEndian
-            payload.append(Data(bytes: &idBE, count: 4))
-            payload.append(isKey ? 1 : 0)
-            var msBE = elapsedU16.bigEndian
-            payload.append(Data(bytes: &msBE, count: 2))
-            payload.append(annexB)
-            link.send(payload)
+            link.send(Encoder.buildVideoPayload(annexB, poseId: poseId, isKey: isKey, elapsedU16: elapsedU16))
         }
         if st != noErr { shared.endFrame() }
+    }
+
+    private static func buildVideoPayload(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedU16: UInt16) -> Data {
+        var payload = Data(count: 8 + annexB.count)
+        payload.withUnsafeMutableBytes { dstRaw in
+            guard let p = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            p[0] = 1
+            p[1] = UInt8((poseId >> 24) & 0xFF)
+            p[2] = UInt8((poseId >> 16) & 0xFF)
+            p[3] = UInt8((poseId >> 8) & 0xFF)
+            p[4] = UInt8(poseId & 0xFF)
+            p[5] = isKey ? 1 : 0
+            p[6] = UInt8((elapsedU16 >> 8) & 0xFF)
+            p[7] = UInt8(elapsedU16 & 0xFF)
+            annexB.withUnsafeBytes { srcRaw in
+                if let src = srcRaw.baseAddress, !annexB.isEmpty {
+                    memcpy(p + 8, src, annexB.count)
+                }
+            }
+        }
+        return payload
     }
 
     /// Convierte la salida de VideoToolbox (AVCC) a Annex-B, que es lo que espera WebCodecs.
@@ -1924,65 +3886,615 @@ final class Encoder {
            let notSync = first[kCMSampleAttachmentKey_NotSync as String] as? Bool {
             isKey = !notSync
         }
-        let startCode: [UInt8] = [0, 0, 0, 1]
-        var out = Data()
-        if isKey, let fmt = CMSampleBufferGetFormatDescription(sb) {
-            // (HEVC trae VPS, SPS y PPS; H.264, SPS y PPS)
-            let hevc = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC
-            let getPS = { (i: Int, p: UnsafeMutablePointer<UnsafePointer<UInt8>?>?, sz: UnsafeMutablePointer<Int>?, n: UnsafeMutablePointer<Int>?) -> OSStatus in
-                hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
-                                                                           parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
-                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
-                                                                           parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
-            }
-            var count = 0
-            _ = getPS(0, nil, nil, &count)
-            for i in 0..<count {
-                var ptr: UnsafePointer<UInt8>?
-                var size = 0
-                _ = getPS(i, &ptr, &size, nil)
-                if let ptr = ptr {
-                    out.append(contentsOf: startCode)
-                    out.append(ptr, count: size)
-                }
-            }
-        }
         guard let bb = CMSampleBufferGetDataBuffer(sb) else { return nil }
         let total = CMBlockBufferGetDataLength(bb)
         guard total >= 4 else { return nil }
-        out.reserveCapacity(out.count + total + 32)
+
+        var psCount = 0
+        var psOutBytes = 0
+        let fmt = isKey ? CMSampleBufferGetFormatDescription(sb) : nil
+        let isHevc = fmt.map { CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_HEVC } ?? false
+        func getPS(_ fmt: CMFormatDescription, _ i: Int, _ p: UnsafeMutablePointer<UnsafePointer<UInt8>?>?,
+                   _ sz: UnsafeMutablePointer<Int>?, _ n: UnsafeMutablePointer<Int>?) -> OSStatus {
+            isHevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
+                                                                        parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
+                   : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: p, parameterSetSizeOut: sz,
+                                                                        parameterSetCountOut: n, nalUnitHeaderLengthOut: nil)
+        }
+        if let fmt {
+            _ = getPS(fmt, 0, nil, nil, &psCount)
+            for i in 0..<psCount {
+                var ptr: UnsafePointer<UInt8>?
+                var size = 0
+                _ = getPS(fmt, i, &ptr, &size, nil)
+                if ptr != nil { psOutBytes += 4 + size }
+            }
+        }
+
+        func fillAnnexB(avccPtr u: UnsafePointer<UInt8>, totalAvcc: Int, avccOutBytes: Int) -> Data {
+            let totalOut = psOutBytes + avccOutBytes
+            var out = Data(count: totalOut)
+            out.withUnsafeMutableBytes { dstRaw in
+                guard let dst = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var pos = 0
+                if let fmt {
+                    for i in 0..<psCount {
+                        var ptr: UnsafePointer<UInt8>?
+                        var size = 0
+                        _ = getPS(fmt, i, &ptr, &size, nil)
+                        if let ptr {
+                            dst[pos] = 0; dst[pos + 1] = 0; dst[pos + 2] = 0; dst[pos + 3] = 1
+                            pos += 4
+                            if size > 0 {
+                                memcpy(dst + pos, ptr, size)
+                                pos += size
+                            }
+                        }
+                    }
+                }
+                var off = 0
+                while off + 4 <= totalAvcc {
+                    let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
+                    off += 4
+                    guard n > 0, off + n <= totalAvcc else { break }
+                    dst[pos] = 0; dst[pos + 1] = 0; dst[pos + 2] = 0; dst[pos + 3] = 1
+                    pos += 4
+                    memcpy(dst + pos, u + off, n)
+                    pos += n
+                    off += n
+                }
+            }
+            return out
+        }
+
+        func countAvccOut(_ u: UnsafePointer<UInt8>, _ totalLen: Int) -> Int {
+            var avccOut = 0
+            var off = 0
+            while off + 4 <= totalLen {
+                let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
+                off += 4
+                guard n > 0, off + n <= totalLen else { break }
+                avccOut += 4 + n
+                off += n
+            }
+            return avccOut
+        }
+
         // Fast zero-copy path: scan contiguous CMBlockBuffer directly without intermediate [UInt8] copy
         var lengthAtOffset = 0, totalLength = 0
         var dataPtr: UnsafeMutablePointer<CChar>?
         if CMBlockBufferGetDataPointer(bb, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &totalLength, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
            lengthAtOffset == totalLength, let rawPtr = dataPtr {
             let u = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
-            var off = 0
-            while off + 4 <= total {
-                let n = Int(u[off]) << 24 | Int(u[off + 1]) << 16 | Int(u[off + 2]) << 8 | Int(u[off + 3])
-                off += 4
-                guard n > 0, off + n <= total else { break }
-                out.append(contentsOf: startCode)
-                out.append(u + off, count: n)
-                off += n
-            }
-            return (out, isKey)
+            let avccOutBytes = countAvccOut(u, total)
+            return (fillAnnexB(avccPtr: u, totalAvcc: total, avccOutBytes: avccOutBytes), isKey)
         }
         var raw = [UInt8](repeating: 0, count: total)
         let copied = raw.withUnsafeMutableBytes {
             CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: $0.baseAddress!)
         }
         guard copied == kCMBlockBufferNoErr else { return nil }
-        var off = 0
-        while off + 4 <= total {
-            let n = Int(raw[off]) << 24 | Int(raw[off + 1]) << 16 | Int(raw[off + 2]) << 8 | Int(raw[off + 3])
-            off += 4
-            guard n > 0, off + n <= total else { break }
-            out.append(contentsOf: startCode)
-            out.append(contentsOf: raw[off..<(off + n)])
-            off += n
+        let out = raw.withUnsafeBufferPointer { buf -> Data in
+            let u = buf.baseAddress!
+            let avccOutBytes = countAvccOut(u, total)
+            return fillAnnexB(avccPtr: u, totalAvcc: total, avccOutBytes: avccOutBytes)
         }
         return (out, isKey)
+    }
+}
+
+// MARK: - Virtual Desktop Per-Eye Parallel Encoder
+final class VDEyePairEncoder {
+    private unowned let vd: VDLink
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let texCache: CVMetalTextureCache
+    private let poolLock = NSLock()
+    private var eyePool: CVPixelBufferPool?
+    private var poolEyeW = 0
+    private var poolEyeH = 0
+    private var poolFmt: OSType = 0
+    private var nv12TexCache: [IOSurfaceID: (w: Int, h: Int, y: MTLTexture, uv: MTLTexture)] = [:]
+    private var bgraTexCache: [IOSurfaceID: (w: Int, h: Int, tex: MTLTexture)] = [:]
+
+    private let sessionLock = NSLock()
+    private var leftSession: VTCompressionSession?
+    private var rightSession: VTCompressionSession?
+    private var encW = 0
+    private var encH = 0
+    private var preferredHevc = CODEC_HEVC
+    private var sessionPreferredHevc = CODEC_HEVC
+    private var actualHevc = CODEC_HEVC
+    private var currentBitrate = BITRATE
+    private var notifiedW = W / 2
+    private var notifiedH = H
+    private var notifiedHevc = CODEC_HEVC
+
+    private let recoveryLock = NSLock()
+    private var pendingRecovery = true
+
+    private let leftEncQ = DispatchQueue(label: "vd.enc.left", qos: .userInteractive)
+    private let rightEncQ = DispatchQueue(label: "vd.enc.right", qos: .userInteractive)
+
+    private static let forceKeyProps: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!
+    ] as CFDictionary
+
+    private final class DualJoinState: @unchecked Sendable {
+        let lock = NSLock()
+        var leftDone = false
+        var rightDone = false
+        var leftRes: (Data, Bool)?
+        var rightRes: (Data, Bool)?
+        var doneFired = false
+    }
+
+    init?(vd: VDLink) {
+        guard let dev = MTLCreateSystemDefaultDevice(),
+              let q = dev.makeCommandQueue() else { return nil }
+        var tc: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(nil, nil, dev, nil, &tc) == kCVReturnSuccess,
+              let tc else { return nil }
+        self.vd = vd
+        self.device = dev
+        self.queue = q
+        self.texCache = tc
+    }
+
+    deinit {
+        sessionLock.lock()
+        let oldL = leftSession
+        let oldR = rightSession
+        leftSession = nil
+        rightSession = nil
+        sessionLock.unlock()
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+    }
+
+    func requestRecovery() {
+        recoveryLock.lock()
+        pendingRecovery = true
+        recoveryLock.unlock()
+    }
+
+    private func takePendingRecovery() -> Bool {
+        recoveryLock.lock()
+        let r = pendingRecovery
+        pendingRecovery = false
+        recoveryLock.unlock()
+        return r
+    }
+
+    func updateNegotiatedCodec(hevc: Bool) {
+        var oldL: VTCompressionSession?
+        var oldR: VTCompressionSession?
+        var reconfigArgs: (Int, Int, Bool)?
+        sessionLock.lock()
+        preferredHevc = hevc
+        notifiedW = W / 2
+        notifiedH = H
+        notifiedHevc = hevc
+        if leftSession != nil && (actualHevc != hevc || sessionPreferredHevc != hevc) {
+            oldL = leftSession
+            oldR = rightSession
+            leftSession = nil
+            rightSession = nil
+        } else if leftSession != nil && (encW != W / 2 || encH != H) {
+            notifiedW = encW
+            notifiedH = encH
+            notifiedHevc = actualHevc
+            reconfigArgs = (encW, encH, actualHevc)
+        }
+        sessionLock.unlock()
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+        if oldL != nil || oldR != nil { requestRecovery() }
+        if let (rw, rh, rHevc) = reconfigArgs {
+            vd.sendReconfigure(eyeW: rw, eyeH: rh, hevc: rHevc)
+        }
+    }
+
+    func setLiveBitrate(_ perEyeBps: Int) {
+        let clamped = max(5_000_000, perEyeBps)
+        sessionLock.lock()
+        currentBitrate = clamped * 2
+        let ls = leftSession
+        let rs = rightSession
+        sessionLock.unlock()
+        let apply: (VTCompressionSession) -> Void = { s in
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: clamped))
+            let burstBytes = max(1_000_000, Int(Double(clamped) / 8.0 * 1.25))
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: burstBytes), NSNumber(value: 1)] as CFArray)
+        }
+        if let ls { leftEncQ.async { apply(ls) } }
+        if let rs { rightEncQ.async { apply(rs) } }
+    }
+
+    private func configureSession(_ s: VTCompressionSession, hevc: Bool, perEyeBps: Int) {
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        configureRec709(s)
+        if hevc {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) != noErr {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        let qualityEncode = env["VR_QUALITY_ENCODE"] == "1"
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                             value: qualityEncode ? kCFBooleanFalse : kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: perEyeBps))
+        let burstBytes = max(1_000_000, Int(Double(perEyeBps) / 8.0 * 1.25))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: burstBytes), NSNumber(value: 1)] as CFArray)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: FPS))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: FPS * 5))
+        VTCompressionSessionPrepareToEncodeFrames(s)
+    }
+
+    private func createEyeSession(width: Int, height: Int, hevc: Bool, spec: CFDictionary?) -> (VTCompressionSession, Bool)? {
+        var s: VTCompressionSession?
+        let st = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(width), height: Int32(height),
+            codecType: hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+            encoderSpecification: spec, imageBufferAttributes: nil,
+            compressedDataAllocator: nil, outputCallback: nil, refcon: nil,
+            compressionSessionOut: &s)
+        guard st == noErr, let s else { return nil }
+        var v: Unmanaged<CFTypeRef>?
+        let hw = VTSessionCopyProperty(s, key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                       allocator: nil, valueOut: &v) == noErr ? (v?.takeRetainedValue() as? Bool) : nil
+        return (s, hw != false)
+    }
+
+    private func ensureSessions(eyeW: Int, eyeH: Int) -> (VTCompressionSession, VTCompressionSession)? {
+        var notifyArgs: (Int, Int, Bool)?
+        var oldL: VTCompressionSession?
+        var oldR: VTCompressionSession?
+        sessionLock.lock()
+        if let ls = leftSession, let rs = rightSession,
+           encW == eyeW, encH == eyeH, sessionPreferredHevc == preferredHevc {
+            sessionLock.unlock()
+            return (ls, rs)
+        }
+        oldL = leftSession
+        oldR = rightSession
+        leftSession = nil
+        rightSession = nil
+        encW = eyeW
+        encH = eyeH
+        let targetPreferredHevc = preferredHevc
+
+        let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
+        let codecs = targetPreferredHevc ? [true, false] : [false, true]
+        let specs: [CFDictionary?] = [lowLatency, nil]
+        var cpuFallback: (VTCompressionSession, VTCompressionSession, Bool)?
+        var chosen: (VTCompressionSession, VTCompressionSession, Bool)?
+
+        search: for hevc in codecs {
+            for spec in specs {
+                guard let (ls, lHw) = createEyeSession(width: eyeW, height: eyeH, hevc: hevc, spec: spec) else { continue }
+                guard let (rs, rHw) = createEyeSession(width: eyeW, height: eyeH, hevc: hevc, spec: spec) else {
+                    VTCompressionSessionInvalidate(ls)
+                    continue
+                }
+                if lHw && rHw {
+                    chosen = (ls, rs, hevc)
+                    break search
+                }
+                if cpuFallback == nil {
+                    cpuFallback = (ls, rs, hevc)
+                } else {
+                    VTCompressionSessionInvalidate(ls)
+                    VTCompressionSessionInvalidate(rs)
+                }
+            }
+        }
+        if chosen != nil {
+            if let fb = cpuFallback {
+                VTCompressionSessionInvalidate(fb.0)
+                VTCompressionSessionInvalidate(fb.1)
+            }
+        } else {
+            chosen = cpuFallback
+        }
+        guard let (ls, rs, chosenHevc) = chosen else {
+            sessionLock.unlock()
+            if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+            if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+            return nil
+        }
+
+        let perEyeBps = max(5_000_000, currentBitrate / 2)
+        configureSession(ls, hevc: chosenHevc, perEyeBps: perEyeBps)
+        configureSession(rs, hevc: chosenHevc, perEyeBps: perEyeBps)
+        leftSession = ls
+        rightSession = rs
+        sessionPreferredHevc = targetPreferredHevc
+        actualHevc = chosenHevc
+        print("[vd] Per-eye encoder ready: 2x \(eyeW)x\(eyeH) \(chosenHevc ? "HEVC" : "H.264") @ \(perEyeBps / 1_000_000) Mbps/eye")
+
+        if eyeW != notifiedW || eyeH != notifiedH || chosenHevc != notifiedHevc {
+            notifiedW = eyeW
+            notifiedH = eyeH
+            notifiedHevc = chosenHevc
+            notifyArgs = (eyeW, eyeH, chosenHevc)
+        }
+        sessionLock.unlock()
+
+        if let oldL { leftEncQ.async { VTCompressionSessionInvalidate(oldL) } }
+        if let oldR { rightEncQ.async { VTCompressionSessionInvalidate(oldR) } }
+        requestRecovery()
+        if let (nw, nh, nHevc) = notifyArgs {
+            vd.sendReconfigure(eyeW: nw, eyeH: nh, hevc: nHevc)
+        }
+        return (ls, rs)
+    }
+
+    private func dequeueEyeBuffersLocked(eyeW: Int, eyeH: Int, format: OSType) -> (CVPixelBuffer, CVPixelBuffer)? {
+        if eyePool == nil || poolEyeW != eyeW || poolEyeH != eyeH || poolFmt != format {
+            let pbAttrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: format,
+                kCVPixelBufferWidthKey as String: eyeW,
+                kCVPixelBufferHeightKey as String: eyeH,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 6]
+            var np: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, pbAttrs as CFDictionary, &np) == kCVReturnSuccess {
+                eyePool = np
+                poolEyeW = eyeW
+                poolEyeH = eyeH
+                poolFmt = format
+                nv12TexCache.removeAll(keepingCapacity: true)
+                bgraTexCache.removeAll(keepingCapacity: true)
+                CVMetalTextureCacheFlush(texCache, 0)
+            } else {
+                return nil
+            }
+        }
+        guard let pool = eyePool else { return nil }
+        var lOut: CVPixelBuffer?, rOut: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &lOut) == kCVReturnSuccess, let lPb = lOut,
+              CVPixelBufferPoolCreatePixelBuffer(nil, pool, &rOut) == kCVReturnSuccess, let rPb = rOut else {
+            return nil
+        }
+        return (lPb, rPb)
+    }
+
+    func clearTextureCaches() {
+        poolLock.lock()
+        nv12TexCache.removeAll(keepingCapacity: true)
+        bgraTexCache.removeAll(keepingCapacity: true)
+        CVMetalTextureCacheFlush(texCache, 0)
+        poolLock.unlock()
+    }
+
+    private func nv12TexturesLocked(for pb: CVPixelBuffer, width: Int, height: Int) -> (y: MTLTexture, uv: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            if sid != 0, let hit = nv12TexCache[sid], hit.w == width, hit.h == height {
+                return (hit.y, hit.uv, [pb, hit.y, hit.uv])
+            }
+            let dy = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
+            dy.storageMode = .shared
+            dy.usage = [.shaderRead, .shaderWrite]
+            let duv = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg8Unorm, width: width / 2, height: height / 2, mipmapped: false)
+            duv.storageMode = .shared
+            duv.usage = [.shaderRead, .shaderWrite]
+            if let ty = device.makeTexture(descriptor: dy, iosurface: surf, plane: 0),
+               let tuv = device.makeTexture(descriptor: duv, iosurface: surf, plane: 1) {
+                if sid != 0 {
+                    if nv12TexCache.count >= 32 { nv12TexCache.removeAll(keepingCapacity: true) }
+                    nv12TexCache[sid] = (width, height, ty, tuv)
+                }
+                return (ty, tuv, [pb, ty, tuv])
+            }
+        }
+        var cY: CVMetalTexture?, cUV: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .r8Unorm, width, height, 0, &cY) == kCVReturnSuccess,
+              CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .rg8Unorm, width / 2, height / 2, 1, &cUV) == kCVReturnSuccess,
+              let cY, let cUV,
+              let ty = CVMetalTextureGetTexture(cY),
+              let tuv = CVMetalTextureGetTexture(cUV) else {
+            return nil
+        }
+        return (ty, tuv, [cY, cUV])
+    }
+
+    private func bgraTextureLocked(for pb: CVPixelBuffer, width: Int, height: Int) -> (tex: MTLTexture, keep: [AnyObject])? {
+        if let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            let sid = IOSurfaceGetID(surf)
+            if sid != 0, let hit = bgraTexCache[sid], hit.w == width, hit.h == height {
+                return (hit.tex, [pb, hit.tex])
+            }
+            let td = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            td.storageMode = .shared
+            td.usage = [.shaderRead, .shaderWrite]
+            if let tex = device.makeTexture(descriptor: td, iosurface: surf, plane: 0) {
+                if sid != 0 {
+                    if bgraTexCache.count >= 32 { bgraTexCache.removeAll(keepingCapacity: true) }
+                    bgraTexCache[sid] = (width, height, tex)
+                }
+                return (tex, [pb, tex])
+            }
+        }
+        var cB: CVMetalTexture?
+        guard CVMetalTextureCacheCreateTextureFromImage(nil, texCache, pb, nil, .bgra8Unorm, width, height, 0, &cB) == kCVReturnSuccess,
+              let cB,
+              let tex = CVMetalTextureGetTexture(cB) else {
+            return nil
+        }
+        return (tex, [cB])
+    }
+
+    func encode(_ pb: CVPixelBuffer, frameNo: Int64, poseId: UInt32, forceKey: Bool, start: UInt64,
+                onlyVD: Bool, onDone: (() -> Void)?) {
+        let state = DualJoinState()
+        func fireDoneOnce() {
+            state.lock.lock()
+            let shouldFire = !state.doneFired
+            state.doneFired = true
+            state.lock.unlock()
+            if shouldFire { onDone?() }
+        }
+
+        let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
+        let planeCount = CVPixelBufferGetPlaneCount(pb)
+        let isBiPlanar = planeCount == 2
+        let eyeW = isBiPlanar ? ((pbW / 2) & ~1) : (pbW / 2)
+        let eyeH = isBiPlanar ? (pbH & ~1) : pbH
+        guard eyeW >= 64, eyeH >= 64 else { fireDoneOnce(); return }
+
+        guard let (ls, rs) = ensureSessions(eyeW: eyeW, eyeH: eyeH) else {
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+
+        guard let cb = queue.makeCommandBuffer(),
+              let blit = cb.makeBlitCommandEncoder() else {
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+
+        let fmt = CVPixelBufferGetPixelFormatType(pb)
+        var keepTextures: [AnyObject] = []
+        let leftPb: CVPixelBuffer
+        let rightPb: CVPixelBuffer
+
+        poolLock.lock()
+        guard let (lPb, rPb) = dequeueEyeBuffersLocked(eyeW: eyeW, eyeH: eyeH, format: fmt) else {
+            poolLock.unlock()
+            blit.endEncoding()
+            requestRecovery()
+            fireDoneOnce()
+            return
+        }
+        leftPb = lPb
+        rightPb = rPb
+
+        if isBiPlanar {
+            let uvW = eyeW / 2, uvH = eyeH / 2
+            guard let srcTex = nv12TexturesLocked(for: pb, width: pbW, height: pbH),
+                  let leftTex = nv12TexturesLocked(for: leftPb, width: eyeW, height: eyeH),
+                  let rightTex = nv12TexturesLocked(for: rightPb, width: eyeW, height: eyeH) else {
+                poolLock.unlock()
+                blit.endEncoding()
+                requestRecovery()
+                fireDoneOnce()
+                return
+            }
+            poolLock.unlock()
+            keepTextures = srcTex.keep + leftTex.keep + rightTex.keep
+            let ySize = MTLSize(width: eyeW, height: eyeH, depth: 1)
+            let uvSize = MTLSize(width: uvW, height: uvH, depth: 1)
+            blit.copy(from: srcTex.y, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: ySize,
+                      to: leftTex.y, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.uv, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: uvSize,
+                      to: leftTex.uv, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.y, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: ySize,
+                      to: rightTex.y, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.uv, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: uvW, y: 0, z: 0), sourceSize: uvSize,
+                      to: rightTex.uv, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        } else {
+            guard let srcTex = bgraTextureLocked(for: pb, width: pbW, height: pbH),
+                  let leftTex = bgraTextureLocked(for: leftPb, width: eyeW, height: eyeH),
+                  let rightTex = bgraTextureLocked(for: rightPb, width: eyeW, height: eyeH) else {
+                poolLock.unlock()
+                blit.endEncoding()
+                requestRecovery()
+                fireDoneOnce()
+                return
+            }
+            poolLock.unlock()
+            keepTextures = srcTex.keep + leftTex.keep + rightTex.keep
+            let size = MTLSize(width: eyeW, height: eyeH, depth: 1)
+            blit.copy(from: srcTex.tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: size,
+                      to: leftTex.tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+            blit.copy(from: srcTex.tex, sourceSlice: 0, sourceLevel: 0, sourceOrigin: MTLOrigin(x: eyeW, y: 0, z: 0), sourceSize: size,
+                      to: rightTex.tex, destinationSlice: 0, destinationLevel: 0, destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        }
+        blit.endEncoding()
+
+        tagRec709(leftPb)
+        tagRec709(rightPb)
+
+        let effectiveKey = forceKey || takePendingRecovery()
+        let props: CFDictionary? = effectiveKey ? Self.forceKeyProps : nil
+        let pts = CMTime(value: frameNo, timescale: CMTimeScale(FPS))
+
+        cb.addCompletedHandler { [weak self] cmdBuf in
+            withExtendedLifetime((pb, keepTextures)) {
+                guard let self else { fireDoneOnce(); return }
+                guard cmdBuf.status == .completed else {
+                    self.requestRecovery()
+                    fireDoneOnce()
+                    return
+                }
+                let encT = DispatchTime.now().uptimeNanoseconds
+
+                func finishEye(isLeft: Bool, res: (Data, Bool)?) {
+                    state.lock.lock()
+                    if isLeft {
+                        if state.leftDone { state.lock.unlock(); return }
+                        state.leftRes = res
+                        state.leftDone = true
+                    } else {
+                        if state.rightDone { state.lock.unlock(); return }
+                        state.rightRes = res
+                        state.rightDone = true
+                    }
+                    let ready = state.leftDone && state.rightDone
+                    let l = state.leftRes
+                    let r = state.rightRes
+                    state.lock.unlock()
+                    guard ready else { return }
+
+                    fireDoneOnce()
+
+                    guard let (lData, lKey) = l, let (rData, rKey) = r, lKey == rKey else {
+                        self.requestRecovery()
+                        return
+                    }
+                    let encDoneNs = DispatchTime.now().uptimeNanoseconds
+                    let encNs = encDoneNs >= encT ? (encDoneNs - encT) : 0
+                    let encMs = Double(encNs) / 1e6
+                    if onlyVD {
+                        Perf.shared.addEnc(encMs)
+                        DisplayLock.shared.noteMacEncode(encMs)
+                        AdaptiveRelease.shared.encoded(t: encDoneNs, durationNs: encNs)
+                    }
+                    let elapsedNs = encDoneNs >= start ? (encDoneNs - start) : 0
+                    let elapsed = Double(elapsedNs) / 100_000.0
+                    let elapsedU16 = UInt16(min(65535.0, elapsed))
+                    self.vd.sendVideoDual(eye0: lData, eye1: rData, poseId: poseId, isKey: lKey && rKey, elapsedTenths: elapsedU16)
+                }
+
+                func encodeEye(session: VTCompressionSession, buffer: CVPixelBuffer, isLeft: Bool) {
+                    let st = VTCompressionSessionEncodeFrame(
+                        session, imageBuffer: buffer, presentationTimeStamp: pts, duration: .invalid,
+                        frameProperties: props, infoFlagsOut: nil
+                    ) { status, _, sb in
+                        if status == noErr, let sb, let res = Encoder.toAnnexB(sb) {
+                            finishEye(isLeft: isLeft, res: res)
+                        } else {
+                            finishEye(isLeft: isLeft, res: nil)
+                        }
+                    }
+                    if st != noErr {
+                        finishEye(isLeft: isLeft, res: nil)
+                    }
+                }
+
+                self.leftEncQ.async { encodeEye(session: ls, buffer: leftPb, isLeft: true) }
+                self.rightEncQ.async { encodeEye(session: rs, buffer: rightPb, isLeft: false) }
+            }
+        }
+        cb.commit()
     }
 }
 
@@ -2242,11 +4754,13 @@ final class GameProfiles {
     private(set) var activeK = 1.0         // campo de visión del juego abierto (lo que se le pidió)
     private var autoN = 0, autoFps = 0.0, autoGame = 0.0, autoHz = 0.0, autoSince = 0.0
     private var mtime: Date?
+    private let watcher = VnodeWatcher(path: "perfiles_juegos.json")
     /// Juegos que solo muestran sus controles y punteros con controles de Vive (vale si no se eligió otra cosa)
     static let viveByDefault: Set<String> = ["Kayak VR"]
     init() { reload() }
     /// Lee el archivo si cambió (VRmin Host también lo edita, desde sus Ajustes)
     private func reload() {
+        guard watcher.takeDirty() else { return }
         let t = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
         guard t != mtime else { return }
         mtime = t
@@ -2255,6 +4769,7 @@ final class GameProfiles {
     private func save() {
         if let d = try? JSONEncoder().encode(data) { try? d.write(to: file) }
         mtime = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+        watcher.markDirty()
     }
     /// Lo que vale para un juego: lo de todos los juegos con lo suyo encima
     func effective(_ key: String) -> (scale: Double, auto: Bool, fovk: Double, index: Bool, vive: Bool) {
@@ -2423,6 +4938,9 @@ final class GameLink {
     var configLine: String { GameProfiles.shared.configLine(fps: halfRate ? FPS / 2 : FPS, hello: false) }
     /// Mensajes para la app del Quest (la vibración de los controles)
     var sendNative: (Data) -> Void = { _ in }
+    var sendHaptic: ((Data) -> Void)?
+    var onClientChange: ((Bool) -> Void)?
+    var hasConnectedClients: Bool { lock.lock(); defer { lock.unlock() }; return !clients.isEmpty }
     /// La conexión del driver de SteamVR (-1: no hay): con SteamVR real el Quest muestra tus manos reales en el juego
     private var steamVRFd: Int32 = -1
     var steamVROn: Bool { lock.lock(); defer { lock.unlock() }; return steamVRFd >= 0 }
@@ -2436,6 +4954,21 @@ final class GameLink {
     private let lock = NSLock()
     private let frameLock = NSLock()
     private let encodeQueue = DispatchQueue(label: "game-encode", qos: .userInteractive)
+    private let releaseQueue = DispatchQueue(label: "game-slot-release", qos: .userInteractive)
+    private func scheduleSlotRelease(_ free: SlotRelease) {
+        if shared.inFlightCount <= 1 || AdaptiveRelease.shared.throttleNs == 0 {
+            free.fire()
+            return
+        }
+        let holdNs = AdaptiveRelease.shared.recommendedHoldNs(now: DispatchTime.now().uptimeNanoseconds)
+        if holdNs > 200_000 {
+            releaseQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(holdNs))) {
+                free.fire()
+            }
+        } else {
+            free.fire()
+        }
+    }
     /// Para diagnóstico: en qué paso está el lector del juego y desde cuándo
     private var stage = "esperando"
     private var stageSince = DispatchTime.now().uptimeNanoseconds
@@ -2465,9 +4998,11 @@ final class GameLink {
                 kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+            let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 6]
             var np: CVPixelBufferPool?
-            if CVPixelBufferPoolCreate(nil, nil, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
+            if CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, nv12Attrs as CFDictionary, &np) == kCVReturnSuccess {
                 nv12Pool = np; nv12PoolW = width; nv12PoolH = height
+                Foveator.shared?.resetPixelBufferTextureCache()
             }
         }
         guard let np = nv12Pool else { return nil }
@@ -2486,8 +5021,9 @@ final class GameLink {
             kCVPixelBufferHeightKey as String: H,
             kCVPixelBufferMetalCompatibilityKey as String: true,
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()]
+        let poolAttrs: [String: Any] = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
         var p: CVPixelBufferPool?
-        CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &p)
+        CVPixelBufferPoolCreate(nil, poolAttrs as CFDictionary, attrs as CFDictionary, &p)
         pool = p
         _ = nv12Buffer(width: W, height: H)
     }
@@ -2559,10 +5095,12 @@ final class GameLink {
                 // programa con VR mientras sigue abierto: The Lab abre Robot Repair)
                 setAcceptStage("anotando la conexión")
                 lock.lock(); clients[c] = 0; let total = clients.count; lock.unlock()
+                if total == 1 { onClientChange?(true) }
                 setAcceptStage("abriendo su hilo")
                 Thread.detachNewThread { [self] in
                     Thread.current.qualityOfService = .userInteractive   // (la GPU de Apple atiende antes el trabajo de hilos con más prioridad)
                     print("[juego] Un juego se conectó a QuestVRBridge (conexiones abiertas: \(total))")
+                    AdaptiveRelease.shared.reset()
                     sendTo(c, Data(configLine.utf8))
                     shared.requestKey()
                     readLoop(c)
@@ -2571,7 +5109,10 @@ final class GameLink {
                     if wasSteamVR { sendSteamVR() }
                     Darwin.close(c)
                     print("[juego] Conexión con un juego cerrada (quedan: \(left))")
-                    if left == 0 { GameProfiles.shared.end(); hideSteamSoon() }
+                    if left == 0 {
+                        AdaptiveRelease.shared.reset(); HostFrameGen.shared?.resetHistory(); GameProfiles.shared.end(); hideSteamSoon()
+                        onClientChange?(false)
+                    }
                 }
             }
         }
@@ -2590,77 +5131,116 @@ final class GameLink {
 
     /// Bytes que quedaron sin entregar a cada conexión (nunca esperamos a nadie).
     private var pending: [Int32: Data] = [:]
+    private var fdsScratch: [Int32] = []
 
     /// Envía sin bloquear jamás. Si una conexión no lee (por ejemplo, una copia del juego
     /// congelada), sus datos se acumulan aparte y las demás conexiones no se enteran.
     private func sendTo(_ fd: Int32, _ line: Data) {
-        lock.lock(); defer { lock.unlock() }
-        guard clients[fd] != nil else { return }
-        var buf = pending[fd] ?? Data()
-        if buf.count > 64 * 1024 {
-            // Lleva rato sin leer: descartamos lo viejo; la próxima pose completa reemplaza a todo
-            if (clients[fd] ?? 0) > 600 { Darwin.shutdown(fd, SHUT_RDWR) }
-            clients[fd] = (clients[fd] ?? 0) + 1
+        lock.lock()
+        sendToLocked(fd, line)
+        lock.unlock()
+    }
+
+    private func sendToLocked(_ fd: Int32, _ line: Data) {
+        guard let failCount = clients[fd] else { return }
+        if var buf = pending[fd] {
+            if buf.count > 64 * 1024 {
+                // Lleva rato sin leer: descartamos lo viejo; la próxima pose completa reemplaza a todo
+                if failCount > 600 { Darwin.shutdown(fd, SHUT_RDWR) }
+                clients[fd] = failCount + 1
+                return
+            }
+            buf.append(line)
+            buf.append(0x0A)
+            let n = buf.withUnsafeBytes { raw -> Int in
+                Darwin.send(fd, raw.baseAddress!, raw.count, Int32(MSG_DONTWAIT))
+            }
+            if n >= buf.count {
+                pending[fd] = nil
+                clients[fd] = 0
+            } else {
+                if n > 0 { buf.removeFirst(n) }
+                pending[fd] = buf
+                clients[fd] = failCount + 1
+            }
             return
         }
-        buf.append(line)
-        buf.append(0x0A)
-        let n = buf.withUnsafeBytes { raw -> Int in
-            Darwin.send(fd, raw.baseAddress!, raw.count, Int32(MSG_DONTWAIT))
+
+        // Fast path: pending[fd] == nil -> zero-alloc writev([line, 0x0A])
+        var nl: UInt8 = 0x0A
+        let lineLen = line.count
+        let total = lineLen + 1
+        let n: Int = line.withUnsafeBytes { raw in
+            withUnsafeMutablePointer(to: &nl) { nlPtr in
+                let hasLine = lineLen > 0 && raw.baseAddress != nil
+                var iov = hasLine
+                    ? (iovec(iov_base: UnsafeMutableRawPointer(mutating: raw.baseAddress), iov_len: lineLen),
+                       iovec(iov_base: UnsafeMutableRawPointer(nlPtr), iov_len: 1))
+                    : (iovec(iov_base: UnsafeMutableRawPointer(nlPtr), iov_len: 1), iovec())
+                let iovCnt: Int32 = hasLine ? 2 : 1
+                return withUnsafeMutableBytes(of: &iov) { iovRaw in
+                    let iovPtr = iovRaw.baseAddress!.assumingMemoryBound(to: iovec.self)
+                    while true {
+                        let r = Darwin.writev(fd, iovPtr, iovCnt)
+                        if r < 0 && errno == EINTR { continue }
+                        return r
+                    }
+                }
+            }
         }
-        if n >= buf.count {
-            pending[fd] = nil
+        if n >= total {
             clients[fd] = 0
         } else {
-            if n > 0 { buf.removeFirst(n) }
-            pending[fd] = buf
-            clients[fd] = (clients[fd] ?? 0) + 1
+            let wrote = max(0, n)
+            var rem = Data(capacity: total - wrote)
+            if wrote < lineLen {
+                rem.append(line[(line.startIndex + wrote)...])
+            }
+            rem.append(0x0A)
+            pending[fd] = rem
+            clients[fd] = failCount + 1
         }
     }
 
     func sendLine(_ line: Data) {
-        lock.lock(); let fds = Array(clients.keys); lock.unlock()
-        for fd in fds { sendTo(fd, line) }
-    }
-
-    private func readExact(_ fd: Int32, _ p: UnsafeMutableRawPointer, _ n: Int) -> Bool {
-        var off = 0
-        while off < n {
-            let r = Darwin.recv(fd, p + off, n - off, 0)
-            if r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                // (la conexión no bloquea: se espera a que lleguen datos, sin ningún candado tomado)
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                _ = poll(&pfd, 1, -1)
-                continue
-            }
-            if r <= 0 { return false }
-            off += r
+        lock.lock()
+        fdsScratch.removeAll(keepingCapacity: true)
+        fdsScratch.append(contentsOf: clients.keys)
+        for fd in fdsScratch {
+            sendToLocked(fd, line)
         }
-        return true
+        lock.unlock()
     }
 
     private func readLoop(_ fd: Int32) {
-        var buf = [UInt8](repeating: 0, count: 16 << 20)
+        let rx = BufferedIpcReader(capacity: 4096, nonBlocking: true)
+        var buf = [UInt8](repeating: 0, count: 4096)
         var hdr = [UInt8](repeating: 0, count: 4)
         // Memoria compartida con el runtime (archivo mapeado): los cuadros no pasan por la red
         var mapping: FrameMapping?
         var shmSlot = 0
         var shmBuf: MTLBuffer? = nil   // (la misma memoria compartida, vista por la GPU)
         var gpuTex: [MTLTexture] = []   // copia directa: las texturas compartidas del juego (una por lugar)
+        var gpuTexSync: [(MTLSharedEvent, UInt64)?] = []
+        var gpuSharedFence: MTLSharedEvent? = nil
+        var lastWaitVal: [UInt64] = [0, 0, 0]
+        defer { gpuTexSync.removeAll(); gpuSharedFence = nil }
         while true {
             setStage("leyendo cabecera")
-            guard hdr.withUnsafeMutableBytes({ readExact(fd, $0.baseAddress!, 4) }) else { return }
+            guard hdr.withUnsafeMutableBytes({ rx.readExact(fd, into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: 4) }) else { return }
             setStage("leyendo imagen")
             let n = Int(hdr[0]) << 24 | Int(hdr[1]) << 16 | Int(hdr[2]) << 8 | Int(hdr[3])
             if n <= 0 || n > 128 << 20 { return }
             if n > buf.count { buf = [UInt8](repeating: 0, count: n) }
-            guard buf.withUnsafeMutableBytes({ readExact(fd, $0.baseAddress!, n) }) else { return }
+            guard buf.withUnsafeMutableBytes({ rx.readExact(fd, into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), count: n) }) else { return }
             switch buf[0] {
             case 3:
                 print("[juego] " + (String(bytes: buf[1..<n], encoding: .utf8) ?? "?"))
             case 14:
                 // Vibración de un control: el runtime ya la manda como mensaje para el Quest
-                var d = Data([3]); d.append(contentsOf: buf[1..<n]); sendNative(d)
+                let hapticData = Data(buf[1..<n])
+                var d = Data([3]); d.append(hapticData); sendNative(d)
+                sendHaptic?(hapticData)
             case 7:
                 Perf.shared.setRuntime(Data(buf[1..<n]))
                 GameProfiles.shared.autoTick(Data(buf[1..<n]))
@@ -2683,6 +5263,9 @@ final class GameLink {
                 shmBuf = nil
                 mapping = nil
                 gpuTex.removeAll()
+                gpuTexSync.removeAll()
+                gpuSharedFence = nil
+                lastWaitVal = [0, 0, 0]
                 var path = rawPath
                 var f = open(path, O_RDWR)
                 if f < 0, rawPath.hasPrefix("/home/user/prefix/"),
@@ -2740,7 +5323,9 @@ final class GameLink {
                     if let shmBuf, !Vigia.shared.on {
                         let free = SlotRelease(state, mapping: mapping)
                         let source = GPUFrame.pixels(shmBuf, offset, buf[6] == 1)
-                        if !handleGPUFrame(source, poseId: poseId, ew: ew, eh: eh, quads: quads, release: free.fire) { free.fire() }
+                        if !handleGPUFrame(source, poseId: poseId, ew: ew, eh: eh, quads: quads, release: { [self] in
+                            self.scheduleSlotRelease(free)
+                        }) { free.fire() }
                         break
                     }
                     handlePixels(base, poseId: poseId, isRGBA: buf[6] == 1, ew: ew, eh: eh, quads: quads,
@@ -2755,17 +5340,38 @@ final class GameLink {
                 let gen = UInt32(buf[1]) << 24 | UInt32(buf[2]) << 16 | UInt32(buf[3]) << 8 | UInt32(buf[4])
                 let ew = Int(buf[5]) << 8 | Int(buf[6]), eh = Int(buf[7]) << 8 | Int(buf[8])
                 var list: [MTLTexture] = []
+                var syncList: [(MTLSharedEvent, UInt64)?] = []
                 if let dev = Foveator.shared?.dev {
                     for i in 0..<3 {
                         let bytes = buf[(10 + i * 56)..<(10 + i * 56 + 56)].prefix { $0 != 0 }
                         let name = String(decoding: bytes, as: UTF8.self)
-                        let opened = name.hasPrefix("NEPTUNE_DMTX_")
-                            ? NeptuneShare.open(name, device: dev)
-                            : GpuShare.open(name, device: dev)
-                        if let t = opened, t.width >= ew * 2, t.height >= eh { list.append(t) }
+                        if name.hasPrefix("NEPTUNE_DMTX_") {
+                            if let res = NeptuneShare.openWithSync(name, device: dev),
+                               res.texture.width >= ew * 2, res.texture.height >= eh {
+                                list.append(res.texture)
+                                syncList.append(res.waitEvent.map { ($0, res.waitValue) })
+                            }
+                        } else if let t = GpuShare.open(name, device: dev),
+                                  t.width >= ew * 2, t.height >= eh {
+                            list.append(t)
+                            syncList.append(nil)
+                        }
                     }
                 }
                 gpuTex = list.count == 3 ? list : []
+                gpuTexSync = list.count == 3 ? syncList : []
+                lastWaitVal = [0, 0, 0]
+                var sharedFence: MTLSharedEvent? = nil
+                if gpuTex.count == 3, n >= 10 + 3 * 56 + 56, let dev = Foveator.shared?.dev {
+                    let fbytes = buf[(10 + 3 * 56)..<(10 + 4 * 56)].prefix { $0 != 0 }
+                    let fenceName = String(decoding: fbytes, as: UTF8.self)
+                    if fenceName.hasPrefix("NEPTUNE_FENCE_") {
+                        sharedFence = NeptuneShare.openFence(fenceName, device: dev)
+                    }
+                }
+                gpuSharedFence = sharedFence
+                let allSynced = gpuTex.count == 3 && (gpuSharedFence != nil || gpuTexSync.allSatisfy { $0 != nil })
+                h[11] = allSynced ? 1 : 0   // gpuFlags: GPU_FLAG_SHARED_EVENT
                 h[6] = gen   // reserved[1]
                 OSMemoryBarrier()
                 h[5] = gpuTex.isEmpty ? 0x4c494146 : 0x31555047   // reserved[0]: «FAIL» o «GPU1»
@@ -2773,7 +5379,8 @@ final class GameLink {
                                      : "[juego] Copia directa activa: el cuadro del juego no sale de la GPU (\(ew)x\(eh) por ojo, \(list[0].pixelFormat.rawValue))")
             case 11, 13:
                 // Cuadro listo en una textura compartida (13: con paneles flotantes al principio de su lugar en la memoria)
-                guard n >= (buf[0] == 13 ? 12 : 11), let mapping else { break }
+                let baseHdr = buf[0] == 13 ? 12 : 11
+                guard n >= baseHdr, let mapping else { break }
                 let m = mapping.base
                 let slot = Int(buf[1])
                 guard slot < 3 else { break }
@@ -2789,7 +5396,25 @@ final class GameLink {
                     // (el lugar se libera apenas la GPU copió la imagen, así el juego no tiene que descartar cuadros
                     // mientras se termina de armar este)
                     let free = SlotRelease(state, mapping: mapping)
-                    let scheduled = handleGPUFrame(.texture(gpuTex[slot]), poseId: poseId, ew: ew, eh: eh, quads: quads, release: free.fire)
+                    let syncInfo = slot < gpuTexSync.count ? gpuTexSync[slot] : nil
+                    let effectiveWaitEvent = gpuSharedFence ?? syncInfo?.0
+                    var waitValue = gpuSharedFence != nil ? 0 : (syncInfo?.1 ?? 0)
+                    if n >= baseHdr + 8 {
+                        var msgWait: UInt64 = 0
+                        for k in 0..<8 { msgWait = (msgWait << 8) | UInt64(buf[baseHdr + k]) }
+                        if gpuSharedFence != nil {
+                            waitValue = msgWait
+                        } else if msgWait > lastWaitVal[slot] {
+                            lastWaitVal[slot] = msgWait
+                            waitValue = msgWait
+                        } else if lastWaitVal[slot] > 0 {
+                            waitValue = lastWaitVal[slot]
+                        }
+                    }
+                    let scheduled = handleGPUFrame(.texture(gpuTex[slot]), poseId: poseId, ew: ew, eh: eh, quads: quads,
+                                                   waitEvent: effectiveWaitEvent, waitValue: waitValue) { [self] in
+                        self.scheduleSlotRelease(free)
+                    }
                     frameLock.unlock()
                     if !scheduled { free.fire() }   // (solo si no se llegó a encolar en la GPU; si se encoló, cbFill lo libera al terminar la copia)
                 } else {
@@ -2857,8 +5482,8 @@ final class GameLink {
             vigiaSkip += 1
             if vigiaSkip % 20 != 0 { shared.endFrame(); return }
         }
-        if let fv = Foveator.shared, FOVEA.on || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
-            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        if let fv = Foveator.shared, FOVEA.on || Foveator.vdFoveationActive || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
+            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
             let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
             let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
             var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
@@ -2900,7 +5525,7 @@ final class GameLink {
         CVPixelBufferUnlockBaseAddress(pb, [])
         Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
         let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder
-        if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
+        if !FOVEA.on && !Foveator.vdFoveationActive && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
         hold(pb, poseId); encodeQueue.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start) }
     }
     /// Cuadro del juego que ya está en la GPU (copia directa)
@@ -2925,41 +5550,142 @@ final class GameLink {
         case pixels(MTLBuffer, Int, Bool)
     }
     private func handleGPUFrame(_ source: GPUFrame, poseId: UInt32, ew: Int, eh: Int, quads: [Foveator.GameQuad],
+                                waitEvent: MTLSharedEvent? = nil, waitValue: UInt64 = 0,
                                 release: @escaping () -> Void) -> Bool {
         guard ew > 0, eh > 0, let fv = Foveator.shared else { return false }
         if case let .texture(tex) = source, ew * 2 > tex.width || eh > tex.height { return false }
         frames += 1
         if frames == 1 { print("[juego] Primer cuadro recibido: \(ew)x\(eh) por ojo, copia directa en la GPU · se manda \(W)x\(H)") }
         shared.markGameFrame()
-        guard shared.beginFrame() else { Perf.shared.addDrop(); return false }   // el codificador está atrasado: descartar
+        let deferEncodeSlot = (waitEvent != nil && waitValue > 0)
+        if !deferEncodeSlot {
+            guard shared.beginFrame() else {
+                AdaptiveRelease.shared.superseded(t: DispatchTime.now().uptimeNanoseconds, count: 1)
+                Perf.shared.addDrop()
+                return false
+            }   // el codificador está atrasado: descartar
+        }
         let start = DispatchTime.now().uptimeNanoseconds
-        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
         let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
         let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
         var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
         if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
-        guard let pb = po else { shared.endFrame(); return false }
-        let fn = shared.nextFrameNo(), key = shared.takeKey(), enc = encoder, sh = shared, eq = encodeQueue
+        guard let pb = po else {
+            if !deferEncodeSlot { shared.endFrame() }
+            return false
+        }
+        final class RefCountedRelease: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count: Int
+            private let action: () -> Void
+            init(count: Int = 1, _ action: @escaping () -> Void) {
+                self.count = count
+                self.action = action
+            }
+            func retain() {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+            func releaseOne() {
+                let fire: Bool
+                lock.lock()
+                if count > 0 { count -= 1 }
+                fire = (count == 0)
+                lock.unlock()
+                if fire { action() }
+            }
+        }
+        let rects = eyeRects()
+        let srcRelease = RefCountedRelease(count: 1, release)
+        var fgDispatched = false
+        if let fg = HostFrameGen.shared {
+            _ = fg.pollConfig()
+            if fg.isEnabled, case let .texture(tex) = source {
+                let hasInterpSlot = deferEncodeSlot ? true : shared.beginFrame()
+                if hasInterpSlot {
+                    fgDispatched = true
+                    srcRelease.retain()
+                    if let interp = fg.prepareAndInterpolate(src: tex, ew: ew, eh: eh, poseId: poseId,
+                                                             waitEvent: waitEvent, waitValue: waitValue,
+                                                             onSourceRead: { srcRelease.releaseOne() }) {
+                        var poInterp: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
+                        if poInterp == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &poInterp) }
+                        if let pbInterp = poInterp {
+                            let interpPoseId = interp.poseId
+                            let interpEnc = encoder, interpSh = shared, interpEq = encodeQueue
+                            let completeInterp: (Bool, Double) -> Void = { gpuOk, gpuMs in
+                                guard gpuOk else {
+                                    if !deferEncodeSlot { interpSh.endFrame() }
+                                    return
+                                }
+                                let copiedNs = DispatchTime.now().uptimeNanoseconds
+                                if deferEncodeSlot && !interpSh.beginFrame() {
+                                    Perf.shared.addDrop()
+                                    return
+                                }
+                                let hostStart = (deferEncodeSlot && gpuMs > 0 && copiedNs > UInt64(gpuMs * 1_000_000))
+                                    ? (copiedNs - UInt64(gpuMs * 1_000_000)) : start
+                                Perf.shared.addMac(Double(copiedNs >= hostStart ? copiedNs - hostStart : 0) / 1e6)
+                                if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
+                                let fn = interpSh.nextFrameNo(), key = interpSh.takeKey()
+                                interpEq.async { interpEnc.encode(pbInterp, frameNo: fn, poseId: interpPoseId, forceKey: key, start: hostStart, headsetSgsr: useHeadsetUpscale) }
+                            }
+                            if !fv.warpTexture(interp.texture, ew: ew, eh: eh, rects: rects, into: pbInterp, quads: quads,
+                                               skipMacUpscale: useHeadsetUpscale, waitEvent: nil, waitValue: 0,
+                                               onSourceRead: nil, onComplete: completeInterp) {
+                                if !deferEncodeSlot { interpSh.endFrame() }
+                            }
+                        } else {
+                            if !deferEncodeSlot { shared.endFrame() }
+                        }
+                    } else {
+                        if !deferEncodeSlot { shared.endFrame() }
+                    }
+                }
+            }
+        }
+        let enc = encoder, sh = shared, eq = encodeQueue
         let complete: (Bool, Double) -> Void = { [weak self] gpuOk, gpuMs in
-            guard gpuOk else { sh.endFrame(); return }
-            Perf.shared.addMac(Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6)
+            guard gpuOk else {
+                if !deferEncodeSlot { sh.endFrame() }
+                return
+            }
+            let copiedNs = DispatchTime.now().uptimeNanoseconds
+            let hostNs = gpuMs > 0 ? UInt64(gpuMs * 1_000_000) : (copiedNs >= start ? copiedNs - start : 0)
+            AdaptiveRelease.shared.frame(id: UInt64(poseId), submit: start, copied: copiedNs, hostGpuNs: hostNs)
+            if deferEncodeSlot && !sh.beginFrame() {
+                AdaptiveRelease.shared.superseded(t: copiedNs, count: 1)
+                Perf.shared.addDrop()
+                return
+            }
+            let hostStart = (deferEncodeSlot && gpuMs > 0 && copiedNs > UInt64(gpuMs * 1_000_000))
+                ? (copiedNs - UInt64(gpuMs * 1_000_000)) : start
+            Perf.shared.addMac(Double(copiedNs >= hostStart ? copiedNs - hostStart : 0) / 1e6)
             if gpuMs > 0 { Perf.shared.addMacGpu(gpuMs) }
             self?.hold(pb, poseId, sgsr: useHeadsetUpscale)
-            if !FOVEA.on && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
-            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: start, headsetSgsr: useHeadsetUpscale) }
+            if !FOVEA.on && !Foveator.vdFoveationActive && VRRecorder.shared.isRecording { VRRecorder.shared.submitPixelBuffer(pb) }
+            let fn = sh.nextFrameNo(), key = sh.takeKey()
+            eq.async { enc.encode(pb, frameNo: fn, poseId: poseId, forceKey: key, start: hostStart, headsetSgsr: useHeadsetUpscale) }
         }
         let ok: Bool
         switch source {
         case let .texture(tex):
-            ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: eyeRects(), into: pb, quads: quads,
-                                skipMacUpscale: useHeadsetUpscale, onSourceRead: release, onComplete: complete)
+            ok = fv.warpTexture(tex, ew: ew, eh: eh, rects: rects, into: pb, quads: quads,
+                                skipMacUpscale: useHeadsetUpscale, waitEvent: waitEvent, waitValue: waitValue,
+                                onSourceRead: { srcRelease.releaseOne() }, onComplete: complete)
         case let .pixels(buffer, offset, rgba):
-            ok = fv.warpPixels(buffer.contents() + offset, ew: ew, eh: eh, isRGBA: rgba, rects: eyeRects(), into: pb,
+            ok = fv.warpPixels(buffer.contents() + offset, ew: ew, eh: eh, isRGBA: rgba, rects: rects, into: pb,
                                quads: quads, gpu: (buffer, offset), skipMacUpscale: useHeadsetUpscale,
-                               onSourceRead: release, onComplete: complete)
+                               onSourceRead: { srcRelease.releaseOne() }, onComplete: complete)
         }
-        if !ok { sh.endFrame() }
-        return ok
+        if !ok {
+            if !deferEncodeSlot { sh.endFrame() }
+            srcRelease.releaseOne()
+            return fgDispatched
+        }
+        return true
     }
     private var vigiaSkip = 0
     private var vigiaPool: CVPixelBufferPool?, vigiaPoolW = 0, vigiaPoolH = 0
@@ -2991,14 +5717,16 @@ final class GameLink {
         return pb
     }
 
+    private static let fullEyeRects: [SIMD4<Float>] = [SIMD4<Float>(0, 0, 1, 1), SIMD4<Float>(0, 0, 1, 1)]
     /// Dónde va la imagen de cada ojo dentro de la imagen completa: todo, o (con el campo de visión recortado) la parte del
     /// centro óptico de cada lente que el juego dibujó. Sale de la vista de cada ojo que manda el Quest (tangentes).
     private func eyeRects() -> [SIMD4<Float>] {
         let k = Float(GameProfiles.shared.activeK)
+        if k >= 0.999 { return Self.fullEyeRects }
         let xr = shared.xr
         return (0..<2).map { e -> SIMD4<Float> in
             let b = 1 + e * 11
-            guard k < 0.999, xr.count > b + 10 else { return SIMD4<Float>(0, 0, 1, 1) }
+            guard xr.count > b + 10 else { return SIMD4<Float>(0, 0, 1, 1) }
             let tl = xr[b + 7], tr = xr[b + 8], td = xr[b + 9], tu = xr[b + 10]
             guard tr - tl > 0.1, tu - td > 0.1 else { return SIMD4<Float>(0, 0, 1, 1) }
             let cx = -tl / (tr - tl), cy = tu / (tu - td)
@@ -3468,10 +6196,19 @@ final class AudioTap {
     private var muteMac: Bool
     private var global = false
     var deskActive: () -> Bool = { false }   // hay una ventana del Quest conectada mirando la Mac
+    var vdDesktopAudio: () -> Bool = { false }
     var gameActive: () -> Bool = { false }
     var questConnected: () -> Bool = { false }
     private let ioQueue = DispatchQueue(label: "audio-io", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "audio-send", qos: .userInteractive)
+    private let caQueue = DispatchQueue(label: "vr.audio.ca", qos: .utility)
+    private let procCacheLock = NSLock()
+    private var wineProcsDirty = true
+    private var selfProcsDirty = true
+    private var cachedWineProcs: [AudioObjectID] = []
+    private var cachedSelfProcs: [AudioObjectID] = []
+    private var procListenerInstalled = false
+    private var procListenerBlock: AudioObjectPropertyListenerBlock?
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
@@ -3481,6 +6218,7 @@ final class AudioTap {
     private var interleaved = true
     // Acumulador (solo se usa en ioQueue)
     private var acc: [Int16] = []
+    private var accHead = 0
     private var peak: Float = 0
     private let peakLock = NSLock()
     private var targetGain: Float = 1.0
@@ -3548,29 +6286,72 @@ final class AudioTap {
         return out.sorted()
     }
 
+    private func installProcessListListener() {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self else { return }
+            self.procCacheLock.lock()
+            self.wineProcsDirty = true
+            self.selfProcsDirty = true
+            self.procCacheLock.unlock()
+        }
+        let st = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, caQueue, block)
+        procCacheLock.lock()
+        procListenerInstalled = (st == noErr)
+        if st == noErr { procListenerBlock = block }
+        procCacheLock.unlock()
+    }
+
+    private func cachedWineProcesses() -> [AudioObjectID] {
+        procCacheLock.lock()
+        let needRefresh = wineProcsDirty || !procListenerInstalled
+        if needRefresh { wineProcsDirty = false }
+        let existing = cachedWineProcs
+        procCacheLock.unlock()
+        guard needRefresh else { return existing }
+        let updated = wineProcesses()
+        procCacheLock.lock()
+        cachedWineProcs = updated
+        procCacheLock.unlock()
+        return updated
+    }
+
+    private func cachedSelfAudioProcesses() -> [AudioObjectID] {
+        procCacheLock.lock()
+        let needRefresh = selfProcsDirty || !procListenerInstalled
+        if needRefresh { selfProcsDirty = false }
+        let existing = cachedSelfProcs
+        procCacheLock.unlock()
+        guard needRefresh else { return existing }
+        let updated = selfAudioProcesses()
+        procCacheLock.lock()
+        cachedSelfProcs = updated
+        procCacheLock.unlock()
+        return updated
+    }
+
     func start() {
+        installProcessListListener()
         Thread.detachNewThread { [self] in
             var lastKey = ""
             var tick = 0
             while true {
-                if global {
-                    let v = MacSystemState.shared.volume()
-                    let g: Float = v.muted ? 0.0 : pow(max(0.0, min(1.0, v.vol)), 1.35)
-                    gainLock.lock(); targetGain = g; gainLock.unlock()
-                } else {
-                    gainLock.lock(); targetGain = 1.0; gainLock.unlock()
-                }
-                if tick % 10 == 0 {
+                if tick == 0 {
                     OverlayConfig.shared.pollConfigFile()
                     // Only tap/mute Wine audio when a VR game is actually active and a Quest is connected
                     // (never hijack/mute desktop-mode games while the VR server idles in the background!).
                     let inVRGame = gameActive() && questConnected()
-                    let wantGlobal = (!inVRGame && DESK_AUDIO != 0 && deskActive()) || (inVRGame && DESK_AUDIO != 0 && !Vigia.shared.on)
+                    let wantVdDesktop = !inVRGame && vdDesktopAudio()
+                    let wantGlobal = wantVdDesktop || (!inVRGame && DESK_AUDIO != 0 && deskActive()) || (inVRGame && DESK_AUDIO != 0 && !Vigia.shared.on)
                     let wantVRGameAudio = inVRGame && gameEnabled && !Vigia.shared.on
                     let wantRecAudio = inVRGame && VRRecorder.shared.wantsGameAudio && !Vigia.shared.on
-                    let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? wineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
-                    let exclude = wantGlobal ? selfAudioProcesses() : []
-                    let mute = wantGlobal ? DESK_AUDIO == 1 : (wantVRGameAudio ? gameMute : false)
+                    let procs = wantGlobal ? [] : ((wantVRGameAudio || wantRecAudio) ? cachedWineProcesses() : [])   // (Modo Centinela: el sonido queda en la Mac)
+                    let exclude = wantGlobal ? cachedSelfAudioProcesses() : []
+                    let mute = wantGlobal ? (wantVdDesktop ? (DESK_AUDIO == 0 ? gameMute : DESK_AUDIO == 1) : DESK_AUDIO == 1) : (wantVRGameAudio ? gameMute : false)
                     let key = "\(wantGlobal)|\(mute)|\(procs)|\(exclude)"
                     if key != lastKey {
                         lastKey = key
@@ -3587,8 +6368,17 @@ final class AudioTap {
                     }
                     checkSilence()
                 }
-                tick &+= 1
-                usleep(100_000)
+                if global {
+                    let v = MacSystemState.shared.volume()
+                    let g: Float = v.muted ? 0.0 : pow(max(0.0, min(1.0, v.vol)), 1.35)
+                    gainLock.lock(); targetGain = g; gainLock.unlock()
+                    tick = (tick + 1) % 10
+                    usleep(100_000)
+                } else {
+                    gainLock.lock(); targetGain = 1.0; gainLock.unlock()
+                    tick = 0
+                    usleep(1_000_000)
+                }
             }
         }
     }
@@ -3650,7 +6440,7 @@ final class AudioTap {
             print("[audio] La salida de la Mac va a \(Int(nominal)) Hz (el tap decía \(Int(rate)) Hz): se usa \(Int(nominal)) Hz")
             rate = nominal
         }
-        ioQueue.sync { acc.removeAll(keepingCapacity: true) }
+        ioQueue.sync { acc.removeAll(keepingCapacity: true); accHead = 0 }
         err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, ioQueue) { [weak self] _, inData, _, _, _ in
             self?.process(inData)
         }
@@ -3692,20 +6482,39 @@ final class AudioTap {
         // Send 5 ms chunks (240 frames @ 48 kHz) instead of 20 ms so Quest's low-latency 20 ms
         // jitter buffer never starves between bursts.
         let chunk = max(128, Int(rate / 200)) * 2
-        while acc.count >= chunk {
+        while acc.count - accHead >= chunk {
             if VRRecorder.shared.wantsGameAudio {
-                VRRecorder.shared.feedGameAudio(acc, count: chunk, sampleRate: rate)
+                VRRecorder.shared.feedGameAudio(acc[accHead..<(accHead + chunk)], sampleRate: rate)
             }
             if global || gameEnabled {
-                var payload = Data([2, 0, 0, 0])
-                var rBE = UInt32(rate).bigEndian
-                payload.append(Data(bytes: &rBE, count: 4))
-                acc.withUnsafeBufferPointer { payload.append(UnsafeBufferPointer(start: $0.baseAddress, count: chunk)) }
+                let byteCount = chunk * 2
+                var payload = Data(count: 8 + byteCount)
+                let rateVal = UInt32(rate)
+                payload.withUnsafeMutableBytes { dst in
+                    guard let p = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    p[0] = 2; p[1] = 0; p[2] = 0; p[3] = 0
+                    p[4] = UInt8((rateVal >> 24) & 0xFF)
+                    p[5] = UInt8((rateVal >> 16) & 0xFF)
+                    p[6] = UInt8((rateVal >> 8) & 0xFF)
+                    p[7] = UInt8(rateVal & 0xFF)
+                    acc.withUnsafeBytes { src in
+                        if let s = src.baseAddress {
+                            memcpy(p + 8, s + accHead * 2, byteCount)
+                        }
+                    }
+                }
                 let link = self.link
                 sentChunks += 1
                 sendQueue.async { link.send(payload) }
             }
-            acc.removeFirst(chunk)
+            accHead += chunk
+        }
+        if accHead >= acc.count {
+            acc.removeAll(keepingCapacity: true)
+            accHead = 0
+        } else if accHead >= 16384 {
+            acc.removeFirst(accHead)
+            accHead = 0
         }
     }
 
@@ -3718,7 +6527,7 @@ final class AudioTap {
         if !warnedSilent && now - silentSince > 20_000_000_000 {
             warnedSilent = true
             print("[audio] Llevo 20 s recibiendo silencio de Wine. Si el juego debería sonar: Ajustes del Sistema >"
-                  + " Privacidad y seguridad > Grabación de pantalla y audio del sistema > activá \"VRmin Host\" y volvé a abrirlo")
+                  + " Privacidad y seguridad > Grabación de pantalla y audio del sistema > activá \"Obelisk\" y volvé a abrirlo")
         }
     }
 }
@@ -4026,7 +6835,7 @@ final class VirtualMonitor {
     }
 
     /// Devuelve un mensaje de error, o nil si quedó creado
-    func create(aspect: Double) -> String? {
+    func create(aspect: Double, serialNum: UInt32 = 0x0001) -> String? {
         if display != nil { return nil }
         guard let descCls = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
               let dispCls = NSClassFromString("CGVirtualDisplay") as? NSObject.Type else {
@@ -4040,7 +6849,7 @@ final class VirtualMonitor {
         _ = Self.set(desc, "sizeInMillimeters", NSValue(size: NSSize(width: 600, height: 375)))
         _ = Self.set(desc, "vendorID", NSNumber(value: UInt32(0x5156)))
         _ = Self.set(desc, "productID", NSNumber(value: UInt32(0x0002)))
-        _ = Self.set(desc, "serialNum", NSNumber(value: UInt32(0x0001)))
+        _ = Self.set(desc, "serialNum", NSNumber(value: serialNum))
         let initSel = NSSelectorFromString("initWithDescriptor:")
         guard let raw = (dispCls as AnyObject).perform(NSSelectorFromString("alloc"))?.takeUnretainedValue(),
               (raw as AnyObject).responds(to: initSel),
@@ -4460,6 +7269,83 @@ final class Lobby {
     private var last2D = ""
     private var last2DAt: UInt64 = 0
     private var tick2DAt: UInt64 = 0
+    private var slowNetDispAt: UInt64 = 0
+    private var cachedLinkLocal: [String] = []
+    private var cachedMainDisplay: [String: Any] = [:]
+    private let micDriverWatcher = VnodeWatcher(path: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
+    private var cachedMicDriverInstalled = false
+    private let hudToggleCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "hud-toggle.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let rev = Int(parts[1]), rev > 0 { return (parts[0] == "1", rev) }
+        return (NSNull(), 0)
+    }
+    private let frameGenToggleCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "framegen-toggle.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            let clamped = max(0, min(3, mode))
+            return (clamped == 3 ? 0 : clamped, rev)
+        }
+        return (NSNull(), 0)
+    }
+    private let cableOnlyCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "cable-only.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let rev = Int(parts[1]), rev > 0 { return (parts[0] == "1", rev) }
+        return (NSNull(), 0)
+    }
+    private let heightOverrideCache = WatchedFileCache<(val: Any, rev: Int)>(
+        path: "height-override.txt", initial: (NSNull(), 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 2, let hm = Double(parts[0]), let rev = Int(parts[1]), rev > 0 {
+            return (hm > 0.5 ? hm : 0.0, rev)
+        }
+        return (NSNull(), 0)
+    }
+    private let spaceDragCache = WatchedFileCache<(drag: Any, binding: Any, rev: Int, resetRev: Int)>(
+        path: "space-drag.txt", initial: (NSNull(), NSNull(), 0, 0)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), NSNull(), 0, 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        var sd: Any = NSNull(), sdb: Any = NSNull(), rev = 0, rrev = 0
+        if parts.count >= 2, let mode = Int(parts[0]), let r = Int(parts[1]), r > 0 {
+            sd = (0...2).contains(mode) ? mode : 0
+            sdb = (0...4).contains(mode) ? mode : 0
+            rev = r
+        }
+        if parts.count >= 3, let rr = Int(parts[2]), rr > 0 { rrev = rr }
+        return (sd, sdb, rev, rrev)
+    }
+    private let streamTuningWatcher = VnodeWatcher(path: "stream-tuning.txt")
+    private var cachedRemoteTransport: Any = NSNull()
+    private var cachedRemoteAbr: Any = NSNull()
+    private var cachedRemoteDisplayLock: Any = NSNull()
+    private var cachedRemoteDeskSharpen: Any = NSNull()
+    private var cachedRemoteTuningRev = 0
+    private let updateRequestCache = WatchedFileCache<(ver: Any, url: Any, rev: Int, root: Bool)>(
+        path: "update-request.txt", initial: (NSNull(), NSNull(), 0, false)
+    ) { txt, _ in
+        guard let txt else { return (NSNull(), NSNull(), 0, false) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        if parts.count >= 3, let rev = Int(parts[2]), rev > 0, !parts[1].isEmpty {
+            return (parts[0], parts[1], rev, parts.count >= 4 && parts[3] == "1")
+        }
+        return (NSNull(), NSNull(), 0, false)
+    }
+    private let tongueCalActiveCache = WatchedFileCache<Bool>(
+        path: "tongue-cal-active.txt", initial: false
+    ) { txt, _ in
+        txt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "1" } ?? false
+    }
     private var inGame = false   // hay un juego VR abierto: el escritorio no se captura (ahorra Mac y Wi-Fi)
     // Para el indicador de rendimiento del Quest: qué juego está abierto y qué Mac es
     private var gameName = "", gameScanAt: UInt64 = 0
@@ -4500,7 +7386,12 @@ final class Lobby {
         inGame = gameActive
         DeskEncoder.setGameActive(gameActive)
         let now = DispatchTime.now().uptimeNanoseconds
-        if now - tick2DAt < 200_000_000 { return }
+        lock.lock()
+        let forceResend = resend
+        if forceResend { resend = false }
+        lock.unlock()
+        let interval: UInt64 = gameActive ? 1_000_000_000 : 200_000_000
+        if !forceResend && !last2D.isEmpty && now - tick2DAt < interval { return }
         tick2DAt = now
         nativeNow = isNative() && !uiInHeadset
         // Con un juego abierto, lo que se revisa seguido (juegos instalados, ventanas, pantallas) se revisa mucho menos:
@@ -4524,112 +7415,78 @@ final class Lobby {
             }
         }
         if !gameActive { gameName = "" } else { lastGameActive = Date() }
-        var remoteHud: Any = NSNull()
-        var remoteHudRev = 0
-        if let hudTxt = try? String(contentsOfFile: "hud-toggle.txt", encoding: .utf8) {
-            let parts = hudTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let rev = Int(parts[1]), rev > 0 {
-                remoteHud = parts[0] == "1"
-                remoteHudRev = rev
-            }
-        }
-        var remoteFrameGen: Any = NSNull()
-        var remoteFrameGenRev = 0
-        if let fgTxt = try? String(contentsOfFile: "framegen-toggle.txt", encoding: .utf8) {
-            let parts = fgTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                remoteFrameGen = max(0, min(2, mode))
-                remoteFrameGenRev = rev
-            }
-        }
-        var remoteCableOnly: Any = NSNull()
-        var remoteCableOnlyRev = 0
-        if let cabTxt = try? String(contentsOfFile: "cable-only.txt", encoding: .utf8) {
-            let parts = cabTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let rev = Int(parts[1]), rev > 0 {
-                remoteCableOnly = parts[0] == "1"
-                remoteCableOnlyRev = rev
-            }
-        }
-        var remoteHeight: Any = NSNull()
-        var remoteHeightRev = 0
-        if let hTxt = try? String(contentsOfFile: "height-override.txt", encoding: .utf8) {
-            let parts = hTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let hm = Double(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                remoteHeight = hm > 0.5 ? hm : 0.0
-                remoteHeightRev = rev
-            }
-        }
-        var remoteSpaceDrag: Any = NSNull()
-        var remoteSpaceDragBinding: Any = NSNull()
-        var remoteSpaceDragRev = 0
-        var remoteSpaceDragResetRev = 0
-        if let sdTxt = try? String(contentsOfFile: "space-drag.txt", encoding: .utf8) {
-            let parts = sdTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 2, let mode = Int(parts[0]), let rev = Int(parts[1]), rev > 0 {
-                // Older VRmin clients clamp unknown values to right-stick drag.
-                remoteSpaceDrag = (0...2).contains(mode) ? mode : 0
-                remoteSpaceDragBinding = (0...4).contains(mode) ? mode : 0
-                remoteSpaceDragRev = rev
-            }
-            if parts.count >= 3, let rrev = Int(parts[2]), rrev > 0 {
-                remoteSpaceDragResetRev = rrev
-            }
-        }
-        var remoteTransport: Any = NSNull()
-        var remoteAbr: Any = NSNull()
-        var remoteDisplayLock: Any = NSNull()
-        var remoteDeskSharpen: Any = NSNull()
-        var remoteTuningRev = 0
-        if let tTxt = try? String(contentsOfFile: "stream-tuning.txt", encoding: .utf8) {
-            let parts = tTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 5, let rev = Int(parts[4]), rev > 0 {
-                let tr = parts[0].lowercased()
-                if ["auto", "udp", "tcp"].contains(tr) {
-                    remoteTransport = tr
-                    if TRANSPORT_MODE != tr {
-                        TRANSPORT_MODE = tr
-                        shared.requestKey()
+        let hudEntry = hudToggleCache.get()
+        let remoteHud = hudEntry.val, remoteHudRev = hudEntry.rev
+        let fgEntry = frameGenToggleCache.get()
+        let remoteFrameGen = fgEntry.val, remoteFrameGenRev = fgEntry.rev
+        let cabEntry = cableOnlyCache.get()
+        let remoteCableOnly = cabEntry.val, remoteCableOnlyRev = cabEntry.rev
+        let hEntry = heightOverrideCache.get()
+        let remoteHeight = hEntry.val, remoteHeightRev = hEntry.rev
+        let sdEntry = spaceDragCache.get()
+        let remoteSpaceDrag = sdEntry.drag, remoteSpaceDragBinding = sdEntry.binding
+        let remoteSpaceDragRev = sdEntry.rev, remoteSpaceDragResetRev = sdEntry.resetRev
+        if streamTuningWatcher.takeDirty() {
+            var newTransport: Any = NSNull()
+            var newAbr: Any = NSNull()
+            var newDL: Any = NSNull()
+            var newDeskSharpen: Any = NSNull()
+            var newRev = 0
+            if let tTxt = try? String(contentsOfFile: "stream-tuning.txt", encoding: .utf8) {
+                let parts = tTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+                if parts.count >= 5, let rev = Int(parts[4]), rev > 0 {
+                    let tr = parts[0].lowercased()
+                    if ["auto", "udp", "tcp"].contains(tr) {
+                        newTransport = tr
+                        if TRANSPORT_MODE != tr {
+                            TRANSPORT_MODE = tr
+                            shared.requestKey()
+                        }
                     }
-                }
-                let abrOn = parts[1] != "0"
-                remoteAbr = abrOn
-                if ABR_ENABLED != abrOn { BitrateController.shared.setEnabled(abrOn, isCable: false) }
-                let dlOn = parts[2] != "0"
-                remoteDisplayLock = dlOn
-                DISPLAY_LOCK_ENABLED = dlOn
-                remoteDeskSharpen = parts[3] != "0"
-                remoteTuningRev = rev
-                if parts.count >= 6 {
-                    let huOn = parts[5] != "0"
-                    if HEADSET_UPSCALE != huOn {
-                        HEADSET_UPSCALE = huOn
-                        print("[ajustes] Upscale en el visor (SGSR): \(huOn ? "activado" : "apagado")")
+                    let abrOn = parts[1] != "0"
+                    newAbr = abrOn
+                    if ABR_ENABLED != abrOn { BitrateController.shared.setEnabled(abrOn, isCable: false) }
+                    let dlOn = parts[2] != "0"
+                    newDL = dlOn
+                    DISPLAY_LOCK_ENABLED = dlOn
+                    newDeskSharpen = parts[3] != "0"
+                    newRev = rev
+                    if parts.count >= 6 {
+                        let huOn = parts[5] != "0"
+                        if HEADSET_UPSCALE != huOn {
+                            HEADSET_UPSCALE = huOn
+                            print("[ajustes] Upscale en el visor (SGSR): \(huOn ? "activado" : "apagado")")
+                        }
                     }
                 }
             }
+            cachedRemoteTransport = newTransport
+            cachedRemoteAbr = newAbr
+            cachedRemoteDisplayLock = newDL
+            cachedRemoteDeskSharpen = newDeskSharpen
+            cachedRemoteTuningRev = newRev
         }
+        let remoteTransport = cachedRemoteTransport
+        let remoteAbr = cachedRemoteAbr
+        let remoteDisplayLock = cachedRemoteDisplayLock
+        let remoteDeskSharpen = cachedRemoteDeskSharpen
+        let remoteTuningRev = cachedRemoteTuningRev
         let remoteMic = MicOut.isEnabled
-        let micDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
-        var remoteUpdateVer: Any = NSNull()
-        var remoteUpdateUrl: Any = NSNull()
-        var remoteUpdateRev = 0
-        var remoteUpdateRoot = false
-        if let updTxt = try? String(contentsOfFile: "update-request.txt", encoding: .utf8) {
-            let parts = updTxt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-            if parts.count >= 3, let rev = Int(parts[2]), rev > 0, !parts[1].isEmpty {
-                remoteUpdateVer = parts[0]
-                remoteUpdateUrl = parts[1]
-                remoteUpdateRev = rev
-                remoteUpdateRoot = parts.count >= 4 && parts[3] == "1"
-            }
+        if micDriverWatcher.takeDirty() {
+            cachedMicDriverInstalled = FileManager.default.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/VRminMic.driver")
         }
-        var tongueCalActive = false
-        if let calTxt = try? String(contentsOfFile: "tongue-cal-active.txt", encoding: .utf8) {
-            tongueCalActive = calTxt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
-        }
+        let micDriverInstalled = cachedMicDriverInstalled
+        let updEntry = updateRequestCache.get()
+        let remoteUpdateVer = updEntry.ver, remoteUpdateUrl = updEntry.url
+        let remoteUpdateRev = updEntry.rev, remoteUpdateRoot = updEntry.root
+        let tongueCalActive = tongueCalActiveCache.get()
         VRRecorder.shared.pollConfigFile()
         OverlayConfig.shared.pollConfigFile()
+        if now - slowNetDispAt >= 5_000_000_000 || cachedMainDisplay.isEmpty {
+            slowNetDispAt = now
+            cachedLinkLocal = linkLocalAddrs()
+            cachedMainDisplay = mainDisplayInfo()
+        }
         let macBat = MacSystemState.shared.battery()
         let macVol = MacSystemState.shared.volume()
         let obj: [String: Any] = ["type": "lobby2d", "obelisk": env["OBELISK_VR_HOST"] == "1",
@@ -4659,13 +7516,13 @@ final class Lobby {
                                           "deskMaxW": DESK_MAX_W, "deskFps": DESK_FPS, "deskMbps": DESK_MBPS,
                                           "deskAudio": DESK_AUDIO == 1 ? "quest" : DESK_AUDIO == 2 ? "both" : "mac"] as [String: Any],
                                   "games": games.map { ["id": $0.id, "name": $0.name, "vr": $0.vr, "dir": $0.dir] as [String: Any] },
-                                  "monitor": monitor.displayID != 0, "monitorErr": monErr, "displays": displays, "mainDisplay": mainDisplayInfo(), "deskDisplay": Self.displayBit | (deskDisplay == 0 ? CGMainDisplayID() : deskDisplay), "monitorId": monitor.displayID != 0 ? Self.displayBit | monitor.displayID : 0,
-                                  "typing": Typing.shared.active, "vigia": Vigia.shared.on, "ll": linkLocalAddrs(), "perf": gameActive ? Perf.shared.snapshot() : [String: Any](), "adv": GameProfiles.shared.state(),
+                                  "monitor": monitor.displayID != 0, "monitorErr": monErr, "displays": displays, "mainDisplay": cachedMainDisplay, "deskDisplay": Self.displayBit | (deskDisplay == 0 ? CGMainDisplayID() : deskDisplay), "monitorId": monitor.displayID != 0 ? Self.displayBit | monitor.displayID : 0,
+                                  "typing": Typing.shared.active, "vigia": Vigia.shared.on, "ll": cachedLinkLocal, "perf": gameActive ? Perf.shared.snapshot() : [String: Any](), "adv": GameProfiles.shared.state(),
                                   "windows": macWins.map { ["id": $0.id, "app": $0.app, "title": $0.title,
                                                            "w": Int($0.frame.width), "h": Int($0.frame.height)] as [String: Any] }]
         guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
               let s = String(data: d, encoding: .utf8) else { return }
-        if s != last2D || now - last2DAt > 2_000_000_000 { last2D = s; last2DAt = now; sendText(s) }
+        if forceResend || s != last2D || now - last2DAt > 2_000_000_000 { last2D = s; last2DAt = now; sendText(s) }
     }
     // Ventanas de la Mac (una ventana del Quest por cada una)
     var queue: DispatchQueue = .main
@@ -5226,13 +8083,7 @@ final class Lobby {
     private func setStatus(_ s: String) { lock.lock(); status = s; lock.unlock() }
 
     private func steamRunning() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-if", "^c:\\\\program files \\(x86\\)\\\\steam\\\\steam\\.exe"]   // (el steam.exe de verdad: ver steam_abierto en entorno.sh)
-        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        processRunningMatching("c:\\program files (x86)\\steam\\steam.exe", caseInsensitive: true)
     }
 
     private func runScript(_ name: String, _ args: [String]) -> Bool {
@@ -5774,6 +8625,14 @@ final class NativeLink {
     private var keyAsked = false   // (ya se pidió el cuadro completo para cuando la cola baje)
     private let sendQueue = DispatchQueue(label: "native-send", qos: .userInteractive)
     private let udpSendQueue = DispatchQueue(label: "native-udp-send", qos: .userInteractive)
+    private var udpHdr: [UInt8] = {
+        var h = [UInt8](repeating: 0, count: 32)
+        h[0] = 0x51; h[1] = 0x56; h[2] = 0x46; h[3] = 0x31 // 'QVF1'
+        return h
+    }()
+    private var udpScratch = [UInt8](repeating: 0, count: 1408)
+    private let udpZeroPad = [UInt8](repeating: 0, count: 1408)
+    private var udpIov = [iovec](repeating: iovec(), count: 3)
     private let shared: Shared
     private var statSent = 0, statDropped = 0, statWaitKey = 0, statUdpSent = 0
     // Tier 2 UDP media transport (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM on port 9104)
@@ -5815,10 +8674,12 @@ final class NativeLink {
         let s = socket(AF_INET6, SOCK_DGRAM, 0)
         guard s >= 0 else { print("[quest] UDP media socket failed"); return }
         var one: Int32 = 1, zero: Int32 = 0, big: Int32 = 4 << 20
+        var svcVideo: Int32 = NET_SERVICE_TYPE_VI
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, Int32(IPPROTO_IPV6), IPV6_V6ONLY, &zero, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &big, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcVideo, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in6()
         addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         addr.sin6_family = sa_family_t(AF_INET6)
@@ -5889,6 +8750,23 @@ final class NativeLink {
         send(cfg)
     }
 
+    @inline(__always)
+    private func sendDatagramWithRetry(_ sock: Int32, _ mh: UnsafeMutablePointer<msghdr>, retryBudget: inout Int) -> Int {
+        var retries = 0
+        while true {
+            if Darwin.sendmsg(sock, mh, 0) >= 0 { return 1 }
+            let err = errno
+            if err == EINTR { continue }
+            if (err == ENOBUFS || err == EAGAIN) && retries < 2 && retryBudget > 0 {
+                retries += 1
+                retryBudget -= 1
+                usleep(useconds_t(50 * retries))
+                continue
+            }
+            return (err == ENOBUFS || err == EAGAIN) ? 0 : -1
+        }
+    }
+
     /// Fast zero-HOL UDP + GF(256) Reed-Solomon FEC video frame sender.
     /// Supports up to 1024 shards (~1.4 MB/frame over USB-C 1400B payloads, ~1.2 MB/frame over Wi-Fi 1180B payloads).
     /// Uses scatter-gather `sendmsg` (iovec[2]: 32B QVF1 header + direct payload pointer) for zero per-shard memcpy.
@@ -5916,72 +8794,88 @@ final class NativeLink {
         let m = k <= 200 ? ParityController.shared.parityCount(for: k) : 0
         let flags: UInt8 = (isKey ? 1 : 0) | (isLtrRefresh ? 2 : 0)
 
-        udpSendQueue.async {
-            var hdr = [UInt8](repeating: 0, count: 32)
-            hdr[0] = 0x51; hdr[1] = 0x56; hdr[2] = 0x46; hdr[3] = 0x31 // 'QVF1'
-            hdr[4]  = UInt8((seq >> 24) & 0xFF);        hdr[5]  = UInt8((seq >> 16) & 0xFF)
-            hdr[6]  = UInt8((seq >> 8) & 0xFF);         hdr[7]  = UInt8(seq & 0xFF)
-            hdr[8]  = UInt8((poseId >> 24) & 0xFF);     hdr[9]  = UInt8((poseId >> 16) & 0xFF)
-            hdr[10] = UInt8((poseId >> 8) & 0xFF);      hdr[11] = UInt8(poseId & 0xFF)
-            hdr[12] = UInt8((ltrToken >> 24) & 0xFF);   hdr[13] = UInt8((ltrToken >> 16) & 0xFF)
-            hdr[14] = UInt8((ltrToken >> 8) & 0xFF);    hdr[15] = UInt8(ltrToken & 0xFF)
-            hdr[16] = UInt8((totalBytes >> 24) & 0xFF); hdr[17] = UInt8((totalBytes >> 16) & 0xFF)
-            hdr[18] = UInt8((totalBytes >> 8) & 0xFF);  hdr[19] = UInt8(totalBytes & 0xFF)
-            hdr[22] = UInt8((k >> 8) & 0xFF);           hdr[23] = UInt8(k & 0xFF)
-            hdr[24] = UInt8((m >> 8) & 0xFF);           hdr[25] = UInt8(m & 0xFF)
-            hdr[26] = UInt8((elapsedTenths >> 8) & 0xFF); hdr[27] = UInt8(elapsedTenths & 0xFF)
-            hdr[28] = flags; hdr[29] = 0; hdr[30] = 0; hdr[31] = 0
-
+        udpSendQueue.async { [self] in
+            if udpScratch.count < shardLen {
+                udpScratch = [UInt8](repeating: 0, count: shardLen)
+            }
             var dest = peerCopy
             let totalShards = k + m
-            var scratch = [UInt8](repeating: 0, count: shardLen)
             annexB.withUnsafeBytes { raw in
                 guard let srcBase = raw.baseAddress else { return }
-                hdr.withUnsafeMutableBytes { hdrRaw in
+                udpHdr.withUnsafeMutableBytes { hdrRaw in
                     let hdrPtr = hdrRaw.baseAddress!
                     let hdrBytes = hdrPtr.assumingMemoryBound(to: UInt8.self)
-                    scratch.withUnsafeMutableBytes { padRaw in
+                    hdrBytes[4]  = UInt8((seq >> 24) & 0xFF);        hdrBytes[5]  = UInt8((seq >> 16) & 0xFF)
+                    hdrBytes[6]  = UInt8((seq >> 8) & 0xFF);         hdrBytes[7]  = UInt8(seq & 0xFF)
+                    hdrBytes[8]  = UInt8((poseId >> 24) & 0xFF);     hdrBytes[9]  = UInt8((poseId >> 16) & 0xFF)
+                    hdrBytes[10] = UInt8((poseId >> 8) & 0xFF);      hdrBytes[11] = UInt8(poseId & 0xFF)
+                    hdrBytes[12] = UInt8((ltrToken >> 24) & 0xFF);   hdrBytes[13] = UInt8((ltrToken >> 16) & 0xFF)
+                    hdrBytes[14] = UInt8((ltrToken >> 8) & 0xFF);    hdrBytes[15] = UInt8(ltrToken & 0xFF)
+                    hdrBytes[16] = UInt8((totalBytes >> 24) & 0xFF); hdrBytes[17] = UInt8((totalBytes >> 16) & 0xFF)
+                    hdrBytes[18] = UInt8((totalBytes >> 8) & 0xFF);  hdrBytes[19] = UInt8(totalBytes & 0xFF)
+                    hdrBytes[22] = UInt8((k >> 8) & 0xFF);           hdrBytes[23] = UInt8(k & 0xFF)
+                    hdrBytes[24] = UInt8((m >> 8) & 0xFF);           hdrBytes[25] = UInt8(m & 0xFF)
+                    hdrBytes[26] = UInt8((elapsedTenths >> 8) & 0xFF); hdrBytes[27] = UInt8(elapsedTenths & 0xFF)
+                    hdrBytes[28] = flags; hdrBytes[29] = 0; hdrBytes[30] = 0; hdrBytes[31] = 0
+                    udpScratch.withUnsafeMutableBytes { padRaw in
                         let padPtr = padRaw.baseAddress!
-                        withUnsafeMutablePointer(to: &dest) { dp in
-                            var iov = [iovec(), iovec(), iovec()]
-                            var mh = msghdr()
-                            mh.msg_name = UnsafeMutableRawPointer(dp)
-                            mh.msg_namelen = peerLenCopy
-                            for idx in 0..<totalShards {
-                                hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
-                                hdrBytes[21] = UInt8(idx & 0xFF)
-                                iov[0] = iovec(iov_base: hdrPtr, iov_len: 32)
-                                if idx < k {
-                                    let off = idx * shardLen
-                                    let avail = max(0, min(shardLen, totalBytes - off))
-                                    if avail == shardLen {
-                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
-                                        iov.withUnsafeMutableBufferPointer { ib in
-                                            mh.msg_iov = ib.baseAddress
+                        udpZeroPad.withUnsafeBytes { zeroRaw in
+                            let zeroPtr = UnsafeMutableRawPointer(mutating: zeroRaw.baseAddress!)
+                            udpIov.withUnsafeMutableBufferPointer { ib in
+                                let iovBase = ib.baseAddress!
+                                withUnsafeMutablePointer(to: &dest) { dp in
+                                    var mh = msghdr()
+                                    mh.msg_name = UnsafeMutableRawPointer(dp)
+                                    mh.msg_namelen = peerLenCopy
+                                    mh.msg_iov = iovBase
+                                    var retryBudget = 8
+                                    var droppedShards = 0
+                                    for idx in 0..<totalShards {
+                                        hdrBytes[20] = UInt8((idx >> 8) & 0xFF)
+                                        hdrBytes[21] = UInt8(idx & 0xFF)
+                                        iovBase[0] = iovec(iov_base: hdrPtr, iov_len: 32)
+                                        if idx < k {
+                                            let off = idx * shardLen
+                                            let avail = max(0, min(shardLen, totalBytes - off))
+                                            if avail == shardLen {
+                                                iovBase[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: shardLen)
+                                                mh.msg_iovlen = 2
+                                            } else {
+                                                let padRem = shardLen - avail
+                                                let zPtr: UnsafeMutableRawPointer
+                                                if padRem <= zeroRaw.count {
+                                                    zPtr = zeroPtr
+                                                } else {
+                                                    memset(padPtr, 0, padRem)
+                                                    zPtr = padPtr
+                                                }
+                                                if avail > 0 {
+                                                    iovBase[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: avail)
+                                                    iovBase[2] = iovec(iov_base: zPtr, iov_len: padRem)
+                                                    mh.msg_iovlen = 3
+                                                } else {
+                                                    iovBase[1] = iovec(iov_base: zPtr, iov_len: padRem)
+                                                    mh.msg_iovlen = 2
+                                                }
+                                            }
+                                        } else {
+                                            // VRmin can decode as soon as k packets arrive. Send all
+                                            // data first, then compute and send each parity row in order.
+                                            RSCodec.shared.encodeParityShard(payload: srcBase.assumingMemoryBound(to: UInt8.self),
+                                                totalLen: totalBytes, k: k, row: idx - k, shardLen: shardLen,
+                                                into: padPtr.assumingMemoryBound(to: UInt8.self))
+                                            iovBase[1] = iovec(iov_base: padPtr, iov_len: shardLen)
                                             mh.msg_iovlen = 2
-                                            _ = sendmsg(sock, &mh, 0)
                                         }
-                                    } else {
-                                        iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: srcBase.advanced(by: off)), iov_len: avail)
-                                        iov[2] = iovec(iov_base: padPtr, iov_len: shardLen - avail)
-                                        iov.withUnsafeMutableBufferPointer { ib in
-                                            mh.msg_iov = ib.baseAddress
-                                            mh.msg_iovlen = avail > 0 ? 3 : 2
-                                            if avail == 0 { ib[1] = ib[2] }
-                                            _ = sendmsg(sock, &mh, 0)
+                                        let rc = sendDatagramWithRetry(sock, &mh, retryBudget: &retryBudget)
+                                        if rc < 0 { break }
+                                        if rc == 0 {
+                                            droppedShards += 1
+                                            if droppedShards > m { break }
                                         }
-                                    }
-                                } else {
-                                    // VRmin can decode as soon as k packets arrive. Send all
-                                    // data first, then compute and send each parity row in order.
-                                    RSCodec.shared.encodeParityShard(payload: srcBase.assumingMemoryBound(to: UInt8.self),
-                                        totalLen: totalBytes, k: k, row: idx - k, shardLen: shardLen,
-                                        into: padPtr.assumingMemoryBound(to: UInt8.self))
-                                    iov[1] = iovec(iov_base: padPtr, iov_len: shardLen)
-                                    iov.withUnsafeMutableBufferPointer { ib in
-                                        mh.msg_iov = ib.baseAddress
-                                        mh.msg_iovlen = 2
-                                        _ = sendmsg(sock, &mh, 0)
+                                        if !isCable && (idx & 7) == 7 && idx + 1 < totalShards {
+                                            usleep(40)
+                                        }
                                     }
                                 }
                             }
@@ -6020,16 +8914,41 @@ final class NativeLink {
         lock.unlock()
         sendQueue.async { [self] in
             var len = UInt32(p.count).bigEndian
-            var buf = Data(bytes: &len, count: 4)
-            buf.append(p)
-            let ok = buf.withUnsafeBytes { raw -> Bool in
-                var off = 0
-                while off < raw.count {
-                    let n = Darwin.send(f, raw.baseAddress! + off, raw.count - off, 0)
-                    if n <= 0 { return false }
-                    off += n
+            let ok = withUnsafeMutableBytes(of: &len) { hdrRaw -> Bool in
+                p.withUnsafeBytes { bodyRaw -> Bool in
+                    let hdrPtr = hdrRaw.baseAddress!
+                    let bodyPtr = bodyRaw.baseAddress
+                    let total = 4 + bodyRaw.count
+                    var sent = 0
+                    var iov = [iovec(), iovec()]
+                    while sent < total {
+                        var iovCnt: Int32 = 0
+                        if sent < 4 {
+                            let hdrRem = 4 - sent
+                            iov[0] = iovec(iov_base: hdrPtr.advanced(by: sent), iov_len: hdrRem)
+                            iovCnt = 1
+                            if bodyRaw.count > 0, let bodyPtr {
+                                iov[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: bodyPtr), iov_len: bodyRaw.count)
+                                iovCnt = 2
+                            }
+                        } else if let bodyPtr {
+                            let bodyOff = sent - 4
+                            iov[0] = iovec(iov_base: UnsafeMutableRawPointer(mutating: bodyPtr.advanced(by: bodyOff)), iov_len: bodyRaw.count - bodyOff)
+                            iovCnt = 1
+                        } else {
+                            return false
+                        }
+                        let n = iov.withUnsafeMutableBufferPointer { Darwin.writev(f, $0.baseAddress, iovCnt) }
+                        if n > 0 {
+                            sent += n
+                        } else if n < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            return false
+                        }
+                    }
+                    return true
                 }
-                return true
             }
             lock.lock(); pending -= size
             let ask = needKey && !keyAsked && pending < 1_000_000 && fd == f
@@ -6038,17 +8957,6 @@ final class NativeLink {
             if ask { shared.requestKey() }   // (se descartó video y la cola ya bajó: un cuadro completo para seguir)
             if !ok { Darwin.shutdown(f, SHUT_RDWR) }
         }
-    }
-
-    private func readExact(_ fd: Int32, _ n: Int) -> Data? {
-        var d = Data(count: n)
-        var off = 0
-        while off < n {
-            let r = d.withUnsafeMutableBytes { Darwin.recv(fd, $0.baseAddress! + off, n - off, 0) }
-            if r <= 0 { return nil }
-            off += r
-        }
-        return d
     }
 
     func start(handler: @escaping (Data) -> Void) {
@@ -6131,6 +9039,9 @@ final class NativeLink {
                 }
                 if c < 0 { continue }
                 setsockopt(c, Int32(IPPROTO_TCP), TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+                var svcTcp: Int32 = (TRANSPORT_MODE == "tcp") ? NET_SERVICE_TYPE_VI : NET_SERVICE_TYPE_VO
+                setsockopt(c, SOL_SOCKET, SO_NET_SERVICE_TYPE, &svcTcp, socklen_t(MemoryLayout<Int32>.size))
                 var big: Int32 = 4 << 20
                 setsockopt(c, SOL_SOCKET, SO_SNDBUF, &big, socklen_t(MemoryLayout<Int32>.size))
                 // Quest apagado o fuera de alcance: sin respuesta, macOS seguía reintentando más de medio minuto antes de
@@ -6157,22 +9068,20 @@ final class NativeLink {
                 // Emparejado: el primer mensaje del Quest trae su clave (o el código que le mostramos)
                 var tv = timeval(tv_sec: 5, tv_usec: 0)
                 setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                let rx = BufferedIpcReader(capacity: 65536)
                 var authOK = false
                 var newToken: String?
-                if let h = readExact(c, 4) {
-                    let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
-                    if n > 0, n < 4096, let body = readExact(c, n),
-                       let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any], (o["type"] as? String) == "auth" {
-                        switch pairing.check(o, ip: ip) {
-                        case .ok(let t):
-                            authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
-                            toHost(["qvb": "quest_peer", "ip": ip, "device": QuestModel.name, "usb": ip.hasPrefix("fe80")])
-                        case .needCode(let wrong):
-                            var m = Data([3]); m.append(Data("{\"type\":\"auth\",\"ok\":false,\"need\":\"code\",\"wrong\":\(wrong)}".utf8))
-                            var len = UInt32(m.count).bigEndian
-                            var out = Data(bytes: &len, count: 4); out.append(m)
-                            _ = out.withUnsafeBytes { Darwin.send(c, $0.baseAddress!, $0.count, 0) }
-                        }
+                if let body = rx.readLengthPrefixedData(c, maxLen: 4095),
+                   let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any], (o["type"] as? String) == "auth" {
+                    switch pairing.check(o, ip: ip) {
+                    case .ok(let t):
+                        authOK = true; newToken = t; QuestModel.name = (o["device"] as? String) ?? ""
+                        toHost(["qvb": "quest_peer", "ip": ip, "device": QuestModel.name, "usb": ip.hasPrefix("fe80")])
+                    case .needCode(let wrong):
+                        var m = Data([3]); m.append(Data("{\"type\":\"auth\",\"ok\":false,\"need\":\"code\",\"wrong\":\(wrong)}".utf8))
+                        var len = UInt32(m.count).bigEndian
+                        var out = Data(bytes: &len, count: 4); out.append(m)
+                        _ = out.withUnsafeBytes { Darwin.send(c, $0.baseAddress!, $0.count, 0) }
                     }
                 }
                 if !authOK { print("[quest] Conexión de \(ip) sin emparejar: se pidió el código"); Darwin.close(c); continue }
@@ -6200,11 +9109,7 @@ final class NativeLink {
                 shared.requestKey()
                 onConnect?()
                 Thread.detachNewThread { [self] in
-                    while true {
-                        guard let h = readExact(c, 4) else { break }
-                        let n = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
-                        if n <= 0 || n > 1 << 20 { break }
-                        guard let body = readExact(c, n) else { break }
+                    while let body = rx.readLengthPrefixedData(c, maxLen: 1 << 20) {
                         handler(body)
                     }
                     sendQueue.sync {}   // que no quede nada escribiendo en este socket
@@ -6341,6 +9246,14 @@ final class Perf {
             sgsr: HEADSET_UPSCALE && !FOVEA.on
         )
     }
+
+    var currentGameFps: Double {
+        lock.lock(); defer { lock.unlock() }
+        if let f = (runtime["fps"] as? NSNumber)?.doubleValue, f > 0 { return f }
+        if let f = (last["fps"] as? NSNumber)?.doubleValue, f > 0 { return f }
+        if let r = last["recibidos"] as? Int, r > 0 { return Double(r) }
+        return 0
+    }
 }
 
 // MARK: - Grabación directa en la Mac (VRRecorder)
@@ -6426,6 +9339,7 @@ final class VRRecorder {
     var onRequestResend: () -> Void = { }
 
     private let configFile = "recording-config.json"
+    private let configWatcher = VnodeWatcher(path: "recording-config.json")
 
     private init() {
         loadConfigFile()
@@ -6654,7 +9568,8 @@ final class VRRecorder {
     }
 
     func pollConfigFile(allowCommands: Bool = true) {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
+        guard configWatcher.takeDirty(),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: configFile)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var pendingCmd: String? = nil
         var changed = false
@@ -7069,9 +9984,7 @@ final class VRRecorder {
     }
 
     private func attachRec709(_ pb: CVPixelBuffer) {
-        CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
-        CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        tagRec709(pb)
     }
 
     private func drawCTLine(_ text: String, font: CTFont, color: CGColor, in ctx: CGContext, x: CGFloat, y: CGFloat) {
@@ -7348,9 +10261,10 @@ final class VRRecorder {
         }
     }
 
-    func feedGameAudio(_ samples: [Int16], count: Int, sampleRate: Double) {
+    func feedGameAudio(_ samples: ArraySlice<Int16>, sampleRate: Double) {
+        let count = samples.count
         guard wantsGameAudio, count >= 2 else { return }
-        var stereo = Array(samples.prefix(count))
+        var stereo = Array(samples)
         let frames = count / 2
         lock.lock(); let mixMic = cfg.mic; lock.unlock()
         if mixMic {
@@ -7448,12 +10362,16 @@ final class VRRecorder {
 /// «VRmin Mic» para que juegos en Linux VM (VRChat) y Wine usen el micrófono del visor, y la restaura al salir.
 final class MicOut {
     static let shared = MicOut()
-    static var isEnabled: Bool {
-        if let txt = try? String(contentsOfFile: "mic-toggle.txt", encoding: .utf8) {
+    private static let toggleCache = WatchedFileCache<Bool>(
+        path: "mic-toggle.txt", initial: env["VR_MIC"] == "quest"
+    ) { txt, _ in
+        if let txt {
             return txt.trimmingCharacters(in: .whitespacesAndNewlines) == "1"
         }
         return env["VR_MIC"] == "quest"
     }
+    static var isEnabled: Bool { toggleCache.get() }
+    static func invalidateToggleCache() { toggleCache.invalidate() }
     private let lock = NSLock()
     private var ring = [Int16](repeating: 0, count: 48000)   // (1 s)
     private var rd = 0, wr = 0, count = 0, primed = false, started = false, failed = false
@@ -7462,6 +10380,15 @@ final class MicOut {
     private let aq = DispatchQueue(label: "mic", qos: .userInteractive)
     private var savedInputDevice: AudioDeviceID?
     private var routedActive = false
+    private var hasLegacyMicDevice = false
+    private let shmRingFrames = 4096
+    private let shmTotalBytes = 64 + 4096 * 2
+    private var shmFd: Int32 = -1
+    private var shmBase: UnsafeMutableRawPointer? = nil
+    private var shmWriteFrames: UInt64 = 0
+    private let useLegacyAudioQueue = env["OBELISK_VR_MIC_LEGACY"] == "1"
+    private var sessionGen: UInt64 = 0
+    private var shutDown = false
 
     private static func findDeviceID(uid targetUID: String) -> AudioDeviceID? {
         var addr = AudioObjectPropertyAddress(
@@ -7517,63 +10444,191 @@ final class MicOut {
 
     func setSessionActive(_ active: Bool) {
         lock.lock()
+        if active && shutDown {
+            lock.unlock()
+            return
+        }
         let wasActive = routedActive
         if active {
             failed = false   // permitir reintentar si el usuario instaló VRminMic.driver mientras corría
         }
         routedActive = active
-        let prevSaved = savedInputDevice
-        lock.unlock()
-
         if active && !wasActive {
+            sessionGen &+= 1
+            let gen = sessionGen
+            lock.unlock()
+
+            let legacyPresent = Self.findDeviceID(uid: "VRminMic_2_UID") != nil
+            lock.lock()
+            guard routedActive && !shutDown && sessionGen == gen else {
+                lock.unlock()
+                return
+            }
+            hasLegacyMicDevice = legacyPresent
+            ensureShmOpenLocked()
+            setShmActiveLocked(true)
+            lock.unlock()
+
             guard let vrMicID = Self.findDeviceID(uid: "VRminMic_UID") else { return }
             let cur = Self.currentDefaultInput()
             if cur != vrMicID {
                 lock.lock()
+                guard routedActive && !shutDown && sessionGen == gen else {
+                    lock.unlock()
+                    return
+                }
                 if savedInputDevice == nil, let cur { savedInputDevice = cur }
                 lock.unlock()
                 if Self.setDefaultInput(vrMicID) {
-                    print("[mic] Switched macOS input to VRmin Mic (Quest headset microphone)")
+                    lock.lock()
+                    let shouldUndo = !routedActive || shutDown
+                    lock.unlock()
+                    if shouldUndo, let cur {
+                        _ = Self.setDefaultInput(cur)
+                    } else {
+                        print("[mic] Switched macOS input to VRmin Mic (Quest headset microphone)")
+                    }
                 }
             }
         } else if !active && wasActive {
+            sessionGen &+= 1
+            setShmActiveLocked(false)
+            let prevSaved = savedInputDevice
+            savedInputDevice = nil
+            hasLegacyMicDevice = false
+            rd = 0; wr = 0; count = 0; primed = false; started = false
+            let oldQ = q; q = nil
+            lock.unlock()
+
             if let prev = prevSaved {
                 _ = Self.setDefaultInput(prev)
                 print("[mic] Restored previous macOS microphone input")
             }
-            lock.lock()
-            savedInputDevice = nil
-            rd = 0; wr = 0; count = 0; primed = false; started = false
-            let oldQ = q; q = nil
-            lock.unlock()
             if let oldQ { aq.async { AudioQueueDispose(oldQ, true) } }
+        } else {
+            lock.unlock()
         }
+    }
+
+    func heartbeat() {
+        lock.lock(); defer { lock.unlock() }
+        guard routedActive, let base = shmBase else { return }
+        let a64 = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+        a64[6].store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
     }
 
     func restoreDefaultInput() {
         lock.lock()
+        shutDown = true
+        sessionGen &+= 1
+        setShmActiveLocked(false)
         let prev = savedInputDevice
         savedInputDevice = nil
         routedActive = false
+        hasLegacyMicDevice = false
         lock.unlock()
         if let prev { _ = Self.setDefaultInput(prev) }
     }
 
+    private func ensureShmOpenLocked() {
+        if shmBase != nil || useLegacyAudioQueue { return }
+        let path = "/tmp/obelisk-vr-mic-\(getuid()).shm"
+        var fd = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        if fd < 0 && errno == ELOOP {
+            _ = Darwin.unlink(path)
+            fd = Darwin.open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        }
+        guard fd >= 0 else { return }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid(),
+              fchmod(fd, 0o600) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+        if ftruncate(fd, off_t(shmTotalBytes)) != 0 { Darwin.close(fd); return }
+        let mapped = mmap(nil, shmTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        guard let base = mapped, base != MAP_FAILED else { Darwin.close(fd); return }
+        let u32 = base.assumingMemoryBound(to: UInt32.self)
+        let a32 = base.assumingMemoryBound(to: Atomic<UInt32>.self)
+        let a64 = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+        a32[6].store(0, ordering: .releasing)
+        let prevWrite = a64[4].load(ordering: .acquiring)
+        if u32[0] == 0x4D52564F && u32[1] == 1 && prevWrite < (UInt64.max / 2) {
+            shmWriteFrames = prevWrite
+        } else {
+            shmWriteFrames = 0
+            a64[4].store(0, ordering: .releasing)
+            a64[5].store(0, ordering: .releasing)
+            a64[7].store(0, ordering: .releasing)
+        }
+        u32[0] = 0x4D52564F
+        u32[1] = 1
+        u32[2] = 48000
+        u32[3] = 1
+        u32[4] = UInt32(shmRingFrames)
+        u32[5] = UInt32(getpid())
+        u32[7] = 0
+        a64[6].store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
+        a32[6].store(1, ordering: .releasing)
+        shmFd = fd
+        shmBase = base
+    }
+
+    private func setShmActiveLocked(_ active: Bool) {
+        guard let base = shmBase else { return }
+        let a32 = base.assumingMemoryBound(to: Atomic<UInt32>.self)
+        a32[6].store(active ? 1 : 0, ordering: .releasing)
+        if !active {
+            munmap(base, shmTotalBytes)
+            Darwin.close(shmFd)
+            shmBase = nil
+            shmFd = -1
+        }
+    }
+
     func push(_ d: Data) {
-        guard MicOut.isEnabled, !failed else { return }
+        guard MicOut.isEnabled else { return }
         let n = d.count / 2
         guard n > 0 else { return }
+        var wroteShm = false
         lock.lock()
-        d.withUnsafeBytes { raw in
-            let s = raw.bindMemory(to: Int16.self)
-            for i in 0..<n { ring[wr] = s[i]; wr = (wr + 1) % ring.count }
+        guard routedActive else {
+            lock.unlock()
+            return
         }
-        count += n
-        if count > 12000 { droppedMs += (count - 3840) / 48; rd = (rd + count - 3840) % ring.count; count = 3840 }   // (si se atrasa más de 250 ms, se pone al día)
-        let first = !started
-        started = true
-        lock.unlock()
-        if first { aq.async { self.open() } }
+        ensureShmOpenLocked()
+        if let base = shmBase {
+            let samples = (base + 64).assumingMemoryBound(to: Int16.self)
+            d.withUnsafeBytes { raw in
+                for i in 0..<n {
+                    samples[Int(shmWriteFrames % UInt64(shmRingFrames))] = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    shmWriteFrames &+= 1
+                }
+            }
+            let a64 = base.assumingMemoryBound(to: Atomic<UInt64>.self)
+            a64[6].store(DispatchTime.now().uptimeNanoseconds, ordering: .releasing)
+            a64[4].store(shmWriteFrames, ordering: .releasing)
+            wroteShm = true
+        }
+        let skipAq = wroteShm && !useLegacyAudioQueue && !hasLegacyMicDevice
+        if !skipAq && !failed {
+            d.withUnsafeBytes { raw in
+                for i in 0..<n {
+                    ring[wr] = raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self)
+                    wr = (wr + 1) % ring.count
+                }
+            }
+            count += n
+            if count > 12000 { droppedMs += (count - 3840) / 48; rd = (rd + count - 3840) % ring.count; count = 3840 }   // (si se atrasa más de 250 ms, se pone al día)
+            let first = !started
+            started = true
+            lock.unlock()
+            if first { aq.async { self.open() } }
+        } else {
+            lock.unlock()
+        }
     }
     private func open() {
         var fmt = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
@@ -7816,6 +10871,7 @@ final class OverlayConfig {
     static let shared = OverlayConfig()
     private let lock = NSLock()
     private var lastMtime: Date?
+    private let watcher = VnodeWatcher(path: "overlay-config.json")
     private var enabled = true
     private var watchEnabled = true
     private var watchHand = 0            // 0 = left wrist, 1 = right wrist
@@ -7836,6 +10892,7 @@ final class OverlayConfig {
     }
 
     func pollConfigFile() {
+        guard watcher.takeDirty() else { return }
         let path = "overlay-config.json"
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date else { return }
@@ -7882,6 +10939,7 @@ final class OverlayConfig {
         ]
         if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]) {
             try? data.write(to: URL(fileURLWithPath: "overlay-config.json"), options: .atomic)
+            watcher.markDirty()
         }
         lock.unlock()
         var hostMsg = d
@@ -9026,6 +12084,78 @@ final class QuestProTongueTracker {
 final class VRCFaceTrackingOSC {
     static let shared = VRCFaceTrackingOSC()
 
+    private enum UEParam: Int, CaseIterable {
+        case EyeLeftX = 0, EyeLeftY, EyeRightX, EyeRightY, EyeX, EyeY
+        case EyeClosedLeft, EyeClosedRight, EyeOpenLeft, EyeOpenRight
+        case EyeLidLeft, EyeLidRight, EyeLid
+        case EyeLidExpandedLeft, EyeLidExpandedRight, EyeLidExpanded
+        case EyeLidExpandedSqueezeLeft, EyeLidExpandedSqueezeRight, EyeLidExpandedSqueeze
+        case EyeSquintLeft, EyeSquintRight, EyeSqueezeLeft, EyeSqueezeRight, EyeWideLeft, EyeWideRight
+        case BrowPinchLeft, BrowPinchRight, BrowLowererLeft, BrowLowererRight
+        case BrowInnerUpLeft, BrowInnerUpRight, BrowOuterUpLeft, BrowOuterUpRight
+        case BrowUpLeft, BrowUpRight, BrowDownLeft, BrowDownRight
+        case BrowExpressionLeft, BrowExpressionRight
+        case CheekPuffLeft, CheekPuffRight, CheekSuckLeft, CheekSuckRight
+        case CheekPuffSuckLeft, CheekPuffSuckRight
+        case CheekSquintLeft, CheekSquintRight, NoseSneerLeft, NoseSneerRight, NoseSneer
+        case JawOpen, JawLeft, JawRight, JawX, JawForward, MouthClosed, JawClench
+        case MouthUpperUpLeft, MouthUpperUpRight, MouthUpperUp
+        case MouthLowerDownLeft, MouthLowerDownRight, MouthLowerDown
+        case MouthCornerPullLeft, MouthCornerPullRight, MouthCornerSlantLeft, MouthCornerSlantRight
+        case MouthFrownLeft, MouthFrownRight
+        case MouthStretchLeft, MouthStretchRight, MouthDimpleLeft, MouthDimpleRight
+        case MouthRaiserUpper, MouthRaiserLower, MouthPressLeft, MouthPressRight, MouthPress
+        case MouthTightenerLeft, MouthTightenerRight
+        case MouthUpperLeft, MouthUpperRight, MouthLowerLeft, MouthLowerRight, MouthX
+        case SmileFrownLeft, SmileFrownRight, SmileSadLeft, SmileSadRight
+        case LipSuckUpperLeft, LipSuckUpperRight, LipSuckUpper
+        case LipSuckLowerLeft, LipSuckLowerRight, LipSuckLower, LipSuck
+        case LipFunnelUpperLeft, LipFunnelUpperRight, LipFunnelLowerLeft, LipFunnelLowerRight
+        case LipFunnelUpper, LipFunnelLower, LipFunnel
+        case LipPuckerUpperLeft, LipPuckerUpperRight, LipPuckerLowerLeft, LipPuckerLowerRight
+        case LipPucker, LipPuckerFunnel
+        case TongueOut, TongueLongStep1, TongueLongStep2, TongueUp, TongueDown, TongueLeft, TongueRight
+        case TongueY, TongueX, TongueCurlUp, TongueBendDown, TongueRoll, TongueFlat, TongueSquish
+        case TongueTwistLeft, TongueTwistRight
+
+        static let count = UEParam.allCases.count
+        static let indexByName: [String: Int] = {
+            var m: [String: Int] = [:]
+            m.reserveCapacity(UEParam.allCases.count)
+            for p in UEParam.allCases { m[String(describing: p)] = p.rawValue }
+            return m
+        }()
+    }
+
+    private struct ResolvedFloatBinding {
+        let paramIdx: Int
+        let oscFloatPrefix: [UInt8]   // pre-padded OSC address + ",f\0\0"
+        let lastIdx: Int
+    }
+
+    private struct ResolvedBinaryBit {
+        let weight: Int
+        let oscTrue: [UInt8]
+        let oscFalse: [UInt8]
+        let lastIdx: Int
+    }
+
+    private struct ResolvedBinaryBinding {
+        let paramIdx: Int
+        let bits: [ResolvedBinaryBit]
+        let negTrue: [UInt8]?
+        let negFalse: [UInt8]?
+        let negLastIdx: Int
+        let maxInt: Int
+    }
+
+    private struct ResolvedStatusBool {
+        let oscTrue: [UInt8]
+        let oscFalse: [UInt8]
+        let isEye: Bool
+        let lastIdx: Int
+    }
+
     private struct BinaryBinding {
         let key: String
         let bits: [(weight: Int, address: String)]
@@ -9036,20 +12166,45 @@ final class VRCFaceTrackingOSC {
     private let lock = NSLock()
     private var sock: Int32 = -1
     private var dest = sockaddr_in()
-    private var enabled = env["VR_FACE_TRACKING"] != "0"
-    private var lastToggleCheck: UInt64 = 0
+    private let toggleCache = WatchedFileCache<Bool>(
+        path: "ft-toggle.txt", initial: env["VR_FACE_TRACKING"] != "0"
+    ) { txt, prev in
+        guard let txt else { return prev }
+        let t = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? prev : (t != "0")
+    }
     private var lastFullRefresh: UInt64 = 0
     private var lastAvatarScan: UInt64 = 0
     private var loggedActive = false
     private var listenerStarted = false
     private var currentAvatarId: String?
 
-    private var lastFloat: [String: Float] = [:]
-    private var lastBool: [String: Bool] = [:]
-    private var avatarFloatBindings: [(address: String, key: String)] = []
-    private var avatarBinaryBindings: [BinaryBinding] = []
-    private var avatarStatusBools: [(address: String, isEye: Bool)] = []
+    private var avatarFloatBindings: [ResolvedFloatBinding] = []
+    private var avatarBinaryBindings: [ResolvedBinaryBinding] = []
+    private var avatarStatusBools: [ResolvedStatusBool] = []
+    private var avatarFloatLast: [Float] = []
+    private var avatarFloatValid: [Bool] = []
+    private var avatarBoolLast: [Bool] = []
+    private var avatarBoolValid: [Bool] = []
     private var avatarLoadedName: String = ""
+
+    private let fallbackBindings: [ResolvedFloatBinding]
+    private var fallbackFloatLast: [Float]
+    private var fallbackFloatValid: [Bool]
+
+    private var rawWeights = [Float](repeating: 0, count: 70)
+    private var ueValues = [Float](repeating: 0, count: UEParam.count)
+    private var ueGen = [UInt64](repeating: 0, count: UEParam.count)
+    private var curGen: UInt64 = 0
+    private var bundleBuf: [UInt8] = {
+        var b = Array("#bundle\0".utf8) + [0, 0, 0, 0, 0, 0, 0, 1]
+        b.reserveCapacity(1400)
+        return b
+    }()
+    private var bundleCount = 0
+
+    private static let oscLeftRightPitchYawHeader = oscPadBytes("/tracking/eye/LeftRightPitchYaw") + oscPadBytes(",ffff")
+    private static let oscEyesClosedHeader = oscPadBytes("/tracking/eye/EyesClosedAmount") + oscPadBytes(",f")
 
     private static let fallbackKeys: [String] = [
         "EyeLeftX", "EyeLeftY", "EyeRightX", "EyeRightY", "EyeX", "EyeY",
@@ -9088,6 +12243,20 @@ final class VRCFaceTrackingOSC {
         dest.sin_family = sa_family_t(AF_INET)
         dest.sin_port = port.bigEndian
         dest.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        var fb: [ResolvedFloatBinding] = []
+        fb.reserveCapacity(Self.fallbackKeys.count * 2)
+        var idx = 0
+        for key in Self.fallbackKeys {
+            guard let pIdx = UEParam.indexByName[key] else { continue }
+            fb.append(ResolvedFloatBinding(paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix("/avatar/parameters/FT/v2/\(key)"), lastIdx: idx))
+            idx += 1
+            fb.append(ResolvedFloatBinding(paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix("/avatar/parameters/v2/\(key)"), lastIdx: idx))
+            idx += 1
+        }
+        self.fallbackBindings = fb
+        self.fallbackFloatLast = [Float](repeating: 0, count: idx)
+        self.fallbackFloatValid = [Bool](repeating: false, count: idx)
     }
 
     private func ensureSocket() -> Int32 {
@@ -9147,8 +12316,9 @@ final class VRCFaceTrackingOSC {
         lock.lock()
         currentAvatarId = avatarId
         lastAvatarScan = 0
-        lastFloat.removeAll()
-        lastBool.removeAll()
+        for i in avatarFloatValid.indices { avatarFloatValid[i] = false }
+        for i in avatarBoolValid.indices { avatarBoolValid[i] = false }
+        for i in fallbackFloatValid.indices { fallbackFloatValid[i] = false }
         lock.unlock()
     }
 
@@ -9271,31 +12441,76 @@ final class VRCFaceTrackingOSC {
         let avName = (json["name"] as? String) ?? best.deletingPathExtension().lastPathComponent
         guard !floatBindings.isEmpty || !binaryBindings.isEmpty else { return }
 
+        var resolvedFloats: [ResolvedFloatBinding] = []
+        resolvedFloats.reserveCapacity(floatBindings.count)
+        for (idx, fb) in floatBindings.enumerated() {
+            if let pIdx = UEParam.indexByName[fb.key] {
+                resolvedFloats.append(ResolvedFloatBinding(
+                    paramIdx: pIdx, oscFloatPrefix: Self.oscFloatPrefix(fb.address), lastIdx: idx
+                ))
+            }
+        }
+        var boolCount = 0
+        var resolvedStatuses: [ResolvedStatusBool] = []
+        resolvedStatuses.reserveCapacity(statusBools.count)
+        for sb in statusBools {
+            resolvedStatuses.append(ResolvedStatusBool(
+                oscTrue: Self.oscBoolBytes(sb.address, true),
+                oscFalse: Self.oscBoolBytes(sb.address, false),
+                isEye: sb.isEye,
+                lastIdx: boolCount
+            ))
+            boolCount += 1
+        }
+        var resolvedBins: [ResolvedBinaryBinding] = []
+        resolvedBins.reserveCapacity(binaryBindings.count)
+        for bb in binaryBindings {
+            guard let pIdx = UEParam.indexByName[bb.key] else { continue }
+            var negTrue: [UInt8]? = nil, negFalse: [UInt8]? = nil, negIdx = -1
+            if let na = bb.negativeAddress {
+                negTrue = Self.oscBoolBytes(na, true)
+                negFalse = Self.oscBoolBytes(na, false)
+                negIdx = boolCount
+                boolCount += 1
+            }
+            var rBits: [ResolvedBinaryBit] = []
+            rBits.reserveCapacity(bb.bits.count)
+            for bit in bb.bits {
+                rBits.append(ResolvedBinaryBit(
+                    weight: bit.weight,
+                    oscTrue: Self.oscBoolBytes(bit.address, true),
+                    oscFalse: Self.oscBoolBytes(bit.address, false),
+                    lastIdx: boolCount
+                ))
+                boolCount += 1
+            }
+            resolvedBins.append(ResolvedBinaryBinding(
+                paramIdx: pIdx, bits: rBits, negTrue: negTrue, negFalse: negFalse,
+                negLastIdx: negIdx, maxInt: bb.maxInt
+            ))
+        }
+
         lock.lock()
-        let changed = avName != avatarLoadedName || floatBindings.count != avatarFloatBindings.count || binaryBindings.count != avatarBinaryBindings.count
-        avatarFloatBindings = floatBindings
-        avatarBinaryBindings = binaryBindings
-        avatarStatusBools = statusBools
+        let changed = avName != avatarLoadedName || resolvedFloats.count != avatarFloatBindings.count || resolvedBins.count != avatarBinaryBindings.count
+        avatarFloatBindings = resolvedFloats
+        avatarBinaryBindings = resolvedBins
+        avatarStatusBools = resolvedStatuses
         avatarLoadedName = avName
+        if changed || avatarFloatLast.count != resolvedFloats.count {
+            avatarFloatLast = [Float](repeating: 0, count: resolvedFloats.count)
+            avatarFloatValid = [Bool](repeating: false, count: resolvedFloats.count)
+        }
+        if changed || avatarBoolLast.count != boolCount {
+            avatarBoolLast = [Bool](repeating: false, count: boolCount)
+            avatarBoolValid = [Bool](repeating: false, count: boolCount)
+        }
         if changed {
-            lastFloat.removeAll()
-            lastBool.removeAll()
+            for i in fallbackFloatValid.indices { fallbackFloatValid[i] = false }
         }
         lock.unlock()
         if changed {
-            print("[vrcft] Matched VRChat avatar «\(avName)» (\(floatBindings.count) float, \(binaryBindings.count) binary FT params)")
+            print("[vrcft] Matched VRChat avatar «\(avName)» (\(resolvedFloats.count) float, \(resolvedBins.count) binary FT params)")
         }
-    }
-
-    private func isEnabled(now: UInt64) -> Bool {
-        if now - lastToggleCheck > 500_000_000 {
-            lastToggleCheck = now
-            if let s = try? String(contentsOfFile: "ft-toggle.txt", encoding: .utf8) {
-                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { enabled = t != "0" }
-            }
-        }
-        return enabled
     }
 
     func ingest(_ payload: Data) {
@@ -9303,26 +12518,23 @@ final class VRCFaceTrackingOSC {
         // [0] flags (u8), [1..2] weightCount (u16 LE),
         // [3..18] leftQ (4f), [19..34] rightQ (4f), [35..42] eyeConf (2f), [43..] weights (Nf)
         guard payload.count >= 43 else { return }
+        guard toggleCache.get() else { return }
         let now = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        guard isEnabled(now: now) else { lock.unlock(); return }
         startAvatarListenerIfNeeded()
         refreshAvatarConfigIfNeeded(now: now)
         let firstLog = !loggedActive
         if firstLog { loggedActive = true }
-        let floatBinds = avatarFloatBindings
-        let binBinds = avatarBinaryBindings
-        let statusBinds = avatarStatusBools
         let forceRefresh = now - lastFullRefresh > 5_000_000_000
         if forceRefresh { lastFullRefresh = now }
-        lock.unlock()
-        QuestProTongueTracker.shared.startIfAvailable()
+        let fd = ensureSocket()
+        let portNum = UInt16(bigEndian: dest.sin_port)
 
         let base = payload.startIndex
         let flags = payload[base]
         let weightCount = Int(payload[base + 1]) | (Int(payload[base + 2]) << 8)
-        guard payload.count >= 43 + weightCount * 4 else { return }
+        guard payload.count >= 43 + weightCount * 4 else { lock.unlock(); return }
 
         func readF(_ offset: Int) -> Float {
             var bits: UInt32 = 0
@@ -9340,13 +12552,13 @@ final class VRCFaceTrackingOSC {
         let faceValid = (flags & 0x04) != 0
 
         if firstLog {
-            print("[vrcft] Quest Pro Eye & Face Tracking active → VRChat OSC 127.0.0.1:\(UInt16(bigEndian: dest.sin_port)) (eye=\(leftValid || rightValid), face=\(faceValid), weights=\(weightCount))")
+            print("[vrcft] Quest Pro Eye & Face Tracking active → VRChat OSC 127.0.0.1:\(portNum) (eye=\(leftValid || rightValid), face=\(faceValid), weights=\(weightCount))")
         }
 
-        var w = [Float](repeating: 0, count: 70)
         if faceValid {
             let n = min(weightCount, 70)
-            for idx in 0..<n { w[idx] = max(0, min(1, readF(43 + idx * 4))) }
+            for idx in 0..<n { rawWeights[idx] = max(0, min(1, readF(43 + idx * 4))) }
+            if n < 70 { for idx in n..<70 { rawWeights[idx] = 0 } }
         }
 
         // Convert OpenXR VIEW-space gaze quaternion to pitch/yaw
@@ -9367,8 +12579,8 @@ final class VRCFaceTrackingOSC {
         let rad2deg: Float = 180.0 / Float.pi
         let maxYaw: Float = 45.0 * Float.pi / 180.0
         let maxPitch: Float = 35.0 * Float.pi / 180.0
-        func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
-        func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
+        @inline(__always) func clamp11(_ x: Float) -> Float { max(-1, min(1, x)) }
+        @inline(__always) func clamp01(_ x: Float) -> Float { max(0, min(1, x)) }
 
         let eyeLeftX = clamp11(useL.yawRad / maxYaw)
         let eyeLeftY = clamp11(useL.pitchUpRad / maxPitch)
@@ -9377,8 +12589,17 @@ final class VRCFaceTrackingOSC {
         let eyeX = (eyeLeftX + eyeRightX) * 0.5
         let eyeY = (eyeLeftY + eyeRightY) * 0.5
 
-        var msgs: [Data] = []
-        msgs.reserveCapacity(96)
+        // Reset enum-indexed Unified Expressions table in O(1) via generation counter
+        curGen &+= 1
+        if curGen == 0 {
+            curGen = 1
+            for i in ueGen.indices { ueGen[i] = 0 }
+        }
+        @inline(__always) func setUE(_ p: UEParam, _ val: Float) {
+            let idx = p.rawValue
+            ueValues[idx] = val
+            ueGen[idx] = curGen
+        }
 
         // 1. VRChat Native Eye Tracking OSC (works on ALL VRChat avatars)
         if leftValid || rightValid {
@@ -9386,299 +12607,323 @@ final class VRCFaceTrackingOSC {
             let lYawVrc = max(-90, min(90, useL.yawRad * rad2deg))
             let rPitchVrc = max(-90, min(90, -useR.pitchUpRad * rad2deg))
             let rYawVrc = max(-90, min(90, useR.yawRad * rad2deg))
-            msgs.append(Self.oscMessage("/tracking/eye/LeftRightPitchYaw", floats: [lPitchVrc, lYawVrc, rPitchVrc, rYawVrc]))
+            appendOscFloat4(Self.oscLeftRightPitchYawHeader, lPitchVrc, lYawVrc, rPitchVrc, rYawVrc, fd: fd)
         }
         if faceValid {
-            let closedAvg = clamp01((w[12] + w[13]) * 0.5)
-            msgs.append(Self.oscMessage("/tracking/eye/EyesClosedAmount", floats: [closedAvg]))
+            let closedAvg = clamp01((rawWeights[12] + rawWeights[13]) * 0.5)
+            appendOscFloat1(Self.oscEyesClosedHeader, closedAvg, fd: fd)
         }
 
-        // 2. Build Unified Expressions v2 map from Meta Quest Pro XrFaceExpression2FB (0..69)
-        var ue: [String: Float] = [:]
-        ue.reserveCapacity(96)
-        ue["EyeLeftX"] = eyeLeftX
-        ue["EyeLeftY"] = eyeLeftY
-        ue["EyeRightX"] = eyeRightX
-        ue["EyeRightY"] = eyeRightY
-        ue["EyeX"] = eyeX
-        ue["EyeY"] = eyeY
+        // 2. Populate Unified Expressions v2 array from Meta Quest Pro XrFaceExpression2FB (0..69)
+        setUE(.EyeLeftX, eyeLeftX)
+        setUE(.EyeLeftY, eyeLeftY)
+        setUE(.EyeRightX, eyeRightX)
+        setUE(.EyeRightY, eyeRightY)
+        setUE(.EyeX, eyeX)
+        setUE(.EyeY, eyeY)
 
         if faceValid {
-            // VRCFaceTracking v5 Unified Expressions eyelid spec:
-            // EyeLid* = openness * 0.75 + wide * 0.25  (0.0 = closed, 0.75 = neutral open, 1.0 = wide!)
-            // Compensate slight Quest Pro closed-eye false trigger when looking down.
-            let closedL = clamp01(w[12] - w[14] * 0.20)
-            let closedR = clamp01(w[13] - w[15] * 0.20)
+            let closedL = clamp01(rawWeights[12] - rawWeights[14] * 0.20)
+            let closedR = clamp01(rawWeights[13] - rawWeights[15] * 0.20)
             let openL = 1 - closedL, openR = 1 - closedR
-            let wideL = w[59], wideR = w[60]
-            let squintL = w[28], squintR = w[29]
+            let wideL = rawWeights[59], wideR = rawWeights[60]
+            let squintL = rawWeights[28], squintR = rawWeights[29]
             let lidL = clamp01(openL * 0.75 + wideL * 0.25)
             let lidR = clamp01(openR * 0.75 + wideR * 0.25)
             let lidAvg = (lidL + lidR) * 0.5
-            ue["EyeClosedLeft"] = closedL
-            ue["EyeClosedRight"] = closedR
-            ue["EyeOpenLeft"] = openL
-            ue["EyeOpenRight"] = openR
-            ue["EyeLidLeft"] = lidL
-            ue["EyeLidRight"] = lidR
-            ue["EyeLid"] = lidAvg
-            ue["EyeWideLeft"] = wideL
-            ue["EyeWideRight"] = wideR
-            ue["EyeSquintLeft"] = squintL
-            ue["EyeSquintRight"] = squintR
-            ue["EyeSqueezeLeft"] = squintL
-            ue["EyeSqueezeRight"] = squintR
-            ue["EyeLidExpandedLeft"] = lidL
-            ue["EyeLidExpandedRight"] = lidR
-            ue["EyeLidExpanded"] = lidAvg
+            setUE(.EyeClosedLeft, closedL)
+            setUE(.EyeClosedRight, closedR)
+            setUE(.EyeOpenLeft, openL)
+            setUE(.EyeOpenRight, openR)
+            setUE(.EyeLidLeft, lidL)
+            setUE(.EyeLidRight, lidR)
+            setUE(.EyeLid, lidAvg)
+            setUE(.EyeWideLeft, wideL)
+            setUE(.EyeWideRight, wideR)
+            setUE(.EyeSquintLeft, squintL)
+            setUE(.EyeSquintRight, squintR)
+            setUE(.EyeSqueezeLeft, squintL)
+            setUE(.EyeSqueezeRight, squintR)
+            setUE(.EyeLidExpandedLeft, lidL)
+            setUE(.EyeLidExpandedRight, lidR)
+            setUE(.EyeLidExpanded, lidAvg)
             let expSqL = openL < 0.05 ? -squintL : lidL
             let expSqR = openR < 0.05 ? -squintR : lidR
-            ue["EyeLidExpandedSqueezeLeft"] = clamp11(expSqL)
-            ue["EyeLidExpandedSqueezeRight"] = clamp11(expSqR)
-            ue["EyeLidExpandedSqueeze"] = clamp11((expSqL + expSqR) * 0.5)
+            setUE(.EyeLidExpandedSqueezeLeft, clamp11(expSqL))
+            setUE(.EyeLidExpandedSqueezeRight, clamp11(expSqR))
+            setUE(.EyeLidExpandedSqueeze, clamp11((expSqL + expSqR) * 0.5))
 
             // Brows
-            ue["BrowPinchLeft"] = w[0]
-            ue["BrowPinchRight"] = w[1]
-            ue["BrowLowererLeft"] = w[0]
-            ue["BrowLowererRight"] = w[1]
-            ue["BrowInnerUpLeft"] = w[22]
-            ue["BrowInnerUpRight"] = w[23]
-            ue["BrowOuterUpLeft"] = w[57]
-            ue["BrowOuterUpRight"] = w[58]
-            let browUpL = (w[22] + w[57]) * 0.5, browUpR = (w[23] + w[58]) * 0.5
-            ue["BrowUpLeft"] = browUpL
-            ue["BrowUpRight"] = browUpR
-            ue["BrowDownLeft"] = w[0]
-            ue["BrowDownRight"] = w[1]
-            ue["BrowExpressionLeft"] = clamp11(browUpL - w[0])
-            ue["BrowExpressionRight"] = clamp11(browUpR - w[1])
+            setUE(.BrowPinchLeft, rawWeights[0])
+            setUE(.BrowPinchRight, rawWeights[1])
+            setUE(.BrowLowererLeft, rawWeights[0])
+            setUE(.BrowLowererRight, rawWeights[1])
+            setUE(.BrowInnerUpLeft, rawWeights[22])
+            setUE(.BrowInnerUpRight, rawWeights[23])
+            setUE(.BrowOuterUpLeft, rawWeights[57])
+            setUE(.BrowOuterUpRight, rawWeights[58])
+            let browUpL = (rawWeights[22] + rawWeights[57]) * 0.5, browUpR = (rawWeights[23] + rawWeights[58]) * 0.5
+            setUE(.BrowUpLeft, browUpL)
+            setUE(.BrowUpRight, browUpR)
+            setUE(.BrowDownLeft, rawWeights[0])
+            setUE(.BrowDownRight, rawWeights[1])
+            setUE(.BrowExpressionLeft, clamp11(browUpL - rawWeights[0]))
+            setUE(.BrowExpressionRight, clamp11(browUpR - rawWeights[1]))
 
             // Cheeks & Nose
-            ue["CheekPuffLeft"] = w[2]
-            ue["CheekPuffRight"] = w[3]
-            ue["CheekSquintLeft"] = w[4]
-            ue["CheekSquintRight"] = w[5]
-            ue["CheekSuckLeft"] = w[6]
-            ue["CheekSuckRight"] = w[7]
-            ue["CheekPuffSuckLeft"] = clamp11(w[2] - w[6])
-            ue["CheekPuffSuckRight"] = clamp11(w[3] - w[7])
-            ue["NoseSneerLeft"] = w[55]
-            ue["NoseSneerRight"] = w[56]
-            ue["NoseSneer"] = (w[55] + w[56]) * 0.5
+            setUE(.CheekPuffLeft, rawWeights[2])
+            setUE(.CheekPuffRight, rawWeights[3])
+            setUE(.CheekSquintLeft, rawWeights[4])
+            setUE(.CheekSquintRight, rawWeights[5])
+            setUE(.CheekSuckLeft, rawWeights[6])
+            setUE(.CheekSuckRight, rawWeights[7])
+            setUE(.CheekPuffSuckLeft, clamp11(rawWeights[2] - rawWeights[6]))
+            setUE(.CheekPuffSuckRight, clamp11(rawWeights[3] - rawWeights[7]))
+            setUE(.NoseSneerLeft, rawWeights[55])
+            setUE(.NoseSneerRight, rawWeights[56])
+            setUE(.NoseSneer, (rawWeights[55] + rawWeights[56]) * 0.5)
 
             // Jaw
-            ue["JawOpen"] = w[24]
-            ue["JawLeft"] = w[25]
-            ue["JawRight"] = w[26]
-            ue["JawX"] = clamp11(w[26] - w[25])
-            ue["JawForward"] = w[27]
-            ue["MouthClosed"] = w[50]
-            ue["JawClench"] = clamp01(w[50] - w[24])
+            setUE(.JawOpen, rawWeights[24])
+            setUE(.JawLeft, rawWeights[25])
+            setUE(.JawRight, rawWeights[26])
+            setUE(.JawX, clamp11(rawWeights[26] - rawWeights[25]))
+            setUE(.JawForward, rawWeights[27])
+            setUE(.MouthClosed, rawWeights[50])
+            setUE(.JawClench, clamp01(rawWeights[50] - rawWeights[24]))
 
             // Mouth & Lips
-            ue["MouthUpperUpLeft"] = w[61]
-            ue["MouthUpperUpRight"] = w[62]
-            ue["MouthUpperUp"] = (w[61] + w[62]) * 0.5
-            ue["MouthLowerDownLeft"] = w[51]
-            ue["MouthLowerDownRight"] = w[52]
-            ue["MouthLowerDown"] = (w[51] + w[52]) * 0.5
-            ue["MouthCornerPullLeft"] = w[32]
-            ue["MouthCornerPullRight"] = w[33]
-            ue["MouthCornerSlantLeft"] = w[32]
-            ue["MouthCornerSlantRight"] = w[33]
-            ue["MouthFrownLeft"] = w[30]
-            ue["MouthFrownRight"] = w[31]
-            ue["MouthStretchLeft"] = w[42]
-            ue["MouthStretchRight"] = w[43]
-            ue["MouthDimpleLeft"] = w[10]
-            ue["MouthDimpleRight"] = w[11]
-            ue["MouthRaiserLower"] = w[8]
-            ue["MouthRaiserUpper"] = w[9]
-            ue["MouthPressLeft"] = w[38]
-            ue["MouthPressRight"] = w[39]
-            ue["MouthPress"] = (w[38] + w[39]) * 0.5
-            ue["MouthTightenerLeft"] = w[48]
-            ue["MouthTightenerRight"] = w[49]
-            ue["MouthUpperLeft"] = w[53]
-            ue["MouthUpperRight"] = w[54]
-            ue["MouthLowerLeft"] = w[53]
-            ue["MouthLowerRight"] = w[54]
-            ue["MouthX"] = clamp11(w[54] - w[53])
-            let sfL = clamp11(w[32] - w[30]), sfR = clamp11(w[33] - w[31])
-            ue["SmileFrownLeft"] = sfL
-            ue["SmileFrownRight"] = sfR
-            ue["SmileSadLeft"] = sfL
-            ue["SmileSadRight"] = sfR
+            setUE(.MouthUpperUpLeft, rawWeights[61])
+            setUE(.MouthUpperUpRight, rawWeights[62])
+            setUE(.MouthUpperUp, (rawWeights[61] + rawWeights[62]) * 0.5)
+            setUE(.MouthLowerDownLeft, rawWeights[51])
+            setUE(.MouthLowerDownRight, rawWeights[52])
+            setUE(.MouthLowerDown, (rawWeights[51] + rawWeights[52]) * 0.5)
+            setUE(.MouthCornerPullLeft, rawWeights[32])
+            setUE(.MouthCornerPullRight, rawWeights[33])
+            setUE(.MouthCornerSlantLeft, rawWeights[32])
+            setUE(.MouthCornerSlantRight, rawWeights[33])
+            setUE(.MouthFrownLeft, rawWeights[30])
+            setUE(.MouthFrownRight, rawWeights[31])
+            setUE(.MouthStretchLeft, rawWeights[42])
+            setUE(.MouthStretchRight, rawWeights[43])
+            setUE(.MouthDimpleLeft, rawWeights[10])
+            setUE(.MouthDimpleRight, rawWeights[11])
+            setUE(.MouthRaiserLower, rawWeights[8])
+            setUE(.MouthRaiserUpper, rawWeights[9])
+            setUE(.MouthPressLeft, rawWeights[38])
+            setUE(.MouthPressRight, rawWeights[39])
+            setUE(.MouthPress, (rawWeights[38] + rawWeights[39]) * 0.5)
+            setUE(.MouthTightenerLeft, rawWeights[48])
+            setUE(.MouthTightenerRight, rawWeights[49])
+            setUE(.MouthUpperLeft, rawWeights[53])
+            setUE(.MouthUpperRight, rawWeights[54])
+            setUE(.MouthLowerLeft, rawWeights[53])
+            setUE(.MouthLowerRight, rawWeights[54])
+            setUE(.MouthX, clamp11(rawWeights[54] - rawWeights[53]))
+            let sfL = clamp11(rawWeights[32] - rawWeights[30]), sfR = clamp11(rawWeights[33] - rawWeights[31])
+            setUE(.SmileFrownLeft, sfL)
+            setUE(.SmileFrownRight, sfR)
+            setUE(.SmileSadLeft, sfL)
+            setUE(.SmileSadRight, sfR)
 
-            ue["LipSuckLowerLeft"] = w[44]
-            ue["LipSuckUpperLeft"] = w[45]
-            ue["LipSuckLowerRight"] = w[46]
-            ue["LipSuckUpperRight"] = w[47]
-            ue["LipSuckUpper"] = (w[45] + w[47]) * 0.5
-            ue["LipSuckLower"] = (w[44] + w[46]) * 0.5
-            let lipSuck = (w[44] + w[45] + w[46] + w[47]) * 0.25
-            ue["LipSuck"] = lipSuck
+            setUE(.LipSuckLowerLeft, rawWeights[44])
+            setUE(.LipSuckUpperLeft, rawWeights[45])
+            setUE(.LipSuckLowerRight, rawWeights[46])
+            setUE(.LipSuckUpperRight, rawWeights[47])
+            setUE(.LipSuckUpper, (rawWeights[45] + rawWeights[47]) * 0.5)
+            setUE(.LipSuckLower, (rawWeights[44] + rawWeights[46]) * 0.5)
+            setUE(.LipSuck, (rawWeights[44] + rawWeights[45] + rawWeights[46] + rawWeights[47]) * 0.25)
 
-            ue["LipFunnelLowerLeft"] = w[34]
-            ue["LipFunnelUpperLeft"] = w[35]
-            ue["LipFunnelLowerRight"] = w[36]
-            ue["LipFunnelUpperRight"] = w[37]
-            ue["LipFunnelUpper"] = (w[35] + w[37]) * 0.5
-            ue["LipFunnelLower"] = (w[34] + w[36]) * 0.5
-            let lipFunnel = (w[34] + w[35] + w[36] + w[37]) * 0.25
-            ue["LipFunnel"] = lipFunnel
+            setUE(.LipFunnelLowerLeft, rawWeights[34])
+            setUE(.LipFunnelUpperLeft, rawWeights[35])
+            setUE(.LipFunnelLowerRight, rawWeights[36])
+            setUE(.LipFunnelUpperRight, rawWeights[37])
+            setUE(.LipFunnelUpper, (rawWeights[35] + rawWeights[37]) * 0.5)
+            setUE(.LipFunnelLower, (rawWeights[34] + rawWeights[36]) * 0.5)
+            let lipFunnel = (rawWeights[34] + rawWeights[35] + rawWeights[36] + rawWeights[37]) * 0.25
+            setUE(.LipFunnel, lipFunnel)
 
-            ue["LipPuckerUpperLeft"] = w[40]
-            ue["LipPuckerUpperRight"] = w[41]
-            ue["LipPuckerLowerLeft"] = w[40]
-            ue["LipPuckerLowerRight"] = w[41]
-            let lipPucker = (w[40] + w[41]) * 0.5
-            ue["LipPucker"] = lipPucker
-            ue["LipPuckerFunnel"] = max(lipPucker, lipFunnel)
+            setUE(.LipPuckerUpperLeft, rawWeights[40])
+            setUE(.LipPuckerUpperRight, rawWeights[41])
+            setUE(.LipPuckerLowerLeft, rawWeights[40])
+            setUE(.LipPuckerLowerRight, rawWeights[41])
+            let lipPucker = (rawWeights[40] + rawWeights[41]) * 0.5
+            setUE(.LipPucker, lipPucker)
+            setUE(.LipPuckerFunnel, max(lipPucker, lipFunnel))
 
             // Tongue (XR_FB_face_tracking2 stock fallback + Rooted Quest Pro CoreML stereo upgrade!)
-            let nativeTongueOut: Float = weightCount >= 70 ? w[68] : 0
+            let nativeTongueOut: Float = weightCount >= 70 ? rawWeights[68] : 0
             QuestProTongueTracker.shared.updateNativeTongueOut(nativeTongueOut)
             if let exp = QuestProTongueTracker.shared.latestExpandedTongue() {
-                ue["TongueOut"] = exp.ext
-                ue["TongueLongStep1"] = clamp01(exp.ext * 2.0)
-                ue["TongueLongStep2"] = clamp01(exp.ext * 2.0 - 1.0)
-                ue["TongueUp"] = exp.up
-                ue["TongueDown"] = exp.down
-                ue["TongueLeft"] = exp.left
-                ue["TongueRight"] = exp.right
-                ue["TongueX"] = clamp11(exp.right - exp.left)
-                ue["TongueY"] = clamp11(exp.up - exp.down)
-                ue["TongueRoll"] = exp.roll
-                ue["TongueBendDown"] = exp.bendDown
-                ue["TongueCurlUp"] = exp.curlUp
-                ue["TongueSquish"] = exp.squish
-                ue["TongueFlat"] = exp.flat
-                ue["TongueTwistLeft"] = exp.twistLeft
-                ue["TongueTwistRight"] = exp.twistRight
+                setUE(.TongueOut, exp.ext)
+                setUE(.TongueLongStep1, clamp01(exp.ext * 2.0))
+                setUE(.TongueLongStep2, clamp01(exp.ext * 2.0 - 1.0))
+                setUE(.TongueUp, exp.up)
+                setUE(.TongueDown, exp.down)
+                setUE(.TongueLeft, exp.left)
+                setUE(.TongueRight, exp.right)
+                setUE(.TongueX, clamp11(exp.right - exp.left))
+                setUE(.TongueY, clamp11(exp.up - exp.down))
+                setUE(.TongueRoll, exp.roll)
+                setUE(.TongueBendDown, exp.bendDown)
+                setUE(.TongueCurlUp, exp.curlUp)
+                setUE(.TongueSquish, exp.squish)
+                setUE(.TongueFlat, exp.flat)
+                setUE(.TongueTwistLeft, exp.twistLeft)
+                setUE(.TongueTwistRight, exp.twistRight)
             } else if weightCount >= 70 {
-                let tongueOut = w[68]
-                ue["TongueOut"] = tongueOut
-                ue["TongueLongStep1"] = clamp01(tongueOut * 2.0)
-                ue["TongueLongStep2"] = clamp01(tongueOut * 2.0 - 1.0)
-                ue["TongueFlat"] = w[63]
-                ue["TongueCurlUp"] = w[64]
-                let tongueUp = max(w[64], w[65])
-                ue["TongueUp"] = tongueUp
-                ue["TongueY"] = clamp11(tongueUp - w[69] * 0.5)
-                ue["TongueX"] = 0
-                ue["TongueLeft"] = 0
-                ue["TongueRight"] = 0
-                ue["TongueSquish"] = w[69]
-                ue["TongueDown"] = 0
-                ue["TongueBendDown"] = 0
-                ue["TongueRoll"] = 0
-                ue["TongueTwistLeft"] = 0
-                ue["TongueTwistRight"] = 0
+                let tongueOut = rawWeights[68]
+                setUE(.TongueOut, tongueOut)
+                setUE(.TongueLongStep1, clamp01(tongueOut * 2.0))
+                setUE(.TongueLongStep2, clamp01(tongueOut * 2.0 - 1.0))
+                setUE(.TongueFlat, rawWeights[63])
+                setUE(.TongueCurlUp, rawWeights[64])
+                let tongueUp = max(rawWeights[64], rawWeights[65])
+                setUE(.TongueUp, tongueUp)
+                setUE(.TongueY, clamp11(tongueUp - rawWeights[69] * 0.5))
+                setUE(.TongueX, 0)
+                setUE(.TongueLeft, 0)
+                setUE(.TongueRight, 0)
+                setUE(.TongueSquish, rawWeights[69])
+                setUE(.TongueDown, 0)
+                setUE(.TongueBendDown, 0)
+                setUE(.TongueRoll, 0)
+                setUE(.TongueTwistLeft, 0)
+                setUE(.TongueTwistRight, 0)
             }
         }
 
-        lock.lock()
-        func emitFloat(_ addr: String, _ val: Float) {
-            if !forceRefresh, let prev = lastFloat[addr], abs(val - prev) < 0.004 { return }
-            lastFloat[addr] = val
-            msgs.append(Self.oscMessage(addr, floats: [val]))
-        }
-        func emitBool(_ addr: String, _ val: Bool) {
-            if !forceRefresh, let prev = lastBool[addr], prev == val { return }
-            lastBool[addr] = val
-            msgs.append(Self.oscBoolMessage(addr, val))
-        }
-
-        if !floatBinds.isEmpty || !binBinds.isEmpty {
-            // Exact match for the user's currently worn VRChat avatar (float + Jerry's Templates binary bools!)
-            for s in statusBinds {
-                emitBool(s.address, s.isEye ? (leftValid || rightValid) : faceValid)
+        if !avatarFloatBindings.isEmpty || !avatarBinaryBindings.isEmpty {
+            for s in avatarStatusBools {
+                let val = s.isEye ? (leftValid || rightValid) : faceValid
+                if forceRefresh || !avatarBoolValid[s.lastIdx] || avatarBoolLast[s.lastIdx] != val {
+                    avatarBoolValid[s.lastIdx] = true
+                    avatarBoolLast[s.lastIdx] = val
+                    appendOscBool(val ? s.oscTrue : s.oscFalse, fd: fd)
+                }
             }
-            for b in floatBinds {
-                if let val = ue[b.key] { emitFloat(b.address, val) }
+            for b in avatarFloatBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
+                if forceRefresh || !avatarFloatValid[b.lastIdx] || abs(val - avatarFloatLast[b.lastIdx]) >= 0.004 {
+                    avatarFloatValid[b.lastIdx] = true
+                    avatarFloatLast[b.lastIdx] = val
+                    appendOscFloat1(b.oscFloatPrefix, val, fd: fd)
+                }
             }
-            for b in binBinds {
-                guard let val = ue[b.key] else { continue }
+            for b in avatarBinaryBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
                 let mag: Float
-                if let negAddr = b.negativeAddress {
-                    emitBool(negAddr, val < 0)
+                if let nt = b.negTrue, let nf = b.negFalse {
+                    let isNeg = val < 0
+                    if forceRefresh || !avatarBoolValid[b.negLastIdx] || avatarBoolLast[b.negLastIdx] != isNeg {
+                        avatarBoolValid[b.negLastIdx] = true
+                        avatarBoolLast[b.negLastIdx] = isNeg
+                        appendOscBool(isNeg ? nt : nf, fd: fd)
+                    }
                     mag = clamp01(abs(val))
                 } else {
                     mag = clamp01(val)
                 }
                 let q = Int((mag * Float(b.maxInt)).rounded())
                 for bit in b.bits {
-                    emitBool(bit.address, (q & bit.weight) != 0)
-                }
-            }
-        } else {
-            // Universal VRCFaceTracking v5 float fallback (both FT/v2/ and v2/ prefixes)
-            for key in Self.fallbackKeys {
-                guard let val = ue[key] else { continue }
-                emitFloat("/avatar/parameters/FT/v2/\(key)", val)
-                emitFloat("/avatar/parameters/v2/\(key)", val)
-            }
-        }
-        lock.unlock()
-
-        if !msgs.isEmpty { sendBundles(msgs) }
-    }
-
-    private static func oscPadString(_ s: String) -> Data {
-        var d = Data(s.utf8)
-        d.append(0)
-        while d.count % 4 != 0 { d.append(0) }
-        return d
-    }
-
-    private static func oscMessage(_ address: String, floats: [Float]) -> Data {
-        var d = oscPadString(address)
-        d.append(oscPadString("," + String(repeating: "f", count: floats.count)))
-        for f in floats {
-            var be = f.bitPattern.bigEndian
-            withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
-        }
-        return d
-    }
-
-    private static func oscBoolMessage(_ address: String, _ value: Bool) -> Data {
-        var d = oscPadString(address)
-        d.append(oscPadString(value ? ",T" : ",F"))
-        return d
-    }
-
-    private func sendBundles(_ msgs: [Data]) {
-        let fd = ensureSocket()
-        guard fd >= 0 else { return }
-        let header = Data("#bundle\0".utf8) + Data([0, 0, 0, 0, 0, 0, 0, 1])
-        var packet = header
-        var count = 0
-
-        func flush() {
-            guard count > 0 else { return }
-            var addr = dest
-            packet.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                _ = withUnsafePointer(to: &addr) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        sendto(fd, base, packet.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    let bitOn = (q & bit.weight) != 0
+                    if forceRefresh || !avatarBoolValid[bit.lastIdx] || avatarBoolLast[bit.lastIdx] != bitOn {
+                        avatarBoolValid[bit.lastIdx] = true
+                        avatarBoolLast[bit.lastIdx] = bitOn
+                        appendOscBool(bitOn ? bit.oscTrue : bit.oscFalse, fd: fd)
                     }
                 }
             }
-            packet = header
-            count = 0
+        } else {
+            for b in fallbackBindings {
+                guard ueGen[b.paramIdx] == curGen else { continue }
+                let val = ueValues[b.paramIdx]
+                if forceRefresh || !fallbackFloatValid[b.lastIdx] || abs(val - fallbackFloatLast[b.lastIdx]) >= 0.004 {
+                    fallbackFloatValid[b.lastIdx] = true
+                    fallbackFloatLast[b.lastIdx] = val
+                    appendOscFloat1(b.oscFloatPrefix, val, fd: fd)
+                }
+            }
         }
 
-        for m in msgs {
-            if count > 0 && packet.count + 4 + m.count > 1200 { flush() }
-            var lenBe = Int32(m.count).bigEndian
-            withUnsafeBytes(of: &lenBe) { packet.append(contentsOf: $0) }
-            packet.append(m)
-            count += 1
+        flushBundle(fd: fd)
+        lock.unlock()
+        QuestProTongueTracker.shared.startIfAvailable()
+    }
+
+    private static func oscPadBytes(_ s: String) -> [UInt8] {
+        var b = Array(s.utf8)
+        b.append(0)
+        while b.count % 4 != 0 { b.append(0) }
+        return b
+    }
+
+    private static func oscFloatPrefix(_ address: String) -> [UInt8] {
+        var b = oscPadBytes(address)
+        b.append(contentsOf: [UInt8(ascii: ","), UInt8(ascii: "f"), 0, 0])
+        return b
+    }
+
+    private static func oscBoolBytes(_ address: String, _ value: Bool) -> [UInt8] {
+        var b = oscPadBytes(address)
+        b.append(contentsOf: [UInt8(ascii: ","), UInt8(ascii: value ? "T" : "F"), 0, 0])
+        return b
+    }
+
+    private func appendBE32(_ v: UInt32) {
+        bundleBuf.append(UInt8((v >> 24) & 0xFF))
+        bundleBuf.append(UInt8((v >> 16) & 0xFF))
+        bundleBuf.append(UInt8((v >> 8) & 0xFF))
+        bundleBuf.append(UInt8(v & 0xFF))
+    }
+
+    private func appendOscFloat1(_ header: [UInt8], _ f: Float, fd: Int32) {
+        let msgLen = header.count + 4
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: header)
+        appendBE32(f.bitPattern)
+        bundleCount += 1
+    }
+
+    private func appendOscFloat4(_ header: [UInt8], _ f0: Float, _ f1: Float, _ f2: Float, _ f3: Float, fd: Int32) {
+        let msgLen = header.count + 16
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: header)
+        appendBE32(f0.bitPattern)
+        appendBE32(f1.bitPattern)
+        appendBE32(f2.bitPattern)
+        appendBE32(f3.bitPattern)
+        bundleCount += 1
+    }
+
+    private func appendOscBool(_ msg: [UInt8], fd: Int32) {
+        let msgLen = msg.count
+        if bundleCount > 0 && bundleBuf.count + 4 + msgLen > 1200 { flushBundle(fd: fd) }
+        appendBE32(UInt32(msgLen))
+        bundleBuf.append(contentsOf: msg)
+        bundleCount += 1
+    }
+
+    private func flushBundle(fd: Int32) {
+        guard bundleCount > 0 else { return }
+        if fd >= 0 {
+            var addr = dest
+            bundleBuf.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        sendto(fd, base, bundleBuf.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
         }
-        flush()
+        bundleBuf.removeSubrange(16...)
+        bundleCount = 0
     }
 }
 
@@ -9696,8 +12941,13 @@ final class SlimeVRPoseFeeder {
     private let lock = NSLock()
     private var sock: Int32 = -1
     private var dest = sockaddr_in()
-    private var enabled: Bool = env["VR_SLIMEVR_VMC"] == "1"
-    private var lastToggleCheck: UInt64 = 0
+    private let toggleCache = WatchedFileCache<Bool>(
+        path: "slimevr-toggle.txt", initial: env["VR_SLIMEVR_VMC"] == "1"
+    ) { txt, prev in
+        guard let txt else { return prev }
+        let t = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? prev : (t != "0")
+    }
     private var lastSentAt: UInt64 = 0
     private var loggedActive = false
 
@@ -9716,27 +12966,24 @@ final class SlimeVRPoseFeeder {
     }
 
     var isActive: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return isEnabled(now: DispatchTime.now().uptimeNanoseconds)
+        toggleCache.get()
     }
 
-    private func isEnabled(now: UInt64) -> Bool {
-        if now - lastToggleCheck > 500_000_000 {
-            lastToggleCheck = now
-            if let s = try? String(contentsOfFile: "slimevr-toggle.txt", encoding: .utf8) {
-                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !t.isEmpty { enabled = t != "0" }
-            }
-        }
-        return enabled
+    func shouldIngestNow() -> Bool {
+        guard toggleCache.get() else { return false }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let ok = now - lastSentAt >= 10_000_000
+        lock.unlock()
+        return ok
     }
 
     func ingest(_ xr: [Float]) {
         guard xr.count >= 77, xr[0] > 0.5 else { return }
+        guard toggleCache.get() else { return }
         let now = DispatchTime.now().uptimeNanoseconds
 
         lock.lock()
-        guard isEnabled(now: now) else { lock.unlock(); return }
         // Cap at ~100 Hz (10 ms) so bursts never flood SlimeVR's OSC thread.
         guard now - lastSentAt >= 10_000_000 else { lock.unlock(); return }
         lastSentAt = now
@@ -9841,8 +13088,118 @@ final class SlimeVRPoseFeeder {
 let questLock = NSLock()
 /// fromWeb: llegó por server.py (la página web del navegador del Quest, sin emparejar): de ahí solo se aceptan poses y
 /// pedidos de cuadro completo (lo único que server.py manda)
+private let poseIdKeyBytes = Array("\"id\":".utf8)
+private let xrKeyBytes = Array("\"xr\":".utf8)
 private let poseTypePrefix = Data("{\"type\":\"pose\",".utf8)
-private struct PoseXROnly: Decodable { let xr: [Float]? }
+private struct PoseOnlyMsg: Decodable {
+    let id: UInt32?
+    let views: [InView]?
+    let xr: [Float]?
+}
+private nonisolated(unsafe) var poseXRScratch: [Float] = {
+    var a: [Float] = []
+    a.reserveCapacity(96)
+    return a
+}()
+
+@Sendable private func fastJsonUInt64(_ data: Data, keyBytes: [UInt8], startOffset: Int = 0) -> UInt64? {
+    guard !keyBytes.isEmpty, startOffset >= 0 else { return nil }
+    return data.withUnsafeBytes { raw -> UInt64? in
+        guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+        let n = raw.count, m = keyBytes.count
+        guard n >= startOffset + m else { return nil }
+        for i in startOffset...(n - m) {
+            var match = true
+            for j in 0..<m where p[i + j] != keyBytes[j] { match = false; break }
+            if match {
+                var k = i + m
+                while k < n && (p[k] == 0x20 || p[k] == 0x09) { k += 1 }
+                var val: UInt64 = 0, any = false
+                while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                    val = val &* 10 &+ UInt64(p[k] - 0x30)
+                    any = true; k += 1
+                }
+                return any ? val : nil
+            }
+        }
+        return nil
+    }
+}
+
+@Sendable private func fastParseXR(_ data: Data, into out: inout [Float]) -> Bool {
+    out.removeAll(keepingCapacity: true)
+    let m = xrKeyBytes.count
+    let startOffset = poseTypePrefix.count
+    return data.withUnsafeBytes { raw -> Bool in
+        guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+        let n = raw.count
+        guard n >= startOffset + m else { return false }
+        var arrStart = -1
+        for i in startOffset...(n - m) {
+            var match = true
+            for j in 0..<m where p[i + j] != xrKeyBytes[j] { match = false; break }
+            if match {
+                var k = i + m
+                while k < n && (p[k] == 0x20 || p[k] == 0x09) { k += 1 }
+                if k < n && p[k] == 0x5B { // '['
+                    arrStart = k + 1
+                    break
+                }
+            }
+        }
+        guard arrStart >= 0 else { return false }
+        var k = arrStart
+        while k < n {
+            while k < n && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k >= n { return false }
+            if p[k] == 0x5D { return !out.isEmpty } // ']'
+            var neg = false
+            if p[k] == 0x2D { neg = true; k += 1 }
+            else if p[k] == 0x2B { k += 1 }
+            var val: Double = 0
+            var any = false
+            while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                val = val * 10.0 + Double(p[k] - 0x30)
+                any = true; k += 1
+            }
+            if k < n && p[k] == 0x2E { // '.'
+                k += 1
+                var frac: Double = 0
+                var div: Double = 1
+                while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                    frac = frac * 10.0 + Double(p[k] - 0x30)
+                    div *= 10.0
+                    any = true; k += 1
+                }
+                val += frac / div
+            }
+            if !any { return false }
+            if k < n && (p[k] == 0x65 || p[k] == 0x45) { // 'e' or 'E'
+                k += 1
+                var expNeg = false
+                if k < n && p[k] == 0x2D { expNeg = true; k += 1 }
+                else if k < n && p[k] == 0x2B { k += 1 }
+                var expVal = 0
+                var expAny = false
+                while k < n && p[k] >= 0x30 && p[k] <= 0x39 {
+                    expVal = expVal * 10 + Int(p[k] - 0x30)
+                    expAny = true; k += 1
+                }
+                guard expAny else { return false }
+                val *= pow(10.0, Double(expNeg ? -expVal : expVal))
+            }
+            out.append(Float(neg ? -val : val))
+            while k < n && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k < n && p[k] == 0x2C { k += 1; continue } // ','
+            if k < n && p[k] == 0x5D { return !out.isEmpty } // ']'
+            return false
+        }
+        return false
+    }
+}
+
+var vdInputSink: ((Data) -> Void)? = nil
+private let vdInputTypePrefix = Data("{\"type\":\"vd_input\"".utf8)
 
 func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     if line.first == 0x0B {
@@ -9854,15 +13211,24 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         return
     }   // micrófono del visor (PCM)
     if line.first == 0x0C { if !fromWeb { VRCFaceTrackingOSC.shared.ingest(line.dropFirst()) }; return }   // Quest Pro Eye & Face Tracking → VRCFT OSC
+    if !fromWeb && line.count >= vdInputTypePrefix.count && line.prefix(vdInputTypePrefix.count) == vdInputTypePrefix {
+        vdInputSink?(line)
+        return
+    }
     // Zero-parse pose fast path: forward 90 Hz Quest poses straight to the VR game runtime BEFORE
     // acquiring questLock or decoding JSON, and skip full InMsg/mat4 work while a VR game is active.
     if line.count >= poseTypePrefix.count && line.prefix(poseTypePrefix.count) == poseTypePrefix {
         DisplayLock.shared.notePoseArrival()
+        if let pid = fastJsonUInt64(line, keyBytes: poseIdKeyBytes, startOffset: poseTypePrefix.count) {
+            AdaptiveRelease.shared.released(id: pid, t: DispatchTime.now().uptimeNanoseconds)
+        }
         game.sendLine(line)
         if shared.gameActive && !Vigia.shared.on && renderer.lobby?.mode2D != true && shared.xr.count >= 23 {
-            if !fromWeb && SlimeVRPoseFeeder.shared.isActive {
+            if !fromWeb && SlimeVRPoseFeeder.shared.shouldIngestNow() {
                 questLock.lock()
-                if let p = try? questDecoder.decode(PoseXROnly.self, from: line), let x = p.xr {
+                if fastParseXR(line, into: &poseXRScratch) {
+                    SlimeVRPoseFeeder.shared.ingest(poseXRScratch)
+                } else if let p = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let x = p.xr {
                     SlimeVRPoseFeeder.shared.ingest(x)
                 }
                 questLock.unlock()
@@ -9872,7 +13238,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         questLock.lock(); defer { questLock.unlock() }
         if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
         if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
-        guard let m = try? questDecoder.decode(InMsg.self, from: line), let id = m.id, let vs = m.views else { return }
+        guard let m = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let id = m.id, let vs = m.views else { return }
         if let x = m.xr {
             shared.setXR(x)
             if !fromWeb { SlimeVRPoseFeeder.shared.ingest(x) }
@@ -9914,13 +13280,19 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         Perf.shared.setQuestStats(dispFps: m.dispFps, periodMs: periodMs, missed: missed, decMs: decMs, netMs: netMs, latMs: m.latMs, usb: native.peerIsCable)
         toHost(["qvb": "link_telemetry", "transport": tr, "abrMbps": BitrateController.shared.effectiveMbps,
                 "fecPct": ParityController.shared.currentPercent, "ltrRef": ls.refreshes, "idrRec": ls.idrs,
-                "paceMs": DisplayLock.shared.currentWaitMs, "usb": native.peerIsCable])
+                "paceMs": DisplayLock.shared.currentWaitMs, "usb": native.peerIsCable,
+                "adaptiveGpuMs": Double(AdaptiveRelease.shared.gpuNs) / 1e6,
+                "adaptiveThrottleMs": Double(AdaptiveRelease.shared.throttleNs) / 1e6])
     } else if m.type == "deskkey" {
         renderer.lobby?.requestDeskKey()
     } else if m.type == "log", let t = m.msg {
         print("[visor] " + t)
     } else if m.type == "framegen" {
-        game.halfRate = m.on ?? false
+        if HostFrameGen.shared?.isEnabled == true {
+            game.halfRate = false
+        } else {
+            game.halfRate = m.on ?? false
+        }
     } else if m.type == "hello" {
         let is2D = m.mode == "2d", isRoom = m.mode == "vr2" || m.mode == "vr"
         renderQueue.async {
@@ -9976,6 +13348,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let mc = m.mic {
             o["mic"] = mc
             try? "\(mc ? 1 : 0)\n".write(toFile: "mic-toggle.txt", atomically: true, encoding: .utf8)
+            MicOut.invalidateToggleCache()
         }
         if o.count > 1 { toHost(o) }
         renderQueue.async { renderer.lobby?.requestResend() }
@@ -10038,6 +13411,66 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
     }
 }
 
+private final class CommandFileDeliverer: @unchecked Sendable {
+    private let path: String
+    private let watcher: VnodeWatcher
+    private let sendQ: DispatchQueue
+    private let pollLock = NSLock()
+    private var lastInode: UInt64?
+    private var lastMtime: (sec: Int, nsec: Int)?
+
+    init(path: String, sendQ: DispatchQueue) {
+        self.path = path
+        self.watcher = VnodeWatcher(path: path)
+        self.sendQ = sendQ
+    }
+
+    func markDirty() { watcher.markDirty() }
+
+    func poll(clientFDProvider: () -> Int32) {
+        pollLock.lock()
+        defer { pollLock.unlock() }
+        guard clientFDProvider() >= 0 else { return }
+        guard watcher.takeDirty() else { return }
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return }
+        let ino = UInt64(st.st_ino)
+        let mtime = (sec: Int(st.st_mtimespec.tv_sec), nsec: Int(st.st_mtimespec.tv_nsec))
+        if let prevIno = lastInode, let prevMtime = lastMtime,
+           prevIno == ino && prevMtime.sec == mtime.sec && prevMtime.nsec == mtime.nsec {
+            return
+        }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
+        let ok = sendQ.sync { () -> Bool in
+            let fd = clientFDProvider()
+            guard fd >= 0 else { return false }
+            let totalLen = UInt32(1 + data.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x03)
+            )
+            return withUnsafeBytes(of: &hdr) { raw in
+                ipcWritevHeader(fd, header: raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: data)
+            }
+        }
+        if ok {
+            lastInode = ino
+            lastMtime = mtime
+            var curSt = stat()
+            if lstat(path, &curSt) == 0 {
+                let curIno = UInt64(curSt.st_ino)
+                let curMtime = (sec: Int(curSt.st_mtimespec.tv_sec), nsec: Int(curSt.st_mtimespec.tv_nsec))
+                if curIno == ino && curMtime.sec == mtime.sec && curMtime.nsec == mtime.nsec {
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+        } else {
+            watcher.markDirty()
+        }
+    }
+}
+
 // MARK: - ALVR v20.14.1 Bridge (Apple Vision Pro & Universal ALVR Headsets)
 final class ALVRLink {
     private let lock = NSLock()
@@ -10048,11 +13481,14 @@ final class ALVRLink {
     private var _connected = false
     private var _displayName = ""
     private var _peerIP = ""
-    private var lastCmdMtime: Date?
-    private var pendingVideo = false
+    private lazy var cmdDeliverer = CommandFileDeliverer(path: "alvr-connect.json", sendQ: sendQ)
+    private var inFlightVideo = 0
+    private var needKeyAfterDrop = false
+    private var idrRequested = false
 
     var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
     var onConnect: (() -> Void)?
+    var onRequestIDR: (() -> Void)?
 
     func start(handler: @escaping (Data) -> Void) {
         guard env["VR_ALVR"] == "1" else { return }
@@ -10117,28 +13553,31 @@ final class ALVRLink {
             guard let self else { return }
             let cfd = Darwin.accept(s, nil, nil)
             guard cfd >= 0 else { return }
-            var nd: Int32 = 1
-            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &nd, socklen_t(MemoryLayout<Int32>.size))
+            var oneOpt: Int32 = 1
+            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            var bufSz: Int32 = 2 << 20
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
             self.lock.lock(); self.clientFD = cfd; self.lock.unlock()
+            self.cmdDeliverer.markDirty()
+            self.pollCommandFile()
 
-            var hdr = [UInt8](repeating: 0, count: 4)
-            while self.readExact(cfd, &hdr, 4) {
-                let len = Int(UInt32(hdr[0]) << 24 | UInt32(hdr[1]) << 16 | UInt32(hdr[2]) << 8 | UInt32(hdr[3]))
-                if len <= 0 || len > 16 * 1024 * 1024 { break }
-                var buf = [UInt8](repeating: 0, count: len)
-                if !self.readExact(cfd, &buf, len) { break }
-                let tag = buf[0]
-                let body = Data(buf[1...])
-                if tag == 0x10 {
-                    handler(body)
-                } else if tag == 0x11 {
-                    self.handleStatus(body)
+            let rx = BufferedIpcReader(capacity: 65536)
+            while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
+                if frame.tag == 0x10 {
+                    handler(frame.body)
+                } else if frame.tag == 0x11 {
+                    self.handleStatus(frame.body)
                 }
             }
             self.lock.lock()
             let was = self._connected
             self._connected = false
             self.clientFD = -1
+            self.inFlightVideo = 0
+            self.needKeyAfterDrop = false
+            self.idrRequested = false
             self.lock.unlock()
             Darwin.close(cfd)
             if was {
@@ -10153,6 +13592,9 @@ final class ALVRLink {
         let cfd = clientFD; clientFD = -1
         let lfd = listenFD; listenFD = -1
         _connected = false
+        inFlightVideo = 0
+        needKeyAfterDrop = false
+        idrRequested = false
         lock.unlock()
         if cfd >= 0 { Darwin.close(cfd) }
         if lfd >= 0 { Darwin.close(lfd) }
@@ -10162,14 +13604,18 @@ final class ALVRLink {
     private func handleStatus(_ body: Data) {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let ev = obj["event"] as? String else { return }
+        if ev == "request_idr" {
+            onRequestIDR?()
+            return
+        }
         if ev == "connected" {
             let name = (obj["displayName"] as? String) ?? "ALVR Headset"
             let ip = (obj["ip"] as? String) ?? ""
-            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; lock.unlock()
+            lock.lock(); _connected = true; _displayName = name; _peerIP = ip; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[alvr] Connected: \(name) (\(ip))")
             onConnect?()
         } else if ev == "disconnected" {
-            lock.lock(); _connected = false; lock.unlock()
+            lock.lock(); _connected = false; inFlightVideo = 0; needKeyAfterDrop = false; idrRequested = false; lock.unlock()
             print("[alvr] Disconnected")
         }
         var msg = obj
@@ -10177,88 +13623,1522 @@ final class ALVRLink {
         toHost(msg)
     }
 
-    private func readExact(_ fd: Int32, _ buf: inout [UInt8], _ count: Int) -> Bool {
-        var off = 0
-        while off < count {
-            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + off, count - off) }
-            if n <= 0 { return false }
-            off += n
-        }
-        return true
-    }
-
-    private func writeFrame(tag: UInt8, payload: Data) {
+    @discardableResult
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
         lock.lock(); let fd = clientFD; lock.unlock()
-        guard fd >= 0 else { return }
-        var lenBE = UInt32(1 + payload.count).bigEndian
-        var frame = Data(capacity: 5 + payload.count)
-        frame.append(Data(bytes: &lenBE, count: 4))
-        frame.append(tag)
-        frame.append(payload)
-        frame.withUnsafeBytes { raw in
-            var off = 0
-            while off < raw.count {
-                let n = Darwin.write(fd, raw.baseAddress! + off, raw.count - off)
-                if n <= 0 { break }
-                off += n
-            }
-        }
+        return ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
     }
 
     func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool) {
-        guard isConnected else { return }
+        var triggerIDR = false
         lock.lock()
-        if pendingVideo && !isKey { lock.unlock(); return }
-        pendingVideo = true
+        guard _connected else { lock.unlock(); return }
+        if inFlightVideo > 0 {
+            needKeyAfterDrop = true
+            lock.unlock()
+            return
+        }
+        if !isKey && needKeyAfterDrop {
+            if !idrRequested {
+                idrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestIDR?() }
+            return
+        }
+        if isKey {
+            needKeyAfterDrop = false
+            idrRequested = false
+        }
+        inFlightVideo += 1
         lock.unlock()
         sendQ.async { [weak self] in
             guard let self else { return }
-            defer { self.lock.lock(); self.pendingVideo = false; self.lock.unlock() }
-            var body = Data(capacity: 5 + annexB.count)
-            var pidBE = poseId.bigEndian
-            body.append(Data(bytes: &pidBE, count: 4))
-            body.append(isKey ? 1 : 0)
-            body.append(annexB)
-            self.writeFrame(tag: 0x01, payload: body)
+            defer {
+                var askIDR = false
+                self.lock.lock()
+                self.inFlightVideo = max(0, self.inFlightVideo - 1)
+                if self._connected && self.inFlightVideo == 0 && self.needKeyAfterDrop && !self.idrRequested {
+                    self.idrRequested = true
+                    askIDR = true
+                }
+                self.lock.unlock()
+                if askIDR { self.onRequestIDR?() }
+            }
+            let totalLen = UInt32(6 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x01),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 10, payload: annexB)
+            }
         }
     }
 
     func sendAudio(_ audioPayload: Data) {
         guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
-        let body = audioPayload.dropFirst(4) // [rateBE: 4][raw 48kHz stereo i16 PCM]
+        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw 48kHz stereo i16 PCM]
         sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x02, payload: Data(body))
+            guard let self else { return }
+            let totalLen = UInt32(1 + body.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x02)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+            }
         }
     }
 
     func pollCommandFile() {
-        let path = "alvr-connect.json"
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let mtime = attrs[.modificationDate] as? Date else { return }
-        lock.lock()
-        if let prev = lastCmdMtime, prev == mtime { lock.unlock(); return }
-        lastCmdMtime = mtime
-        lock.unlock()
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
-        sendQ.async { [weak self] in
-            self?.writeFrame(tag: 0x03, payload: data)
+        cmdDeliverer.poll {
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.clientFD
         }
+    }
+}
+
+// MARK: - Virtual Desktop Native Bridge
+final class VDLink {
+    private let lock = NSLock()
+    private let sendQ = DispatchQueue(label: "vd.send", qos: .userInteractive)
+    private var proc: Process?
+    private var listenFD: Int32 = -1
+    private var clientFD: Int32 = -1
+    private var _connected = false
+    private var _displayName = ""
+    private var _peerIP = ""
+    private var _negotiatedHevc = CODEC_HEVC
+    private var _sourceMode = (env["VR_VD_START_MODE"] == "vr") ? "vr" : "desktop"
+    private var stopping = false
+    private var ipcAccepted = false
+    private var reportedError = false
+    private lazy var cmdDeliverer = CommandFileDeliverer(path: "vd-command.json", sendQ: sendQ)
+    private var inFlightVideo = 0
+    private var needKeyAfterDrop = false
+    private var idrRequested = false
+    private var desktopInFlight: [UInt8: Bool] = [:]
+    private var desktopNeedKey: [UInt8: Bool] = [:]
+    private var desktopIdrRequested = false
+    private var spacewarpMode = env["VR_VD_SSW"] ?? "headset"
+
+    var isConnected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
+    var negotiatedHevc: Bool { lock.lock(); defer { lock.unlock() }; return _negotiatedHevc }
+    var sourceMode: String { lock.lock(); defer { lock.unlock() }; return _sourceMode }
+    var isDesktopMode: Bool { lock.lock(); defer { lock.unlock() }; return _sourceMode == "desktop" }
+    var isVRMode: Bool { lock.lock(); defer { lock.unlock() }; return _sourceMode == "vr" }
+    var onConnect: (() -> Void)?
+    var onDisconnect: (() -> Void)?
+    var onRequestIDR: (() -> Void)?
+    var onRequestDesktopIDR: (() -> Void)?
+    var onSourceChange: ((String) -> Void)?
+    var onDesktopPrefs: ((Int, Int, Bool) -> Void)?
+    var onSwitchMonitor: (() -> Void)?
+    var onAddMonitor: (() -> Void)?
+    var onRemoveMonitor: (() -> Void)?
+    var onShowDesktop: (() -> Void)?
+    var onLaunchSteamVR: (() -> Void)?
+    var onExitSteamVR: (() -> Void)?
+    var onLaunchGame: ((UInt64) -> Void)?
+    var onExitGame: ((UInt64) -> Void)?
+
+    func start(handler: @escaping (Data) -> Void) {
+        guard env["VR_VD"] == "1" else { return }
+        let selfURL = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let bridgeURL = selfURL.appendingPathComponent("ObeliskVDBridge")
+        guard FileManager.default.isExecutableFile(atPath: bridgeURL.path) else {
+            print("[vd] ObeliskVDBridge helper not found at \(bridgeURL.path)")
+            return
+        }
+
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        guard s >= 0 else { return }
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bindOk = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard bindOk, Darwin.listen(s, 2) == 0 else { Darwin.close(s); return }
+        var bound = sockaddr_in()
+        var blen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(s, $0, &blen)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        let startMode = (env["VR_VD_START_MODE"] == "vr") ? "vr" : "desktop"
+        lock.lock()
+        listenFD = s
+        stopping = false
+        ipcAccepted = false
+        reportedError = false
+        _negotiatedHevc = CODEC_HEVC
+        _sourceMode = startMode
+        desktopInFlight.removeAll()
+        desktopNeedKey.removeAll()
+        desktopIdrRequested = false
+        lock.unlock()
+
+        let p = Process()
+        p.executableURL = bridgeURL
+        var args = [
+            "--ipc-port", "\(port)",
+            "--eye-w", "\(W / 2)",
+            "--eye-h", "\(H)",
+            "--fps", "\(FPS)",
+            "--mbps", "\(BITRATE / 1_000_000)",
+            "--codec", (CODEC_HEVC ? "hevc" : "h264"),
+            "--ssw", (env["VR_VD_SSW"] ?? "headset"),
+            "--start-mode", startMode
+        ]
+        if env["VR_VD_PAIR"] == "1" { args.append("--pair") }
+        p.arguments = args
+        p.terminationHandler = { [weak self] finished in
+            guard let self else { return }
+            let code = finished.terminationStatus
+            self.lock.lock()
+            let wasStopping = self.stopping
+            let accepted = self.ipcAccepted
+            let hadError = self.reportedError
+            let wasConnected = self._connected
+            let lfd = self.listenFD
+            self.listenFD = -1
+            if !accepted {
+                self._connected = false
+                self.inFlightVideo = 0
+                self.needKeyAfterDrop = false
+                self.idrRequested = false
+                self.desktopInFlight.removeAll()
+                self.desktopNeedKey.removeAll()
+                self.desktopIdrRequested = false
+            }
+            self.lock.unlock()
+            if lfd >= 0 { Darwin.close(lfd) }
+            if !wasStopping {
+                print("[vd] ObeliskVDBridge exited with status \(code)")
+                if !accepted {
+                    if !hadError && code != 0 {
+                        toHost(["qvb": "vd", "event": "error", "message": "Virtual Desktop bridge exited unexpectedly (code \(code))."])
+                    }
+                    if wasConnected {
+                        self.onDisconnect?()
+                        toHost(["qvb": "vd", "event": "disconnected"])
+                    }
+                }
+            }
+        }
+        do {
+            try p.run()
+            lock.lock(); proc = p; lock.unlock()
+            print("[vd] Started ObeliskVDBridge (PID \(p.processIdentifier), IPC 127.0.0.1:\(port), startMode=\(startMode))")
+        } catch {
+            print("[vd] Failed to spawn ObeliskVDBridge: \(error.localizedDescription)")
+            Darwin.close(s)
+            return
+        }
+
+        Thread.detachNewThread { [weak self] in
+            guard let self else { return }
+            let cfd = Darwin.accept(s, nil, nil)
+            guard cfd >= 0 else { return }
+            var oneOpt: Int32 = 1
+            setsockopt(cfd, Int32(IPPROTO_TCP), TCP_NODELAY, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &oneOpt, socklen_t(MemoryLayout<Int32>.size))
+            var bufSz: Int32 = 2 << 20
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufSz, socklen_t(MemoryLayout<Int32>.size))
+            self.lock.lock()
+            self.ipcAccepted = true
+            self.clientFD = cfd
+            self.lock.unlock()
+            self.cmdDeliverer.markDirty()
+            self.pollCommandFile()
+
+            let rx = BufferedIpcReader(capacity: 65536)
+            while let frame = rx.readTaggedFrame(cfd, maxLen: 16 * 1024 * 1024) {
+                if frame.tag == 0x10 {
+                    handler(frame.body)
+                } else if frame.tag == 0x11 {
+                    self.handleStatus(frame.body)
+                }
+            }
+            self.lock.lock()
+            let was = self._connected
+            let wasStopping = self.stopping
+            let hadError = self.reportedError
+            self._connected = false
+            self.clientFD = -1
+            self.inFlightVideo = 0
+            self.needKeyAfterDrop = false
+            self.idrRequested = false
+            self.desktopInFlight.removeAll()
+            self.desktopNeedKey.removeAll()
+            self.desktopIdrRequested = false
+            self.lock.unlock()
+            Darwin.close(cfd)
+            if was {
+                self.onDisconnect?()
+                toHost(["qvb": "vd", "event": "disconnected"])
+            }
+            if !wasStopping && !hadError {
+                toHost(["qvb": "vd", "event": "error", "message": "Virtual Desktop bridge disconnected unexpectedly."])
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopping = true
+        let p = proc; proc = nil
+        let cfd = clientFD; clientFD = -1
+        let lfd = listenFD; listenFD = -1
+        _connected = false
+        inFlightVideo = 0
+        needKeyAfterDrop = false
+        idrRequested = false
+        desktopInFlight.removeAll()
+        desktopNeedKey.removeAll()
+        desktopIdrRequested = false
+        lock.unlock()
+        if cfd >= 0 { Darwin.close(cfd) }
+        if lfd >= 0 { Darwin.close(lfd) }
+        if let p, p.isRunning { p.terminate() }
+    }
+
+    private func handleStatus(_ body: Data) {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              let ev = obj["event"] as? String else { return }
+        switch ev {
+        case "request_idr", "idr":
+            onRequestIDR?()
+            return
+        case "request_desktop_idr":
+            onRequestDesktopIDR?()
+            return
+        case "error":
+            lock.lock(); reportedError = true; lock.unlock()
+            print("[vd] Error: \((obj["message"] as? String) ?? "unknown")")
+        case "connected":
+            let name = (obj["displayName"] as? String) ?? "Virtual Desktop Headset"
+            let ip = (obj["ip"] as? String) ?? ""
+            let codecStr = (obj["codec"] as? String) ?? (CODEC_HEVC ? "hevc" : "h264")
+            let hevc = codecStr != "h264"
+            let src = ((obj["source"] as? String) == "vr") ? "vr" : "desktop"
+            lock.lock()
+            _connected = true
+            _displayName = name
+            _peerIP = ip
+            _negotiatedHevc = hevc
+            _sourceMode = src
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
+            lock.unlock()
+            print("[vd] Connected: \(name) (\(ip)) · \(codecStr.uppercased()) · \(src) mode")
+            onConnect?()
+        case "disconnected":
+            lock.lock()
+            _connected = false
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
+            lock.unlock()
+            print("[vd] Disconnected")
+            onDisconnect?()
+        case "source":
+            let mode = ((obj["mode"] as? String) == "vr") ? "vr" : "desktop"
+            let changed: Bool
+            lock.lock()
+            changed = (_sourceMode != mode)
+            _sourceMode = mode
+            inFlightVideo = 0
+            needKeyAfterDrop = false
+            idrRequested = false
+            desktopInFlight.removeAll()
+            desktopNeedKey.removeAll()
+            desktopIdrRequested = false
+            lock.unlock()
+            if changed {
+                print("[vd] Source mode -> \(mode)")
+            }
+            onSourceChange?(mode)
+        case "desktop_prefs":
+            let fps = (obj["fps"] as? NSNumber)?.intValue ?? 60
+            let mbps = (obj["bitrateMbps"] as? NSNumber)?.intValue ?? 35
+            let extra = (obj["extraDisplay"] as? Bool) ?? false
+            onDesktopPrefs?(fps, mbps, extra)
+            return
+        case "switch_monitor":
+            onSwitchMonitor?()
+            return
+        case "add_monitor":
+            onAddMonitor?()
+            return
+        case "remove_monitor":
+            onRemoveMonitor?()
+            return
+        case "show_desktop":
+            onShowDesktop?()
+            return
+        case "launch_steamvr":
+            onLaunchSteamVR?()
+            return
+        case "exit_steamvr":
+            onExitSteamVR?()
+            return
+        case "launch_game":
+            if let appId = (obj["appId"] as? NSNumber)?.uint64Value, appId > 0 {
+                onLaunchGame?(appId)
+            }
+            return
+        case "exit_game":
+            if let appId = (obj["appId"] as? NSNumber)?.uint64Value, appId > 0 {
+                onExitGame?(appId)
+            }
+            return
+        case "stats":
+            let src = (obj["source"] as? String) ?? "vr"
+            let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
+            let dropped = (obj["dropped"] as? NSNumber)?.intValue ?? 0
+            let mbps = (obj["mbps"] as? NSNumber)?.doubleValue ?? 0
+            let avgMs = (obj["sendMsAvg"] as? NSNumber)?.doubleValue ?? 0
+            let maxMs = (obj["sendMsMax"] as? NSNumber)?.doubleValue ?? 0
+            let trkHz = (obj["trackingHz"] as? NSNumber)?.doubleValue ?? 0
+            let audPkts = (obj["audioPkts"] as? NSNumber)?.intValue ?? 0
+            let audHz = (obj["audioSrcHz"] as? NSNumber)?.intValue ?? 48000
+            print("[vd] [\(src)] \(sent) sent · \(dropped) drop · \(String(format: "%.1f", mbps)) Mbps · send \(String(format: "%.2f", avgMs))/\(String(format: "%.2f", maxMs)) ms · trk \(Int(trkHz.rounded())) Hz · aud \(audPkts) (\(audHz) Hz)")
+        default:
+            break
+        }
+        var msg = obj
+        msg["qvb"] = "vd"
+        toHost(msg)
+    }
+
+    @discardableResult
+    private func writevHeader(_ header: UnsafePointer<UInt8>, headerCount: Int, payload: Data) -> Bool {
+        lock.lock(); let fd = clientFD; lock.unlock()
+        return ipcWritevHeader(fd, header: header, headerCount: headerCount, payload: payload)
+    }
+
+    @discardableResult
+    private func writevHeader2(_ header: UnsafePointer<UInt8>, headerCount: Int, payload1: Data, payload2: Data) -> Bool {
+        lock.lock(); let fd = clientFD; lock.unlock()
+        return ipcWritevHeader2(fd, header: header, headerCount: headerCount, payload1: payload1, payload2: payload2)
+    }
+
+    private func beginVideoSend(isKey: Bool) -> Bool {
+        var triggerIDR = false
+        lock.lock()
+        guard _connected, _sourceMode == "vr" else { lock.unlock(); return false }
+        if inFlightVideo > 0 {
+            needKeyAfterDrop = true
+            lock.unlock()
+            return false
+        }
+        if !isKey && needKeyAfterDrop {
+            if !idrRequested {
+                idrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestIDR?() }
+            return false
+        }
+        if isKey {
+            needKeyAfterDrop = false
+            idrRequested = false
+        }
+        inFlightVideo += 1
+        lock.unlock()
+        return true
+    }
+
+    private func endVideoSend() {
+        var askIDR = false
+        lock.lock()
+        inFlightVideo = max(0, inFlightVideo - 1)
+        if _connected && _sourceMode == "vr" && inFlightVideo == 0 && needKeyAfterDrop && !idrRequested {
+            idrRequested = true
+            askIDR = true
+        }
+        lock.unlock()
+        if askIDR { onRequestIDR?() }
+    }
+
+    private func beginDesktopSend(streamIndex: UInt8, isKey: Bool) -> Bool {
+        var triggerIDR = false
+        lock.lock()
+        guard _connected, _sourceMode == "desktop" else { lock.unlock(); return false }
+        if desktopInFlight[streamIndex] == true {
+            desktopNeedKey[streamIndex] = true
+            lock.unlock()
+            return false
+        }
+        if !isKey && desktopNeedKey[streamIndex] == true {
+            if !desktopIdrRequested {
+                desktopIdrRequested = true
+                triggerIDR = true
+            }
+            lock.unlock()
+            if triggerIDR { onRequestDesktopIDR?() }
+            return false
+        }
+        if isKey {
+            desktopNeedKey[streamIndex] = false
+            desktopIdrRequested = false
+        }
+        desktopInFlight[streamIndex] = true
+        lock.unlock()
+        return true
+    }
+
+    private func endDesktopSend(streamIndex: UInt8) {
+        var askIDR = false
+        lock.lock()
+        desktopInFlight[streamIndex] = false
+        if _connected && _sourceMode == "desktop" && desktopNeedKey[streamIndex] == true && !desktopIdrRequested {
+            desktopIdrRequested = true
+            askIDR = true
+        }
+        lock.unlock()
+        if askIDR { onRequestDesktopIDR?() }
+    }
+
+    func sendVideo(_ annexB: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+        guard beginVideoSend(isKey: isKey) else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.endVideoSend() }
+            let totalLen = UInt32(8 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x01),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 12, payload: annexB)
+            }
+        }
+    }
+
+    func sendVideoDual(eye0: Data, eye1: Data, poseId: UInt32, isKey: Bool, elapsedTenths: UInt16) {
+        guard !eye0.isEmpty, !eye1.isEmpty, beginVideoSend(isKey: isKey) else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.endVideoSend() }
+            let totalLen = UInt32(12 + eye0.count + eye1.count)
+            let eye0Len = UInt32(eye0.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x04),
+                UInt8((poseId >> 24) & 0xFF), UInt8((poseId >> 16) & 0xFF),
+                UInt8((poseId >> 8) & 0xFF), UInt8(poseId & 0xFF),
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF),
+                UInt8((eye0Len >> 24) & 0xFF), UInt8((eye0Len >> 16) & 0xFF),
+                UInt8((eye0Len >> 8) & 0xFF), UInt8(eye0Len & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader2(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 16, payload1: eye0, payload2: eye1)
+            }
+        }
+    }
+
+    func sendDesktopVideo(_ annexB: Data, streamIndex: UInt8, isKey: Bool, elapsedTenths: UInt16, width: UInt16, height: UInt16) {
+        guard !annexB.isEmpty, beginDesktopSend(streamIndex: streamIndex, isKey: isKey) else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            defer { self.endDesktopSend(streamIndex: streamIndex) }
+            let totalLen = UInt32(9 + annexB.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x05),
+                streamIndex,
+                UInt8(isKey ? 1 : 0),
+                UInt8((elapsedTenths >> 8) & 0xFF), UInt8(elapsedTenths & 0xFF),
+                UInt8((width >> 8) & 0xFF), UInt8(width & 0xFF),
+                UInt8((height >> 8) & 0xFF), UInt8(height & 0xFF)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 13, payload: annexB)
+            }
+        }
+    }
+
+    func sendAudio(_ audioPayload: Data) {
+        guard isConnected, audioPayload.count > 8, audioPayload.first == 2 else { return }
+        let body = audioPayload[audioPayload.startIndex + 4 ..< audioPayload.endIndex] // [rateBE: 4][raw stereo i16 PCM]
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            let totalLen = UInt32(1 + body.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x02)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: body)
+            }
+        }
+    }
+
+    func sendControlJSON(_ jsonData: Data) {
+        guard !jsonData.isEmpty else { return }
+        sendQ.async { [weak self] in
+            guard let self else { return }
+            let totalLen = UInt32(1 + jsonData.count)
+            var hdr = (
+                UInt8((totalLen >> 24) & 0xFF), UInt8((totalLen >> 16) & 0xFF),
+                UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+                UInt8(0x03)
+            )
+            withUnsafeBytes(of: &hdr) { raw in
+                _ = self.writevHeader(raw.baseAddress!.assumingMemoryBound(to: UInt8.self), headerCount: 5, payload: jsonData)
+            }
+        }
+    }
+
+    func sendControlObject(_ obj: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        sendControlJSON(data)
+    }
+
+    func sendSetSource(_ mode: String) {
+        sendControlObject(["type": "set_source", "mode": mode == "vr" ? "vr" : "desktop"])
+    }
+
+    func sendDesktopConfig(monitors: [[String: Any]], canSwitch: Bool, canAdd: Bool, canRemove: Bool, fps: Int, hevc: Bool) {
+        sendControlObject([
+            "type": "desktop_config",
+            "monitors": monitors,
+            "canSwitch": canSwitch,
+            "canAdd": canAdd,
+            "canRemove": canRemove,
+            "fps": fps,
+            "codec": hevc ? "hevc" : "h264"
+        ])
+    }
+
+    func sendGamesList(_ games: [[String: Any]]) {
+        sendControlObject(["type": "games", "list": games])
+    }
+
+    func sendReconfigure(eyeW: Int, eyeH: Int, hevc: Bool) {
+        let json = "{\"type\":\"reconfigure\",\"eyeW\":\(eyeW),\"eyeH\":\(eyeH),\"codec\":\"\(hevc ? "hevc" : "h264")\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
+    func sendHaptic(_ jsonBytes: Data) {
+        guard isConnected else { return }
+        sendControlJSON(jsonBytes)
+    }
+
+    func setSpacewarpMode(_ mode: String) {
+        lock.lock()
+        spacewarpMode = mode
+        lock.unlock()
+        let json = "{\"type\":\"ssw\",\"mode\":\"\(mode)\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
+    func resendSpacewarpMode() {
+        lock.lock()
+        let mode = spacewarpMode
+        lock.unlock()
+        let json = "{\"type\":\"ssw\",\"mode\":\"\(mode)\"}"
+        sendControlJSON(Data(json.utf8))
+    }
+
+    func pollCommandFile() {
+        cmdDeliverer.poll {
+            self.lock.lock(); defer { self.lock.unlock() }
+            return self.clientFD
+        }
+    }
+}
+
+// MARK: - Virtual Desktop Desktop Encoder, Multi-Monitor Streamer & Input Injector
+final class VDDesktopEncoder {
+    private let scaler = VTScaler()
+    private let lock = NSLock()
+    private var session: VTCompressionSession?
+    private var w = 0
+    private var h = 0
+    private var sessionHevc = false
+    private var preferHevc: Bool
+    private var targetFps: Int
+    private var bitrateBps: Int
+    private var maxWidth: Int
+    private var forceKey = true
+    private var latestPB: CVPixelBuffer?
+    private let send: (_ annexB: Data, _ isKey: Bool, _ elapsedTenths: UInt16, _ w: Int, _ h: Int) -> Void
+
+    init(hevc: Bool, fps: Int = 60, bitrateBps: Int = 35_000_000, maxWidth: Int = 2560,
+         send: @escaping (_ annexB: Data, _ isKey: Bool, _ elapsedTenths: UInt16, _ w: Int, _ h: Int) -> Void) {
+        self.preferHevc = hevc
+        self.targetFps = max(10, min(60, fps))
+        self.bitrateBps = max(8_000_000, min(100_000_000, bitrateBps))
+        self.maxWidth = max(640, maxWidth)
+        self.send = send
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    var currentSize: (Int, Int) { lock.lock(); defer { lock.unlock() }; return (w, h) }
+
+    func update(hevc: Bool, fps: Int, bitrateBps: Int) {
+        let clampedFps = max(10, min(60, fps))
+        let clampedBr = max(8_000_000, min(100_000_000, bitrateBps))
+        var needReset = false
+        var applyBr: Int?
+        var applyFps: Int?
+        lock.lock()
+        if preferHevc != hevc {
+            preferHevc = hevc
+            needReset = true
+        }
+        if targetFps != clampedFps {
+            targetFps = clampedFps
+            applyFps = clampedFps
+        }
+        if self.bitrateBps != clampedBr {
+            self.bitrateBps = clampedBr
+            applyBr = clampedBr
+        }
+        let s = session
+        if needReset {
+            session = nil
+            forceKey = true
+        }
+        lock.unlock()
+        if needReset, let s { VTCompressionSessionInvalidate(s); return }
+        if let s {
+            if let br = applyBr { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: br)) }
+            if let fp = applyFps { VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fp)) }
+        }
+    }
+
+    func requestKey() {
+        lock.lock()
+        forceKey = true
+        let cached = latestPB
+        lock.unlock()
+        if let cached {
+            encode(cached)
+        }
+    }
+
+    func invalidate() {
+        lock.lock()
+        let s = session
+        session = nil
+        latestPB = nil
+        w = 0
+        h = 0
+        lock.unlock()
+        if let s { VTCompressionSessionInvalidate(s) }
+    }
+
+    private func makeSessionLocked(width: Int, height: Int, hevc: Bool) -> VTCompressionSession? {
+        var s: VTCompressionSession?
+        let spec = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
+        let codec: CMVideoCodecType = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        guard VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
+                                         codecType: codec, encoderSpecification: spec,
+                                         imageBufferAttributes: nil, compressedDataAllocator: nil,
+                                         outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr,
+              let s else { return nil }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        configureRec709(s)
+        if hevc {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) != noErr {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateBps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: targetFps))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: targetFps * 2))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxAllowedFrameQP, value: NSNumber(value: 20))
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        return s
+    }
+
+    func encode(_ rawPb: CVPixelBuffer) {
+        let srcW = CVPixelBufferGetWidth(rawPb), srcH = CVPixelBufferGetHeight(rawPb)
+        guard srcW > 0, srcH > 0 else { return }
+        var pb = rawPb
+        var pw = srcW, ph = srcH
+        if max(srcW, srcH) > maxWidth || srcW < 128 || srcH < 128 || (srcW & 1) != 0 || (srcH & 1) != 0 {
+            let k = max(srcW, srcH) > maxWidth ? Double(maxWidth) / Double(max(srcW, srcH)) : 1.0
+            let tw = max(128, Int(Double(srcW) * k) & ~1)
+            let th = max(128, Int(Double(srcH) * k) & ~1)
+            if let scaled = scaler.scale(rawPb, to: tw, height: th) {
+                pb = scaled; pw = tw; ph = th
+            }
+        }
+        tagRec709(pb)
+
+        lock.lock()
+        latestPB = rawPb
+        if session == nil || pw != w || ph != h || sessionHevc != preferHevc {
+            let old = session
+            session = makeSessionLocked(width: pw, height: ph, hevc: preferHevc)
+            if session == nil && preferHevc {
+                session = makeSessionLocked(width: pw, height: ph, hevc: false)
+                sessionHevc = false
+            } else {
+                sessionHevc = preferHevc
+            }
+            w = pw
+            h = ph
+            forceKey = true
+            lock.unlock()
+            if let old { VTCompressionSessionInvalidate(old) }
+            lock.lock()
+        }
+        guard let s = session else { lock.unlock(); return }
+        let key = forceKey
+        forceKey = false
+        lock.unlock()
+
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
+        let outW = pw, outH = ph, sendFn = self.send
+        VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                        duration: .invalid, frameProperties: props, infoFlagsOut: nil) { st, _, sb in
+            guard st == noErr, let sb, let r = Encoder.toAnnexB(sb) else { return }
+            let encNs = DispatchTime.now().uptimeNanoseconds &- startNs
+            let tenths = UInt16(min(65535, encNs / 100_000))
+            sendFn(r.0, r.1, tenths, outW, outH)
+        }
+    }
+}
+
+@available(macOS 13.0, *)
+final class VDDesktopStreamer {
+    private struct Slot {
+        let displayID: CGDirectDisplayID
+        let capture: DesktopCapture
+        let encoder: VDDesktopEncoder
+    }
+
+    private unowned let vd: VDLink
+    private let q = DispatchQueue(label: "vd.desktop.mgr")
+    private var running = false
+    private var activePrimaryID: CGDirectDisplayID = CGMainDisplayID()
+    private var virtualMonitors: [VirtualMonitor] = []
+    private var slots: [Slot] = []
+    private var keepaliveTimer: DispatchSourceTimer?
+    private var permissionNotified = false
+    private var targetFps = 60
+    private var targetBitrateBps = 35_000_000
+    private var targetHevc = CODEC_HEVC
+    private var sentFrameCount = 0
+    private var lastReportedSizes: [Int: (Int, Int)] = [:]
+
+    init(vd: VDLink) {
+        self.vd = vd
+    }
+
+    func updatePrefs(fps: Int, bitrateMbps: Int, hevc: Bool) {
+        q.async {
+            self.targetFps = max(10, min(60, fps))
+            self.targetBitrateBps = max(8, min(100, bitrateMbps)) * 1_000_000
+            self.targetHevc = hevc
+            for sl in self.slots {
+                sl.capture.setFps(self.targetFps)
+                sl.encoder.update(hevc: hevc, fps: self.targetFps, bitrateBps: self.targetBitrateBps)
+            }
+            if self.running {
+                self.pushConfigLocked()
+            }
+        }
+    }
+
+    func start(hevc: Bool) {
+        q.async {
+            self.targetHevc = hevc
+            if self.running {
+                self.slots.forEach { $0.encoder.requestKey() }
+                return
+            }
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+                if !self.permissionNotified {
+                    self.permissionNotified = true
+                    print("[vd-desktop] Screen Recording permission is required to stream macOS desktop.")
+                    toHost(["qvb": "vd", "event": "permission", "permission": "screen_recording"])
+                }
+            }
+            self.running = true
+            self.sentFrameCount = 0
+            self.rebuildSlotsLocked()
+            self.startKeepaliveLocked()
+        }
+    }
+
+    func stop() {
+        q.async {
+            self.running = false
+            self.keepaliveTimer?.cancel()
+            self.keepaliveTimer = nil
+            for sl in self.slots {
+                sl.capture.stop()
+                sl.encoder.invalidate()
+            }
+            self.slots.removeAll()
+        }
+    }
+
+    func destroyAllVirtualMonitors() {
+        q.async {
+            let vms = self.virtualMonitors
+            self.virtualMonitors.removeAll()
+            DispatchQueue.main.async {
+                for vm in vms { vm.destroy() }
+            }
+        }
+    }
+
+    func requestIDR() {
+        q.async {
+            self.slots.forEach { $0.encoder.requestKey() }
+        }
+    }
+
+    func switchMonitor() {
+        q.async {
+            let ids = Self.allActiveDisplayIDs()
+            guard ids.count > 1 else { return }
+            let idx = ids.firstIndex(of: self.activePrimaryID) ?? -1
+            self.activePrimaryID = ids[(idx + 1) % ids.count]
+            print("[vd-desktop] Switching active display -> \(self.activePrimaryID)")
+            if self.running {
+                self.rebuildSlotsLocked()
+            }
+        }
+    }
+
+    func addMonitor() {
+        q.async {
+            guard self.virtualMonitors.count < 3 else { return }
+            let serial = UInt32(0x0101 + self.virtualMonitors.count)
+            let vm = VirtualMonitor()
+            DispatchQueue.main.async {
+                if let err = vm.create(aspect: 16.0 / 9.0, serialNum: serial) {
+                    print("[vd-desktop] AddMonitor failed: \(err)")
+                    return
+                }
+                self.q.async {
+                    self.virtualMonitors.append(vm)
+                    self.q.asyncAfter(deadline: .now() + 0.45) {
+                        if self.running {
+                            self.rebuildSlotsLocked()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func removeMonitor() {
+        q.async {
+            guard let vm = self.virtualMonitors.popLast() else { return }
+            DispatchQueue.main.async { vm.destroy() }
+            self.q.asyncAfter(deadline: .now() + 0.2) {
+                if self.running {
+                    self.rebuildSlotsLocked()
+                }
+            }
+        }
+    }
+
+    private static func allActiveDisplayIDs() -> [CGDirectDisplayID] {
+        var cnt: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &cnt) == .success else { return [CGMainDisplayID()] }
+        let list = Array(ids.prefix(Int(cnt)))
+        return list.isEmpty ? [CGMainDisplayID()] : list
+    }
+
+    private static func displayEncodeSize(_ did: CGDirectDisplayID, maxWidth: Int = 2560) -> (Int, Int) {
+        let b = CGDisplayBounds(did)
+        let mode = CGDisplayCopyDisplayMode(did)
+        let pxW = Double(mode?.pixelWidth ?? max(1, Int(b.width)))
+        let aspectH = b.width > 0 ? pxW * Double(b.height) / Double(b.width) : Double(mode?.pixelHeight ?? 1080)
+        let k = min(1.0, Double(maxWidth) / max(pxW, 1.0))
+        let w = max(128, Int((pxW * k).rounded()) & ~1)
+        let h = max(128, Int((aspectH * k).rounded()) & ~1)
+        return (w, h)
+    }
+
+    private func startKeepaliveLocked() {
+        keepaliveTimer?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: q)
+        var ticks = 0
+        t.schedule(deadline: .now() + 0.5, repeating: .milliseconds(750))
+        t.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            ticks += 1
+            if self.sentFrameCount >= 3 || ticks > 6 {
+                self.keepaliveTimer?.cancel()
+                self.keepaliveTimer = nil
+                return
+            }
+            self.slots.forEach { $0.encoder.requestKey() }
+        }
+        keepaliveTimer = t
+        t.resume()
+    }
+
+    private func pushConfigLocked() {
+        let allIDs = Self.allActiveDisplayIDs()
+        var mons: [[String: Any]] = []
+        for sl in slots.prefix(4) {
+            let b = CGDisplayBounds(sl.displayID)
+            let cur = sl.encoder.currentSize
+            let fallback = Self.displayEncodeSize(sl.displayID)
+            let w = cur.0 > 0 ? cur.0 : fallback.0
+            let h = cur.1 > 0 ? cur.1 : fallback.1
+            mons.append([
+                "w": w, "h": h,
+                "bx": Int(b.minX.rounded()), "by": Int(b.minY.rounded()),
+                "bw": max(1, Int(b.width.rounded())), "bh": max(1, Int(b.height.rounded()))
+            ])
+        }
+        if mons.isEmpty {
+            let did = CGMainDisplayID()
+            let b = CGDisplayBounds(did)
+            let sz = Self.displayEncodeSize(did)
+            mons.append(["w": sz.0, "h": sz.1, "bx": Int(b.minX.rounded()), "by": Int(b.minY.rounded()),
+                         "bw": max(1, Int(b.width.rounded())), "bh": max(1, Int(b.height.rounded()))])
+        }
+        vd.sendDesktopConfig(
+            monitors: mons,
+            canSwitch: allIDs.count > 1,
+            canAdd: virtualMonitors.count < 3,
+            canRemove: !virtualMonitors.isEmpty,
+            fps: targetFps,
+            hevc: targetHevc
+        )
+    }
+
+    private func rebuildSlotsLocked() {
+        for sl in slots {
+            sl.capture.stop()
+            sl.encoder.invalidate()
+        }
+        slots.removeAll()
+        let activeIDs = Self.allActiveDisplayIDs()
+        if !activeIDs.contains(activePrimaryID) {
+            activePrimaryID = CGMainDisplayID()
+        }
+        var targetIDs: [CGDirectDisplayID] = [activePrimaryID]
+        for vm in virtualMonitors where vm.displayID != 0 && !targetIDs.contains(vm.displayID) && targetIDs.count < 4 {
+            targetIDs.append(vm.displayID)
+        }
+        for (idx, did) in targetIDs.enumerated() {
+            let sIdx = UInt8(idx)
+            let enc = VDDesktopEncoder(hevc: targetHevc, fps: targetFps, bitrateBps: targetBitrateBps) { [weak self] data, isKey, tenths, outW, outH in
+                guard let self else { return }
+                self.q.async {
+                    if sIdx == 0 { self.sentFrameCount += 1 }
+                    if self.running, self.lastReportedSizes[idx].map({ $0.0 != outW || $0.1 != outH }) ?? true {
+                        self.lastReportedSizes[idx] = (outW, outH)
+                        self.pushConfigLocked()
+                    }
+                }
+                let ew = UInt16(truncatingIfNeeded: max(128, min(4096, outW)))
+                let eh = UInt16(truncatingIfNeeded: max(128, min(4096, outH)))
+                self.vd.sendDesktopVideo(data, streamIndex: sIdx, isKey: isKey, elapsedTenths: tenths, width: ew, height: eh)
+            }
+            let cap = DesktopCapture()
+            cap.displayID = did
+            cap.setFps(targetFps)
+            cap.onFrame = { pb in enc.encode(pb) }
+            cap.start()
+            slots.append(Slot(displayID: did, capture: cap, encoder: enc))
+        }
+        pushConfigLocked()
+    }
+}
+
+final class VDDesktopInputInjector {
+    private let q = DispatchQueue(label: "vd.input", qos: .userInteractive)
+    private var axChecked = false
+    private var pointerActive = [false, false]
+    private var pointerBtns = [(false, false, false), (false, false, false)]
+    private var mouseBtns = (l: false, m: false, r: false, x1: false, x2: false)
+    private var heldKeys = Set<CGKeyCode>()
+    private var modFlags: CGEventFlags = []
+    private var lastClickAt: UInt64 = 0
+    private var lastClickPos = CGPoint.zero
+    private var clickCount: Int64 = 1
+
+    private static let scanToCG: [UInt16: CGKeyCode] = [
+        0x0001: 0x35, 0x0002: 0x12, 0x0003: 0x13, 0x0004: 0x14, 0x0005: 0x15, 0x0006: 0x17, 0x0007: 0x16, 0x0008: 0x1A,
+        0x0009: 0x1C, 0x000A: 0x19, 0x000B: 0x1D, 0x000C: 0x1B, 0x000D: 0x18, 0x000E: 0x33, 0x000F: 0x30,
+        0x0010: 0x0C, 0x0011: 0x0D, 0x0012: 0x0E, 0x0013: 0x0F, 0x0014: 0x11, 0x0015: 0x10, 0x0016: 0x20, 0x0017: 0x22,
+        0x0018: 0x1F, 0x0019: 0x23, 0x001A: 0x21, 0x001B: 0x1E, 0x001C: 0x24, 0x001D: 0x3B,
+        0x001E: 0x00, 0x001F: 0x01, 0x0020: 0x02, 0x0021: 0x03, 0x0022: 0x05, 0x0023: 0x04, 0x0024: 0x26, 0x0025: 0x28,
+        0x0026: 0x25, 0x0027: 0x29, 0x0028: 0x27, 0x0029: 0x32, 0x002A: 0x38, 0x002B: 0x2A,
+        0x002C: 0x06, 0x002D: 0x07, 0x002E: 0x08, 0x002F: 0x09, 0x0030: 0x0B, 0x0031: 0x2D, 0x0032: 0x2E, 0x0033: 0x2B,
+        0x0034: 0x2F, 0x0035: 0x2C, 0x0036: 0x3C, 0x0037: 0x43, 0x0038: 0x3A, 0x0039: 0x31, 0x003A: 0x39,
+        0x003B: 0x7A, 0x003C: 0x78, 0x003D: 0x63, 0x003E: 0x76, 0x003F: 0x60, 0x0040: 0x61, 0x0041: 0x62, 0x0042: 0x64,
+        0x0043: 0x65, 0x0044: 0x6D, 0x0045: 0x47, 0x0047: 0x59, 0x0048: 0x5B, 0x0049: 0x5C, 0x004A: 0x4E, 0x004B: 0x56,
+        0x004C: 0x57, 0x004D: 0x58, 0x004E: 0x45, 0x004F: 0x53, 0x0050: 0x54, 0x0051: 0x55, 0x0052: 0x52, 0x0053: 0x41,
+        0x0057: 0x67, 0x0058: 0x6F,
+        0xE01C: 0x4C, 0xE01D: 0x3E, 0xE035: 0x4B, 0xE038: 0x3D,
+        0xE047: 0x73, 0xE048: 0x7E, 0xE049: 0x74, 0xE04B: 0x7B, 0xE04D: 0x7C,
+        0xE04F: 0x77, 0xE050: 0x7D, 0xE051: 0x79, 0xE053: 0x75,
+        0xE05B: 0x37, 0xE05C: 0x36
+    ]
+
+    private static func modFlag(for code: CGKeyCode) -> CGEventFlags? {
+        switch code {
+        case 0x38, 0x3C: return .maskShift
+        case 0x3B, 0x3E: return .maskControl
+        case 0x3A, 0x3D: return .maskAlternate
+        case 0x37, 0x36: return .maskCommand
+        default: return nil
+        }
+    }
+
+    private func ensureAX() {
+        guard !axChecked else { return }
+        axChecked = true
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if !AXIsProcessTrustedWithOptions(opts) {
+            print("[vd-desktop] Accessibility permission required for remote pointer/keyboard input.")
+            toHost(["qvb": "vd", "event": "permission", "permission": "accessibility"])
+        }
+    }
+
+    private static func desktopUnionRect() -> CGRect {
+        var cnt: UInt32 = 0
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        guard CGGetActiveDisplayList(16, &ids, &cnt) == .success, cnt > 0 else { return CGDisplayBounds(CGMainDisplayID()) }
+        var u = CGDisplayBounds(ids[0])
+        for d in ids[1..<Int(cnt)] { u = u.union(CGDisplayBounds(d)) }
+        return u
+    }
+
+    func releaseAll() {
+        q.async {
+            for code in self.heldKeys {
+                CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+            }
+            self.heldKeys.removeAll()
+            self.modFlags = []
+            let loc = CGEvent(source: nil)?.location ?? CGPoint(x: 100, y: 100)
+            if self.pointerBtns[0].0 || self.pointerBtns[1].0 || self.mouseBtns.l {
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: loc, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            if self.pointerBtns[0].1 || self.pointerBtns[1].1 || self.mouseBtns.r {
+                CGEvent(mouseEventSource: nil, mouseType: .rightMouseUp, mouseCursorPosition: loc, mouseButton: .right)?.post(tap: .cghidEventTap)
+            }
+            if self.pointerBtns[0].2 || self.pointerBtns[1].2 || self.mouseBtns.m {
+                CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: loc, mouseButton: .center)?.post(tap: .cghidEventTap)
+            }
+            self.pointerActive = [false, false]
+            self.pointerBtns = [(false, false, false), (false, false, false)]
+            self.mouseBtns = (false, false, false, false, false)
+        }
+    }
+
+    func handle(_ jsonData: Data) {
+        q.async {
+            guard let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else { return }
+            self.ensureAX()
+            let union = Self.desktopUnionRect()
+            for (idx, key) in [(0, "p0"), (1, "p1")] {
+                if let arr = obj[key] as? [NSNumber], arr.count >= 7 {
+                    self.applyPointer(idx: idx, arr: arr, union: union)
+                }
+            }
+            if let arr = obj["m"] as? [NSNumber], arr.count >= 10 {
+                self.applyMouse(arr: arr, union: union)
+            }
+            if let karr = obj["k"] as? [[NSNumber]] {
+                self.applyKeys(karr)
+            }
+        }
+    }
+
+    private func clampPoint(_ p: CGPoint, to r: CGRect) -> CGPoint {
+        CGPoint(x: max(r.minX, min(r.maxX - 1, p.x)), y: max(r.minY, min(r.maxY - 1, p.y)))
+    }
+
+    private func postMouseEvent(_ type: CGEventType, pos: CGPoint, button: CGMouseButton, clickState: Int64 = 1, buttonNumber: Int64? = nil) {
+        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: pos, mouseButton: button) else { return }
+        if type == .leftMouseDown || type == .leftMouseUp || type == .rightMouseDown || type == .rightMouseUp || type == .otherMouseDown || type == .otherMouseUp {
+            ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        if let bn = buttonNumber {
+            ev.setIntegerValueField(.mouseEventButtonNumber, value: bn)
+        }
+        ev.flags = modFlags
+        ev.post(tap: .cghidEventTap)
+    }
+
+    private func applyPointer(idx: Int, arr: [NSNumber], union: CGRect) {
+        let active = arr[0].intValue != 0
+        let left = arr[2].intValue != 0
+        let right = arr[3].intValue != 0
+        let mid = arr[4].intValue != 0
+        let pt = clampPoint(CGPoint(x: arr[5].doubleValue, y: arr[6].doubleValue), to: union)
+        let prev = pointerBtns[idx]
+        if active {
+            if !left && !right && !mid {
+                postMouseEvent(.mouseMoved, pos: pt, button: .left)
+            } else if prev.0 && left {
+                postMouseEvent(.leftMouseDragged, pos: pt, button: .left)
+            } else if prev.1 && right {
+                postMouseEvent(.rightMouseDragged, pos: pt, button: .right)
+            } else if prev.2 && mid {
+                postMouseEvent(.otherMouseDragged, pos: pt, button: .center, buttonNumber: 2)
+            }
+        }
+        if left != prev.0 {
+            if left {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now &- lastClickAt < 450_000_000 && hypot(pt.x - lastClickPos.x, pt.y - lastClickPos.y) <= 6 {
+                    clickCount = min(clickCount + 1, 3)
+                } else {
+                    clickCount = 1
+                }
+                lastClickAt = now; lastClickPos = pt
+                postMouseEvent(.leftMouseDown, pos: pt, button: .left, clickState: clickCount)
+            } else {
+                postMouseEvent(.leftMouseUp, pos: pt, button: .left, clickState: clickCount)
+            }
+        }
+        if right != prev.1 {
+            postMouseEvent(right ? .rightMouseDown : .rightMouseUp, pos: pt, button: .right)
+        }
+        if mid != prev.2 {
+            postMouseEvent(mid ? .otherMouseDown : .otherMouseUp, pos: pt, button: .center, buttonNumber: 2)
+        }
+        pointerActive[idx] = active
+        pointerBtns[idx] = (left, right, mid)
+    }
+
+    private func applyMouse(arr: [NSNumber], union: CGRect) {
+        let active = arr[0].intValue != 0
+        let l = arr[1].intValue != 0, m = arr[2].intValue != 0, r = arr[3].intValue != 0
+        let x1 = arr[4].intValue != 0, x2 = arr[5].intValue != 0
+        let dx = arr[6].doubleValue, dy = arr[7].doubleValue
+        let sx = arr[8].intValue, sy = arr[9].intValue
+
+        var pos = CGEvent(source: nil)?.location ?? CGPoint(x: union.midX, y: union.midY)
+        if active && (dx != 0 || dy != 0) {
+            pos = clampPoint(CGPoint(x: pos.x + dx, y: pos.y + dy), to: union)
+            if l { postMouseEvent(.leftMouseDragged, pos: pos, button: .left) }
+            else if r { postMouseEvent(.rightMouseDragged, pos: pos, button: .right) }
+            else if m { postMouseEvent(.otherMouseDragged, pos: pos, button: .center, buttonNumber: 2) }
+            else { postMouseEvent(.mouseMoved, pos: pos, button: .left) }
+        }
+        if l != mouseBtns.l { postMouseEvent(l ? .leftMouseDown : .leftMouseUp, pos: pos, button: .left) }
+        if m != mouseBtns.m { postMouseEvent(m ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 2) }
+        if r != mouseBtns.r { postMouseEvent(r ? .rightMouseDown : .rightMouseUp, pos: pos, button: .right) }
+        if x1 != mouseBtns.x1 { postMouseEvent(x1 ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 3) }
+        if x2 != mouseBtns.x2 { postMouseEvent(x2 ? .otherMouseDown : .otherMouseUp, pos: pos, button: .center, buttonNumber: 4) }
+        mouseBtns = (l, m, r, x1, x2)
+        if active && (sy != 0 || sx != 0) {
+            CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                    wheel1: Int32(sy * 3), wheel2: Int32(sx * 3), wheel3: 0)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func applyKeys(_ entries: [[NSNumber]]) {
+        var nextDown = Set<CGKeyCode>()
+        var pressedTaps = Set<CGKeyCode>()
+        for e in entries where e.count >= 2 {
+            let scan = UInt16(truncatingIfNeeded: e[0].intValue)
+            let state = UInt8(truncatingIfNeeded: e[1].intValue)
+            guard let code = Self.scanToCG[scan] else { continue }
+            if (state & 1) != 0 {
+                nextDown.insert(code)
+            } else if (state & 2) != 0 {
+                pressedTaps.insert(code)
+            }
+        }
+        for code in heldKeys where !nextDown.contains(code) {
+            if let f = Self.modFlag(for: code) { modFlags.remove(f) }
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                ev.flags = modFlags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for code in nextDown where !heldKeys.contains(code) {
+            if let f = Self.modFlag(for: code) { modFlags.insert(f) }
+            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+                ev.flags = modFlags
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        for code in pressedTaps where !nextDown.contains(code) && !heldKeys.contains(code) {
+            if let d = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true) {
+                d.flags = modFlags
+                d.post(tap: .cghidEventTap)
+            }
+            if let u = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+                u.flags = modFlags
+                u.post(tap: .cghidEventTap)
+            }
+        }
+        heldKeys = nextDown
     }
 }
 
 let native = NativeLink(shared: shared)
 let alvr = ALVRLink()
+let vd = VDLink()
+let vdEncoder = VDEyePairEncoder(vd: vd)
+let vdDesktopInput = VDDesktopInputInjector()
+vdInputSink = { vdDesktopInput.handle($0) }
+let vdDesktopStreamer: AnyObject? = {
+    if #available(macOS 13.0, *) { return VDDesktopStreamer(vd: vd) }
+    return nil
+}()
+let vdStateLock = NSLock()
+var vdUserPinnedDesktop = false
+var vdActiveGameAppId: UInt64 = 0
+var vdWasGameRunning = false
+
+func loadVDGamesList(running: Bool, activeAppId: UInt64) -> [[String: Any]] {
+    var out: [[String: Any]] = []
+    let dataPath = (env["QVB_DATA"] ?? "") + "/obelisk-games.json"
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: dataPath)),
+       let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+        for item in arr {
+            guard (item["vr"] as? Bool) ?? true,
+                  let idStr = item["id"] as? String,
+                  idStr.hasPrefix("steam:"),
+                  let appId = UInt64(idStr.dropFirst(6)),
+                  appId > 0 else { continue }
+            let isRun = running && (activeAppId == 0 || activeAppId == appId)
+            out.append(["platform": 1, "appId": appId, "running": isRun])
+        }
+    }
+    if out.isEmpty {
+        out.append(["platform": 1, "appId": 438100, "running": running])
+    }
+    return out
+}
+
+@Sendable func startVDDesktopIfAvailable() {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.start(hevc: vd.negotiatedHevc)
+    }
+}
+
+@Sendable func stopVDDesktopIfAvailable() {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.stop()
+    }
+}
+
+encoder.vdEncoder = vdEncoder
 Link.mirror = {
     native.send($0)
-    if $0.first == 2 { alvr.sendAudio($0) }
+    if $0.first == 2 {
+        alvr.sendAudio($0)
+        vd.sendAudio($0)
+    }
 }
 Link.videoSink = { annexB, poseId, isKey, isLtrRefresh, ltrToken, elapsed in
     if alvr.isConnected { alvr.sendVideo(annexB, poseId: poseId, isKey: isKey) }
+    if vd.isConnected && vd.isVRMode && vdEncoder == nil { vd.sendVideo(annexB, poseId: poseId, isKey: isKey, elapsedTenths: elapsed) }
     let sentQuest = native.isConnected ? native.sendVideoUDP(annexB, poseId: poseId, isKey: isKey, isLtrRefresh: isLtrRefresh, ltrToken: ltrToken, elapsedTenths: elapsed) : false
-    return sentQuest || alvr.isConnected
+    return sentQuest || alvr.isConnected || (vd.isConnected && vd.isVRMode && vdEncoder == nil)
 }
 alvr.onConnect = {
+    AdaptiveRelease.shared.reset()
     encoder.requestRecovery(preferLtr: false)
+}
+alvr.onRequestIDR = {
+    encoder.requestRecovery(preferLtr: false)
+}
+HostFrameGen.shared?.onModeChange = { fgMode in
+    vd.setSpacewarpMode(fgMode == 2 ? "on" : (fgMode == 1 ? "headset" : "off"))
+    if fgMode == 0 || fgMode == 3 { game.halfRate = false }
+}
+vd.onConnect = {
+    let gameRunning = shared.gameActive || game.hasConnectedClients
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdWasGameRunning = gameRunning
+    let activeApp = vdActiveGameAppId
+    vdStateLock.unlock()
+    vd.sendGamesList(loadVDGamesList(running: gameRunning, activeAppId: activeApp))
+    if HostFrameGen.shared?.isEnabled == true {
+        vd.setSpacewarpMode("off")
+    } else {
+        vd.resendSpacewarpMode()
+    }
+    if gameRunning {
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vd.sendSetSource("vr")
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+    } else if vd.isVRMode {
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+    } else {
+        Foveator.vdFoveationActive = false
+        startVDDesktopIfAvailable()
+    }
+    AdaptiveRelease.shared.reset()
+    if native.isConnected || alvr.isConnected || link.isConnected {
+        encoder.requestRecovery(preferLtr: false)
+    }
+}
+vd.onDisconnect = {
+    Foveator.vdFoveationActive = false
+    vdEncoder?.clearTextureCaches()
+    vdDesktopInput.releaseAll()
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.destroyAllVirtualMonitors()
+    }
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+}
+vd.onRequestIDR = {
+    vdEncoder?.requestRecovery()
+    if native.isConnected || alvr.isConnected || link.isConnected {
+        encoder.requestRecovery(preferLtr: false)
+    }
+}
+vd.onRequestDesktopIDR = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.requestIDR()
+    }
+}
+vd.onSourceChange = { mode in
+    if mode == "vr" {
+        vdDesktopInput.releaseAll()
+        stopVDDesktopIfAvailable()
+        Foveator.vdFoveationActive = !native.isConnected
+        vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
+        vdEncoder?.requestRecovery()
+        if game.hasConnectedClients {
+            game.sendLine(Data("{\"resetimg\":1}".utf8))
+            shared.requestKey()
+        }
+    } else {
+        Foveator.vdFoveationActive = false
+        startVDDesktopIfAvailable()
+        if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+            ds.requestIDR()
+        }
+    }
+}
+vd.onDesktopPrefs = { fps, mbps, _ in
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.updatePrefs(fps: fps, bitrateMbps: mbps, hevc: vd.negotiatedHevc)
+    }
+}
+vd.onSwitchMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.switchMonitor()
+    }
+}
+vd.onAddMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.addMonitor()
+    }
+}
+vd.onRemoveMonitor = {
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer {
+        ds.removeMonitor()
+    }
+}
+vd.onShowDesktop = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = true
+    vdStateLock.unlock()
+}
+vd.onLaunchSteamVR = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+}
+vd.onExitSteamVR = {
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+    if shared.gameActive || game.hasConnectedClients {
+        toHost(["qvb": "obelisk_quit"])
+    }
+}
+vd.onLaunchGame = { appId in
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdActiveGameAppId = appId
+    vdStateLock.unlock()
+    toHost(["qvb": "obelisk_launch", "id": "steam:\(appId)"])
+}
+vd.onExitGame = { _ in
+    vdStateLock.lock()
+    vdUserPinnedDesktop = false
+    vdStateLock.unlock()
+    toHost(["qvb": "obelisk_quit"])
+}
+game.onClientChange = { active in
+    vdStateLock.lock()
+    vdWasGameRunning = active
+    let pinned = vdUserPinnedDesktop
+    let activeApp = vdActiveGameAppId
+    if !active { vdUserPinnedDesktop = false; vdActiveGameAppId = 0 }
+    vdStateLock.unlock()
+    if vd.isConnected {
+        vd.sendGamesList(loadVDGamesList(running: active, activeAppId: activeApp))
+        if active && vd.isDesktopMode && !pinned {
+            vd.sendSetSource("vr")
+        } else if !active && vd.isVRMode {
+            vd.sendSetSource("desktop")
+        }
+    }
 }
 native.onUdpAck = { tok, reqRec in
     if tok != 0 { encoder.acknowledgeLtr(tok) }
@@ -10269,6 +15149,7 @@ encoder.onVideoSizeChange = { vw, vh, sgsr in
 }
 BitrateController.shared.onTargetChange = { bps in
     encoder.setLiveBitrate(bps)
+    vdEncoder?.setLiveBitrate(bps / 2)
     print("[abr] Live bitrate target -> \(bps / 1_000_000) Mbps")
 }
 HeadCam.shared.send = { var d = Data([3]); d.append(Data($0.utf8)); native.send(d) }
@@ -10276,6 +15157,7 @@ renderer.lobby?.isNative = { native.isConnected }
 renderer.lobby?.sendNative = { native.send($0) }
 QuestProTongueTracker.shared.startIfAvailable()
 game.sendNative = { native.send($0) }
+game.sendHaptic = { vd.sendHaptic($0) }
 native.onConnect = { renderQueue.async { renderer.lobby?.mode2D = false; renderer.lobby?.uiInHeadset = false; renderer.lobby?.stopWindows() }; renderer.lobby?.requestResend() }
 renderer.lobby?.queue = renderQueue
 VRRecorder.shared.isGameActive = { shared.gameActive }
@@ -10283,8 +15165,9 @@ VRRecorder.shared.onRequestResend = { renderQueue.async { renderer.lobby?.reques
 OverlayConfig.shared.onRequestResend = { renderQueue.async { renderer.lobby?.requestResend() } }
 if #available(macOS 14.2, *), let a = audioTap as? AudioTap {
     a.gameActive = { shared.gameActive }
-    a.questConnected = { native.isConnected || alvr.isConnected }
+    a.questConnected = { native.isConnected || alvr.isConnected || vd.isConnected }
     a.deskActive = { native.isConnected && (renderer.lobby?.mode2D == true || renderer.lobby?.uiInHeadset == true) }
+    a.vdDesktopAudio = { vd.isConnected && vd.isDesktopMode && !native.isConnected }
 }
 native.onDisconnect = { renderQueue.async { renderer.lobby?.stopWindows(); renderer.lobby?.stopMonitor() } }
 native.onDeskDrop = { p in
@@ -10298,26 +15181,77 @@ native.onDeskDrop = { p in
 NeptuneShare.start()
 native.start(handler: { handleQuestMessage($0) })
 alvr.start(handler: { handleQuestMessage($0) })
+vd.start(handler: { handleQuestMessage($0) })
 
 // Micrófono del visor: el Quest graba solo mientras hay un juego abierto (y se le vuelve a avisar si se reconecta)
 let micQueue = DispatchQueue(label: "mic.estado")
 var micSent: Bool? = nil
-native.onConnect = { [prev = native.onConnect] in prev?(); micQueue.async { micSent = nil } }
-atexit { alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput() }
-signal(SIGTERM) { _ in alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput(); _exit(0) }
-signal(SIGINT) { _ in alvr.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput(); _exit(0) }
+native.onConnect = { [prev = native.onConnect] in AdaptiveRelease.shared.reset(); prev?(); micQueue.async { micSent = nil } }
+atexit {
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer { ds.destroyAllVirtualMonitors() }
+    vdDesktopInput.releaseAll()
+    alvr.stop(); vd.stop(); VRRecorder.shared.stopSync(); MicOut.shared.restoreDefaultInput()
+}
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let shutdownQueue = DispatchQueue(label: "vr.shutdown", qos: .userInitiated)
+var shuttingDown = false
+let handleShutdownSignal: @Sendable () -> Void = {
+    guard !shuttingDown else { return }
+    shuttingDown = true
+    MicOut.shared.restoreDefaultInput()
+    stopVDDesktopIfAvailable()
+    if #available(macOS 13.0, *), let ds = vdDesktopStreamer as? VDDesktopStreamer { ds.destroyAllVirtualMonitors() }
+    vdDesktopInput.releaseAll()
+    alvr.stop()
+    vd.stop()
+    VRRecorder.shared.stopSync()
+    _exit(0)
+}
+let termSignalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: shutdownQueue)
+let intSignalSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: shutdownQueue)
+termSignalSource.setEventHandler(handler: handleShutdownSignal)
+intSignalSource.setEventHandler(handler: handleShutdownSignal)
+termSignalSource.resume()
+intSignalSource.resume()
 let micTimer = DispatchSource.makeTimerSource(queue: micQueue)
 micTimer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
 micTimer.setEventHandler {
     VRRecorder.shared.pollConfigFile()
     VRRecorder.shared.onGameActive(shared.gameActive)
     VRRecorder.shared.tick()
+    _ = HostFrameGen.shared?.pollConfig()
+    if HostFrameGen.shared?.isEnabled == true && game.halfRate {
+        game.halfRate = false
+    }
     alvr.pollCommandFile()
+    vd.pollCommandFile()
+    Foveator.vdFoveationActive = vd.isConnected && vd.isVRMode && !native.isConnected
+    let gameNow = shared.gameActive || game.hasConnectedClients
+    vdStateLock.lock()
+    let prevGame = vdWasGameRunning
+    if gameNow != prevGame {
+        vdWasGameRunning = gameNow
+        if !gameNow { vdUserPinnedDesktop = false; vdActiveGameAppId = 0 }
+    }
+    let pinnedNow = vdUserPinnedDesktop
+    let activeAppNow = vdActiveGameAppId
+    vdStateLock.unlock()
+    if gameNow != prevGame && vd.isConnected {
+        vd.sendGamesList(loadVDGamesList(running: gameNow, activeAppId: activeAppNow))
+        if gameNow && vd.isDesktopMode && !pinnedNow {
+            vd.sendSetSource("vr")
+        } else if !gameNow && vd.isVRMode {
+            vd.sendSetSource("desktop")
+        }
+    }
     let in2D = renderer.lobby?.mode2D == true
-    let anyHeadset = native.isConnected || alvr.isConnected
+    let anyHeadset = native.isConnected || alvr.isConnected || vd.isConnected
     let wantGameMic = MicOut.isEnabled && anyHeadset && shared.gameActive && !in2D
     let wantAnyMic = (MicOut.isEnabled || VRRecorder.shared.wantsMicAudio) && anyHeadset && shared.gameActive && !in2D
     MicOut.shared.setSessionActive(wantGameMic)
+    if wantGameMic { MicOut.shared.heartbeat() }
     if micSent != wantAnyMic, native.isConnected {
         var d = Data([3]); d.append(Data("{\"type\":\"mic\",\"on\":\(wantAnyMic)}".utf8)); native.send(d)
         micSent = wantAnyMic
@@ -10335,13 +15269,11 @@ let steamVRIdleTimer = DispatchSource.makeTimerSource(queue: DispatchQueue(label
 steamVRIdleTimer.schedule(deadline: .now() + 15, repeating: 15)
 steamVRIdleTimer.setEventHandler {
     let data = env["QVB_DATA"] ?? ""
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep"); p.arguments = ["-f", "vrserver\\.exe"]
-    p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-    var open = false
-    if (try? p.run()) != nil { p.waitUntilExit(); open = p.terminationStatus == 0 }
-    let solo = open && !data.isEmpty && !FileManager.default.fileExists(atPath: data + "/prefijo/drive_c/questvrbridge/.vigia_steamvr")
-    if !solo || native.isConnected { steamVRIdleSince = nil; return }
+    if native.isConnected || alvr.isConnected || vd.isConnected || data.isEmpty { steamVRIdleSince = nil; return }
+    let hasWatchdog = FileManager.default.fileExists(atPath: data + "/prefijo/drive_c/questvrbridge/.vigia_steamvr")
+    if hasWatchdog { steamVRIdleSince = nil; return }
+    let open = processRunningMatching("vrserver.exe", caseInsensitive: true)
+    if !open { steamVRIdleSince = nil; return }
     if steamVRIdleSince == nil {
         steamVRIdleSince = Date()
         print("[steamvr] SteamVR abierto sin el Quest: se cierra en \(Int(steamVRIdleLimit / 60)) minutos si no se conecta")
@@ -10361,7 +15293,8 @@ let t0 = DispatchTime.now().uptimeNanoseconds
 let timer = DispatchSource.makeTimerSource(flags: .strict, queue: renderQueue)
 timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / FPS), leeway: .microseconds(500))
 timer.setEventHandler {
-    guard link.isConnected || native.isConnected || alvr.isConnected else { return }
+    guard link.isConnected || native.isConnected || alvr.isConnected || vd.isConnected else { return }
+    if vd.isConnected && vd.isDesktopMode && !native.isConnected && !alvr.isConnected && !link.isConnected { return }
     // Ventana 2D del Quest: no hay visor que dibujar, solo la lista y el escritorio
     if native.isConnected, let l = renderer.lobby, l.mode2D || l.uiInHeadset {
         l.tick2D(gameActive: shared.gameActive)

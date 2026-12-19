@@ -209,7 +209,7 @@ pub fn launch_custom(
             // required guest variables (HOME, WINEPREFIX, WINEDLLOVERRIDES, VTEST_SOCKET_NAME)
             // are passed to launch.sh.
             let engine_prefix = linux_engine_prefix(&config.prefix, config.engine);
-            let wine_config = wine::Config {
+            let mut wine_config = wine::Config {
                 runtime: linux_runtime,
                 prefix: engine_prefix,
                 log: log_path.clone(),
@@ -244,8 +244,15 @@ pub fn launch_custom(
                     locale: None,
                     vr_mode: VrMode::Off,
                     vr_headless: false,
+                    display_rate: launch_settings::display_rate(),
+                    host_metal_hud: None,
+                    host_metal_hud_log: None,
+                    host_smart_pacing: None,
+                    vr_dxmt_msaa_discard: false,
+                    host_dxmt_msaa_discard: None,
                 },
             };
+            wine_config.settings.capture_host_overrides();
 
             let launch_target = LaunchTarget {
                 executable: config.executable.to_string_lossy().into_owned(),
@@ -268,8 +275,17 @@ pub fn launch_custom(
             .map_err(map_launch_error)?;
 
             let mut host_env = crate::native::environment(&locations.home);
-            if config.performance_hud {
-                host_env.insert(crate::metal_hud::ENABLED.to_owned(), "1".to_owned());
+            for key in crate::metal_hud::ALL_KEYS {
+                host_env.remove(key);
+            }
+            let hud_mode = crate::metal_hud::resolve_mode_with_host(
+                wine_config.settings.performance_hud,
+                Some(&wine_config.settings.variables),
+                wine_config.settings.host_metal_hud.as_deref(),
+                wine_config.settings.host_metal_hud_log.as_deref(),
+            );
+            for (name, value) in crate::metal_hud::environment_for(hud_mode) {
+                host_env.insert(name.to_owned(), value.to_owned());
             }
 
             let target = wine::target::<PlainCustom>(
@@ -340,6 +356,41 @@ pub fn launch_custom(
         if config.metalfx_framegen {
             arguments.extend(["--metalfx-framegen".to_owned(), "on".to_owned()]);
         }
+        let env_map: BTreeMap<String, String> = config
+            .environment
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let hud_mode = crate::metal_hud::resolve_mode(config.performance_hud, Some(&env_map));
+        match hud_mode {
+            crate::metal_hud::Mode::Visible => {
+                arguments.extend(["--metal-hud".to_owned(), "on".to_owned()]);
+            }
+            crate::metal_hud::Mode::LogOnly => {
+                arguments.extend(["--metal-hud".to_owned(), "log".to_owned()]);
+            }
+            crate::metal_hud::Mode::Off => {}
+        }
+
+        let pacing_env = std::env::var(crate::wine::linux_engine::SMART_PACING_ENV).ok();
+        let smart_cap = crate::wine::linux_engine::effective_frame_cap_for(
+            false,
+            None,
+            config.metalfx_framegen,
+            config.metalfx_spatial,
+            env_map
+                .get(crate::wine::linux_engine::SMART_PACING_ENV)
+                .map(String::as_str),
+            launch_settings::display_rate(),
+            pacing_env.as_deref(),
+        );
+        if let Some(cap) = smart_cap {
+            arguments.push("--frame-rate".to_owned());
+            arguments.push(cap.to_string());
+        } else {
+            arguments.push("--frame-rate".to_owned());
+            arguments.push("0".to_owned());
+        }
 
         for (k, v) in [
             ("HOME", "/home/user"),
@@ -351,6 +402,13 @@ pub fn launch_custom(
         ] {
             arguments.push("--env".to_owned());
             arguments.push(format!("{k}={v}"));
+        }
+        if smart_cap.is_some() {
+            arguments.push("--env".to_owned());
+            arguments.push("NPT_WSD_PACING=latch".to_owned());
+        } else {
+            arguments.push("--env".to_owned());
+            arguments.push("NPT_WSD_PACING=off".to_owned());
         }
 
         for (k, v) in &config.environment {
@@ -369,8 +427,8 @@ pub fn launch_custom(
         command.current_dir(&install_dir);
         command.env_clear();
         command.envs(crate::native::environment(&locations.home));
-        if config.performance_hud {
-            command.env(crate::metal_hud::ENABLED, "1");
+        for (name, value) in crate::metal_hud::environment_for(hud_mode) {
+            command.env(name, value);
         }
         command.env(
             crate::wine::linux_engine::APP_NAME,
@@ -494,8 +552,14 @@ pub fn launch_custom(
         command.env("GST_REGISTRY_FORK", "no");
     }
 
-    if config.performance_hud {
-        command.env("MTL_HUD_ENABLED", "1");
+    let env_map: BTreeMap<String, String> = config
+        .environment
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let hud_mode = crate::metal_hud::resolve_mode(config.performance_hud, Some(&env_map));
+    for (name, value) in crate::metal_hud::environment_for(hud_mode) {
+        command.env(name, value);
     }
 
     // Graphics backend configuration

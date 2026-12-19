@@ -1171,26 +1171,42 @@ fn vrchat_gets_first_time_desktop_defaults_and_keeps_overrides() {
     let install = Path::new("/games/VRChat");
     let vrchat = Game::Steam { app_id: 438100 };
 
-    // First time (no saved LaunchSettings file yet): desktop performance defaults apply.
+    // First time (no saved LaunchSettings file yet): desktop performance defaults apply,
+    // including display-matched frame pacing to prevent uncapped GPU contention.
     let first = of(library, vrchat, install, None, None);
     assert_eq!(first.settings.render_percent, 50);
     assert!(first.settings.metalfx_spatial);
-    assert!(first.settings.metalfx_framegen);
+    assert!(!first.settings.metalfx_framegen);
     assert!(first.settings.low_latency);
+    assert_eq!(first.choices.frame_cap, Some(DISPLAY_FRAME_CAP));
+    assert_eq!(first.settings.frame_cap, None);
     assert_eq!(first.settings.vr_mode, crate::vr::VrMode::Off);
 
-    // Turning all four off explicitly persists across subsequent loads.
+    let at_60 = of(library, vrchat, install, None, Some(60));
+    assert_eq!(at_60.settings.frame_cap, Some(60));
+    assert!(!at_60.settings.metalfx_framegen);
+    let at_120 = of(library, vrchat, install, None, Some(120));
+    assert_eq!(at_120.settings.frame_cap, Some(120));
+    assert!(!at_120.settings.metalfx_framegen);
+    assert!(!default_metalfx_framegen(Some(60), false));
+    assert!(default_metalfx_framegen(Some(120), false));
+    assert!(!default_metalfx_framegen(Some(120), true));
+    assert!(!default_metalfx_framegen(None, false));
+
+    // Turning defaults off explicitly persists across subsequent loads.
     let turned_off = choose(library, vrchat, install, None, None, Choices::default()).unwrap();
     assert_eq!(turned_off.settings.render_percent, 100);
     assert!(!turned_off.settings.metalfx_spatial);
     assert!(!turned_off.settings.metalfx_framegen);
     assert!(!turned_off.settings.low_latency);
+    assert_eq!(turned_off.settings.frame_cap, None);
 
-    let reloaded = of(library, vrchat, install, None, None);
+    let reloaded = of(library, vrchat, install, None, Some(60));
     assert_eq!(reloaded.settings.render_percent, 100);
     assert!(!reloaded.settings.metalfx_spatial);
     assert!(!reloaded.settings.metalfx_framegen);
     assert!(!reloaded.settings.low_latency);
+    assert_eq!(reloaded.settings.frame_cap, None);
 }
 
 #[test]
@@ -1213,4 +1229,15 @@ fn a_chosen_engine_needs_no_profile() {
     };
     choose(&library, OTHER, &install, None, None, rosetta).unwrap();
     assert_eq!(engine(&library, OTHER, &install), Engine::Rosetta);
+}
+
+#[test]
+fn capture_host_overrides_records_dxmt_msaa_discard() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.host_dxmt_msaa_discard, None);
+
+    settings.capture_host_overrides_from(|key| {
+        (key == crate::wine::linux_engine::DXMT_MSAA_DISCARD_ENV).then(|| "1".to_owned())
+    });
+    assert_eq!(settings.host_dxmt_msaa_discard.as_deref(), Some("1"));
 }
