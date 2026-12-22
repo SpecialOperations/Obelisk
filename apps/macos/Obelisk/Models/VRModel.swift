@@ -2818,7 +2818,7 @@ final class VRModel {
         return cleaned.localizedCaseInsensitiveContains("meta") ? cleaned : "Meta \(cleaned)"
     }
 
-    nonisolated private static func parseADBDevices(_ output: String) -> [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] {
+    nonisolated static func parseADBDevices(_ output: String) -> [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] {
         var out: [(serial: String, model: String, transport: VRminTransport, isQuest: Bool)] = []
         for rawLine in output.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -2829,10 +2829,16 @@ final class VRModel {
             let isWiFi = serial.contains(":") || serial.contains("_adb-tls-")
             let rawModel = tokens.first(where: { $0.hasPrefix("model:") })
                 .map { String($0.dropFirst("model:".count)) } ?? ""
-            let lower = line.lowercased()
-            let isQuest = lower.contains("quest") || lower.contains("oculus") || lower.contains("seacliff")
-                || lower.contains("eureka") || lower.contains("hollywood") || lower.contains("panther")
-            out.append((serial, prettyModelName(rawModel), isWiFi ? .wifiADB : .usb, isQuest))
+            // Never infer permission to change USB functions from a serial number.
+            let isQuest = tokens.dropFirst(2).contains { token in
+                let fields = token.lowercased().split(separator: ":", maxSplits: 1)
+                guard fields.count == 2, ["model", "product", "device"].contains(String(fields[0])) else { return false }
+                let value = String(fields[1])
+                return value.contains("quest") || value.contains("oculus")
+                    || ["seacliff", "eureka", "hollywood", "panther"].contains(value)
+            }
+            let model = isQuest ? prettyModelName(rawModel) : rawModel.replacingOccurrences(of: "_", with: " ")
+            out.append((serial, model, isWiFi ? .wifiADB : .usb, isQuest))
         }
         return out
     }
@@ -2910,7 +2916,7 @@ final class VRModel {
                     detectedWiFiIP = String(candidate)
                 }
             }
-            if autoFixUsbNcm {
+            if autoFixUsbNcm && chosen.isQuest {
                 usbNcmFixedFrom = ensureUsbNcm(adbPath: adbPath, serial: chosen.serial)
             }
         }
