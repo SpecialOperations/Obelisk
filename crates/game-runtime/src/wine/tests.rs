@@ -1965,6 +1965,7 @@ fn a_configuration_reaches_its_game_session_whole() {
             host_smart_pacing: Some("72".into()),
             vr_dxmt_msaa_discard: true,
             host_dxmt_msaa_discard: Some("1".into()),
+            extra_logging_disabled: true,
         },
     };
 

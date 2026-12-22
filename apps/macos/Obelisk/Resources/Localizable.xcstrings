@@ -66031,6 +66031,112 @@
         }
       }
     },
+    "ui.settings.turn_off_extra_logging": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zusätzliche Protokollierung ausschalten"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off extra logging"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desactivar el registro adicional"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Désactiver la journalisation supplémentaire"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disattiva la registrazione aggiuntiva"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "追加のログ記録をオフにする"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desativar registro extra"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭额外日志记录"
+          }
+        }
+      }
+    },
+    "ui.settings.turn_off_extra_logging_description": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Überspringt laufende Frame- und Telemetrie-Protokolleinträge, behält aber Start- und Fehlerdetails für Fehlerberichte bei."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip routine per-frame and telemetry log writes while keeping startup and error details for bug reports."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omite los registros periódicos de fotogramas y telemetría, manteniendo los datos de inicio y errores para reportes."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignore les écritures périodiques d'images et de télémétrie tout en conservant les détails de démarrage et d'erreur pour les signalements."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salta la scrittura periodica dei log di frame e telemetria mantenendo i dettagli di avvio ed errore per le segnalazioni."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フレームごとの定期ログやテレメトリの書き込みを省き、バグ報告に必要な起動・エラー詳細のみを残します。"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignora gravações periódicas de quadros e telemetria, mantendo os detalhes de inicialização e erros para relatórios."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳过常规的逐帧与遥测日志写入，同时保留用于问题反馈的启动与错误详情。"
+          }
+        }
+      }
+    },
     "ui.settings.update_automatically": {
       "extractionState": "manual",
       "localizations": {

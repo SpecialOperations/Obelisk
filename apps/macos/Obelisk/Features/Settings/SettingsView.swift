@@ -544,6 +544,8 @@ struct SettingsView: View {
             }
             ObeliskCardDivider()
             libraryFolder
+            ObeliskCardDivider()
+            turnOffExtraLogging
         }
     }
 
@@ -702,6 +704,20 @@ struct SettingsView: View {
                                 identifier: "settings-show-library-folder") {
                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: model.libraryDirectory)
             }
+        }
+    }
+
+    private var turnOffExtraLogging: some View {
+        ObeliskRow(title: L10n.string("ui.settings.turn_off_extra_logging")) {
+            SymbolTile(name: "doc.text.fill", colors: TileColors.grey)
+        } detail: {
+            Text(L10n.string("ui.settings.turn_off_extra_logging_description"))
+        } accessory: {
+            Toggle(L10n.string("ui.settings.turn_off_extra_logging"), isOn: $model.turnOffExtraLogging)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .pointerCursor()
+                .accessibilityIdentifier("settings-turn-off-extra-logging")
         }
     }
 }

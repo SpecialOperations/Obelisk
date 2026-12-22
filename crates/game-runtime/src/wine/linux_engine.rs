@@ -715,6 +715,9 @@ impl Adapter for LinuxEngine {
             Some(false) => arguments.extend(["--dxmt-msaa-discard".to_owned(), "off".to_owned()]),
             None => {}
         }
+        if config.settings.extra_logging_disabled {
+            arguments.extend(["--quiet-logging".to_owned(), "on".to_owned()]);
+        }
         // DXMT picks its fixes for a game by its program's name, which its
         // render server, outside the guest, cannot see.
         if let Some(name) = program.file_name() {
@@ -949,11 +952,22 @@ fn guest_environment(config: &Config) -> Vec<(String, String)> {
     } else {
         [None, None]
     };
+    let quiet_env = if config.settings.extra_logging_disabled {
+        vec![
+            ("DXMT_LOG_LEVEL".to_owned(), "err".to_owned()),
+            ("NPT_WSI_QUIET".to_owned(), "1".to_owned()),
+            ("QUESTVRBRIDGE_QUIET_LOG".to_owned(), "1".to_owned()),
+            ("OBELISK_QUIET_LOGGING".to_owned(), "1".to_owned()),
+        ]
+    } else {
+        Vec::new()
+    };
     own.into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .chain(frame_cap.into_iter().flatten())
         .chain(low_latency)
         .chain(vr_env.into_iter().flatten())
+        .chain(quiet_env)
         .chain(super::scroll_percent(config))
         .chain(locale)
         .chain(config.settings.variables.clone())

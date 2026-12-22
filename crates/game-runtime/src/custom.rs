@@ -371,6 +371,7 @@ pub fn launch_custom(
                     host_smart_pacing: None,
                     vr_dxmt_msaa_discard: false,
                     host_dxmt_msaa_discard: None,
+                    extra_logging_disabled: wine::extra_logging_disabled(&locations.library),
                 },
             };
             wine_config.settings.capture_host_overrides();
@@ -662,6 +663,11 @@ pub fn launch_custom(
     command.env("WINE_LARGE_ADDRESS_AWARE", "1");
     command.env("ROSETTA_ADVERTISE_AVX", "1");
     command.env("DOTNET_EnableWriteXorExecute", "0");
+    if wine::extra_logging_disabled(&locations.library) {
+        command.env("DXMT_LOG_LEVEL", "err");
+        command.env("QUESTVRBRIDGE_QUIET_LOG", "1");
+        command.env("OBELISK_QUIET_LOGGING", "1");
+    }
 
     // Standard native DLL overrides for standalone / cracked / non-store games
     // so native proxy DLLs (winmm, version, d3d11, dxgi, etc.) in the game folder load first.

@@ -697,6 +697,11 @@ fn environment(config: &Config) -> HashMap<String, String> {
     {
         environment.insert("D3DM_MAX_FPS".into(), cap.to_string());
     }
+    if config.settings.extra_logging_disabled {
+        environment.insert("DXMT_LOG_LEVEL".into(), "err".into());
+        environment.insert("QUESTVRBRIDGE_QUIET_LOG".into(), "1".into());
+        environment.insert("OBELISK_QUIET_LOGGING".into(), "1".into());
+    }
     // The profile's variables come last, so that they may replace Obelisk's
     // own for their game.
     environment.extend(config.settings.variables.clone());

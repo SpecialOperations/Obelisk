@@ -1812,3 +1812,80 @@ fn ensure_guest_ipv4_preference_handles_missing_and_custom_gai_conf() {
     ensure_guest_ipv4_preference(tmp.path());
     assert_eq!(fs::read_to_string(&gai_conf).unwrap(), custom);
 }
+
+#[test]
+fn extra_logging_disabled_toggle_forwards_quiet_flags_and_filters_periodic_spam() {
+    let (_directory, root) = installation();
+    let install = root.join("install");
+    fs::create_dir_all(&install).unwrap();
+    let executable = install.join("VRChat.exe");
+    fs::write(&executable, pe()).unwrap();
+    let launched = launch_target(&executable, &[]);
+
+    let locations = crate::wine::tests::locations(&root);
+    assert!(!wine::extra_logging_disabled(&locations.library));
+    fs::create_dir_all(&locations.library).unwrap();
+    fs::write(locations.library.join(wine::QUIET_LOGGING_FILE), "1\n").unwrap();
+    assert!(wine::extra_logging_disabled(&locations.library));
+
+    let mut cfg = linux_config(&root);
+    cfg.settings.extra_logging_disabled = wine::extra_logging_disabled(&locations.library);
+    let target = wine::target::<Plain>(&cfg, &game(&install), &launched, HashMap::new(), None).unwrap();
+    assert_eq!(options(&target, "--quiet-logging"), ["on"]);
+    let env_opts = options(&target, "--env");
+    assert!(env_opts.contains(&"DXMT_LOG_LEVEL=err"), "{env_opts:?}");
+    assert!(env_opts.contains(&"NPT_WSI_QUIET=1"), "{env_opts:?}");
+    assert!(env_opts.contains(&"QUESTVRBRIDGE_QUIET_LOG=1"), "{env_opts:?}");
+    assert!(env_opts.contains(&"OBELISK_QUIET_LOGGING=1"), "{env_opts:?}");
+
+    // Verify launch.sh's quiet filter drops periodic healthy present/alive spam
+    // while keeping startup presents, non-zero timeouts, and real errors.
+    let runtime = recording_runtime(&root);
+    let fex = runtime.join("engine/fexdarwin-run");
+    fs::write(
+        &fex,
+        "#!/bin/bash\n\
+         echo 'neptune unixlib wsi (wsd): 1 presents (0 shown events), last 1: interval avg 0.000 ms, fence wait avg 1.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 0, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): 60 presents (56 shown events), last 57: interval avg 11.100 ms, fence wait avg 2.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 0, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): 120 presents (116 shown events), last 60: interval avg 11.100 ms, fence wait avg 2.000 ms, pacing wait avg 0.000 ms, pacing timeouts 0, presents without fence 0, fence timeouts 1, window 1' >&2\n\
+         echo 'neptune unixlib wsi (wsd): alive: 300 presents, 300 shown events, 300 drains, in flight 0, window 1' >&2\n\
+         echo '2026-12-21 13:29:35.446 wsd[40183:11781845] [libMTLHud] Metric com.apple.hud-stat.fps already exist' >&2\n\
+         echo 'preloader: Warning: failed to reserve range 00007ffffe000000-00007fffffff0000' >&2\n\
+         echo 'warn:  GetCurrentThread not implemented.' >&2\n\
+         echo '0024:err:module:import_dll Library foo.dll not found' >&2\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fex, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let out = Command::new("/bin/bash")
+        .args([
+            "-c",
+            LAUNCHER,
+            "obelisk-linux-engine",
+            runtime.to_str().unwrap(),
+            home.to_str().unwrap(),
+            install.to_str().unwrap(),
+            "/opt/game",
+            "--quiet-logging",
+            "on",
+            "--",
+            "/opt/game/VRChat.exe",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("1 presents"), "startup present should stay: {stderr}");
+    assert!(!stderr.contains("60 presents"), "healthy periodic present should be dropped: {stderr}");
+    assert!(stderr.contains("fence timeouts 1"), "timeout present should stay: {stderr}");
+    assert!(!stderr.contains("alive:"), "alive heartbeat should be dropped: {stderr}");
+    assert!(!stderr.contains("[libMTLHud]"), "libMTLHud duplicate metric should be dropped: {stderr}");
+    assert!(!stderr.contains("preloader: Warning:"), "preloader warning should be dropped: {stderr}");
+    assert!(!stderr.contains("GetCurrentThread not implemented"), "DXMT stub warning should be dropped: {stderr}");
+    assert!(stderr.contains("Library foo.dll not found"), "real Wine errors must stay: {stderr}");
+}

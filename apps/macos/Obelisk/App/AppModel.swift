@@ -64,6 +64,15 @@ final class AppModel {
         }
     }
     static let automaticUpdatesKey = "obelisk.games.updateAutomatically"
+    /// Whether routine per-frame and telemetry log writes are suppressed to
+    /// reduce disk activity while still preserving startup and error logs.
+    var turnOffExtraLogging: Bool {
+        didSet {
+            defaults.set(turnOffExtraLogging, forKey: Self.turnOffExtraLoggingKey)
+            syncQuietLoggingMarker()
+        }
+    }
+    static let turnOffExtraLoggingKey = "obelisk.storage.turnOffExtraLogging"
     let ratings: CompatibilityRatings
     /// Where the Mac's heat is noted while a game runs.
     @ObservationIgnored private let thermal: ThermalLog
@@ -104,6 +113,7 @@ final class AppModel {
         appearance = AppAppearance(rawValue: defaults.string(forKey: "appearance") ?? "system") ?? .system
         language = AppLanguage(defaults: defaults, domain: defaultsDomain)
         updatesGamesAutomatically = defaults.object(forKey: Self.automaticUpdatesKey) as? Bool ?? true
+        turnOffExtraLogging = defaults.object(forKey: Self.turnOffExtraLoggingKey) as? Bool ?? false
         // Every storefront's library shares one cache, as every cache of the
         // directory does, `LaunchHistory.live`'s included.
         let libraryCache = LibraryCache(directory: directory.path)
@@ -164,6 +174,18 @@ final class AppModel {
         observeGameRunning()
         observeVRLaunches()
         followFriends()
+        syncQuietLoggingMarker()
+    }
+
+    private func syncQuietLoggingMarker() {
+        let dir = URL(filePath: libraryDirectory, directoryHint: .isDirectory)
+        let marker = dir.appending(path: "quiet-logging.txt")
+        let value = turnOffExtraLogging ? "1\n" : "0\n"
+        if (try? String(contentsOf: marker, encoding: .utf8)) == value {
+            return
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? value.write(to: marker, atomically: true, encoding: .utf8)
     }
 
     /// Offer an optional rating for storefront games the library recognizes.

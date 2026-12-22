@@ -154,6 +154,10 @@ pub struct Settings {
     /// GUI process before spawning the `.env_clear()` supervisor.
     #[serde(default)]
     pub host_dxmt_msaa_discard: Option<String>,
+    /// Skip routine per-frame and telemetry log writes while keeping startup
+    /// and crash/error details for troubleshooting reports.
+    #[serde(default)]
+    pub extra_logging_disabled: bool,
 }
 
 /// How a game no profile names runs without choices: in Rosetta's Wine,
@@ -826,6 +830,7 @@ impl Choices {
             host_smart_pacing: None,
             vr_dxmt_msaa_discard: false,
             host_dxmt_msaa_discard: None,
+            extra_logging_disabled: false,
         };
         settings.metalfx_spatial = self.metalfx_spatial
             && (offered.metalfx || settings.takes(GraphicsOption::MetalFxSpatial));

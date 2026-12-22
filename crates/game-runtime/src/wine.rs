@@ -944,6 +944,20 @@ pub struct Installation {
     minimum_voile: Option<&'static str>,
 }
 
+/// Toggle file in Obelisk's library folder written by Settings -> Storage ->
+/// "Turn off extra logging".
+pub(crate) const QUIET_LOGGING_FILE: &str = "quiet-logging.txt";
+
+/// Returns `true` when the player enabled "Turn off extra logging" in
+/// Settings -> Storage (`<library>/quiet-logging.txt` contains `1`/`true`/`on`).
+pub(crate) fn extra_logging_disabled(library: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(library.join(QUIET_LOGGING_FILE)) else {
+        return false;
+    };
+    let trimmed = text.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+}
+
 impl Installation {
     /// The Windows installation `install` of `game`, run as
     /// `launch_settings` say, resolved once for this launch.
@@ -963,6 +977,7 @@ impl Installation {
             && crate::vr::hide_desktop_window_in_vr(&locations.vr_data);
         settings.vr_dxmt_msaa_discard = settings.vr_mode.is_enabled()
             && crate::vr::dxmt_msaa_discard_in_vr(&locations.vr_data);
+        settings.extra_logging_disabled = extra_logging_disabled(&locations.library);
         Ok(Self {
             install: install.folder().to_owned(),
             prefix: settings.engine.prefix(&locations.wine_prefixes, install)?,
