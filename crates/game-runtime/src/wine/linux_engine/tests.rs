@@ -1823,8 +1823,10 @@ fn extra_logging_disabled_toggle_forwards_quiet_flags_and_filters_periodic_spam(
     let launched = launch_target(&executable, &[]);
 
     let locations = crate::wine::tests::locations(&root);
-    assert!(!wine::extra_logging_disabled(&locations.library));
+    assert!(wine::extra_logging_disabled(&locations.library));
     fs::create_dir_all(&locations.library).unwrap();
+    fs::write(locations.library.join(wine::QUIET_LOGGING_FILE), "0\n").unwrap();
+    assert!(!wine::extra_logging_disabled(&locations.library));
     fs::write(locations.library.join(wine::QUIET_LOGGING_FILE), "1\n").unwrap();
     assert!(wine::extra_logging_disabled(&locations.library));
 

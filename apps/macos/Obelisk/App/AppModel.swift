@@ -113,7 +113,7 @@ final class AppModel {
         appearance = AppAppearance(rawValue: defaults.string(forKey: "appearance") ?? "system") ?? .system
         language = AppLanguage(defaults: defaults, domain: defaultsDomain)
         updatesGamesAutomatically = defaults.object(forKey: Self.automaticUpdatesKey) as? Bool ?? true
-        turnOffExtraLogging = defaults.object(forKey: Self.turnOffExtraLoggingKey) as? Bool ?? false
+        turnOffExtraLogging = defaults.object(forKey: Self.turnOffExtraLoggingKey) as? Bool ?? true
         // Every storefront's library shares one cache, as every cache of the
         // directory does, `LaunchHistory.live`'s included.
         let libraryCache = LibraryCache(directory: directory.path)

@@ -948,14 +948,17 @@ pub struct Installation {
 /// "Turn off extra logging".
 pub(crate) const QUIET_LOGGING_FILE: &str = "quiet-logging.txt";
 
-/// Returns `true` when the player enabled "Turn off extra logging" in
-/// Settings -> Storage (`<library>/quiet-logging.txt` contains `1`/`true`/`on`).
+/// Returns `true` when "Turn off extra logging" is enabled in Settings -> Storage.
+/// Defaults to `true` when `<library>/quiet-logging.txt` is absent and turns off
+/// only when explicitly written as `0`/`false`/`off`.
 pub(crate) fn extra_logging_disabled(library: &Path) -> bool {
     let Ok(text) = fs::read_to_string(library.join(QUIET_LOGGING_FILE)) else {
-        return false;
+        return true;
     };
     let trimmed = text.trim();
-    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off"))
 }
 
 impl Installation {
