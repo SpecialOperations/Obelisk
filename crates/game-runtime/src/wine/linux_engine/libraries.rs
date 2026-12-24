@@ -48,3 +48,21 @@ pub(super) fn furnish(config: &Config) -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// Installs our optional DirectShow Color Space Converter (`obelisk_csc.dll`)
+/// and points `CLSID_Colour` at it so Unity 6 `WebCamTexture` connects cleanly
+/// to Wine's V4L2 `qcap` capture filter across all Linux Engine Wine variants.
+pub(super) fn furnish_color_space_converter(config: &Config) -> Result<(), Error> {
+    let csc_source = config.runtime.join("windows/obelisk_csc.dll");
+    if !usable(&csc_source) {
+        return Ok(());
+    }
+    let system = Path::new("drive_c/windows/system32");
+    install::ensure_directory(&config.prefix, system).map_err(|_| Error::Storage)?;
+    let relative = system.join("obelisk_csc.dll");
+    let destination = install::checked_file_path(&config.prefix, &relative)
+        .map_err(|_| Error::Storage)?;
+    crate::files::copy_library(&csc_source, &destination)?;
+    crate::wine::registry::register_color_space_converter(&config.prefix);
+    Ok(())
+}

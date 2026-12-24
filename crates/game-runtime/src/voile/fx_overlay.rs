@@ -73,23 +73,23 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.17-metalfx` so Obelisk FX can download
+/// Built-in pinned fallback for `v0.1.18-metalfx` so Obelisk FX can download
 /// and verify the runtime overlay directly from GitHub release assets even if
 /// GitHub's REST API is rate-limited.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.17-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.18-metalfx";
     OverlayRelease {
-        tag: "v0.1.17-metalfx".into(),
+        tag: "v0.1.18-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 314_864,
-            sha256: "979b9f5549aa6d2aad86f013d4b9e99b52eef91d1e89931e35686b3760b14d4f".into(),
+            size: 340_416,
+            sha256: "07f2ed6fef0b1746145e1daf31ecb2f8aa20f975e6e8fa3a1e631584adf733c7".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
-            size: 4_192_336,
-            sha256: "a91470b51b9bfef45a0941866e6846e4bb10f25577f214a4bbb6cae80e806ced".into(),
+            size: 4_209_968,
+            sha256: "e41555f8de5e169fab3b989c9e880d7d2e6d03a05b6ef45e911a0f35da7ba759".into(),
         }),
         virgl_render_server: Some(OverlayAsset {
             url: format!("{BASE}/virgl_render_server-arm64"),
@@ -108,8 +108,8 @@ fn built_in() -> OverlayRelease {
         }),
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
-            size: 1_712_089,
-            sha256: "b1eec75ec0d8030edcefb989f12faf28f2a04da3ad56b59b0c1cf4d0a009a232".into(),
+            size: 1_742_806,
+            sha256: "d32010d17a623bc355ea1bc415a03fd630c88ab832816ac2b26ad121a5ff4fd3".into(),
         }),
         gst_rtsp_root: Some(OverlayAsset {
             url: format!("{BASE}/gst-rtsp-root-x86_64.tar.gz"),
@@ -1450,7 +1450,7 @@ mod tests {
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
         assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.17-metalfx");
+        assert_eq!(rel.tag, "v0.1.18-metalfx");
         assert!(rel.dxmt_native.is_some());
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());

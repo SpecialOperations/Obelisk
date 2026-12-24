@@ -1274,6 +1274,7 @@
 				INFOPLIST_FILE = Config/Info.plist;
 				INFOPLIST_KEY_CFBundleDevelopmentRegion = en;
 				INFOPLIST_KEY_NSHighResolutionCapable = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Games launched by Obelisk can use your camera for webcam face tracking and in-game camera features.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Obelisk FX discovers and streams VR games to your Meta Quest over your local network.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Games launched by Obelisk can use your microphone for in-game voice chat.";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
@@ -1366,6 +1367,7 @@
 				INFOPLIST_FILE = Config/Info.plist;
 				INFOPLIST_KEY_CFBundleDevelopmentRegion = en;
 				INFOPLIST_KEY_NSHighResolutionCapable = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Games launched by Obelisk can use your camera for webcam face tracking and in-game camera features.";
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Obelisk FX discovers and streams VR games to your Meta Quest over your local network.";
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Games launched by Obelisk can use your microphone for in-game voice chat.";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";

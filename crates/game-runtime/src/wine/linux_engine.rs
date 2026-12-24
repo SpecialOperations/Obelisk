@@ -593,6 +593,7 @@ impl Adapter for LinuxEngine {
                 fs::copy(&neptune, copy)?;
             }
         }
+        libraries::furnish_color_space_converter(config)?;
         install_prerequisites(config, install, &storefront.prerequisites_to_run()?)?;
         if config.settings.vr_mode.is_enabled() {
             crate::vr::prepare_linux_prefix(config, locations, install)?;

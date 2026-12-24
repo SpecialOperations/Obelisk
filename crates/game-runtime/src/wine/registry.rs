@@ -22,6 +22,36 @@ pub(crate) fn disable_crash_dialog(prefix: &Path) {
     );
 }
 
+/// Points DirectShow's Color Space Converter (`CLSID_Colour`) at our
+/// lightweight `obelisk_csc.dll` in `system32` so RGB24 V4L2 camera streams
+/// connect cleanly to apps (like Unity 6 `WebCamTexture`) that request RGB32.
+pub(crate) fn register_color_space_converter(prefix: &Path) {
+    let system_reg = prefix.join("system.reg");
+    if !system_reg.is_file() {
+        return;
+    }
+    let section = r"[Software\\Classes\\CLSID\\{1643E180-90F5-11CE-97D5-00AA0055595A}\\InprocServer32]";
+    let _ = upsert_default_value(&system_reg, section, r"C:\windows\system32\obelisk_csc.dll");
+    let _ = upsert_string_value(&system_reg, section, "ThreadingModel", "Both");
+}
+
+/// Inserts or updates the default `@="value"` entry inside `section` of a Wine
+/// `.reg` file (`user.reg` or `system.reg`), writing the result atomically.
+pub(crate) fn upsert_default_value(reg_file: &Path, section: &str, value: &str) -> io::Result<()> {
+    let text = fs::read_to_string(reg_file)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let escaped_value = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let value_line = format!("@=\"{escaped_value}\"");
+    let updated = upsert_entry_in_text(&text, section, "@=", &value_line, now);
+    if updated != text {
+        obelisk_core::write_atomic(reg_file, updated.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Inserts or updates a string value `"name"="value"` inside `section` of a Wine
 /// `.reg` file (`user.reg` or `system.reg`), writing the result atomically.
 pub(crate) fn upsert_string_value(
@@ -37,7 +67,8 @@ pub(crate) fn upsert_string_value(
         .as_secs();
     let escaped_value = value.replace('\\', "\\\\").replace('"', "\\\"");
     let value_line = format!("\"{name}\"=\"{escaped_value}\"");
-    let updated = upsert_value_in_text(&text, section, name, &value_line, now);
+    let key_prefix = format!("\"{}\"=", name.to_ascii_lowercase());
+    let updated = upsert_entry_in_text(&text, section, &key_prefix, &value_line, now);
     if updated != text {
         obelisk_core::write_atomic(reg_file, updated.as_bytes())?;
     }
@@ -54,15 +85,14 @@ pub(crate) fn remove_value(reg_file: &Path, section: &str, name: &str) -> io::Re
     Ok(())
 }
 
-fn upsert_value_in_text(
+fn upsert_entry_in_text(
     text: &str,
     section_header: &str,
-    key_name: &str,
+    key_prefix: &str,
     value_line: &str,
     now: u64,
 ) -> String {
     let section_prefix = section_header.trim_end_matches(']').to_ascii_lowercase();
-    let key_prefix = format!("\"{}\"=", key_name.to_ascii_lowercase());
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
 
     let mut found_section = None;
@@ -181,5 +211,25 @@ mod tests {
         .unwrap();
         let removed = fs::read_to_string(&reg).unwrap();
         assert!(!removed.contains("FullPath"));
+    }
+
+    #[test]
+    fn register_color_space_converter_rewrites_default_value_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let reg = dir.path().join("system.reg");
+        fs::write(
+            &reg,
+            "WINE REGISTRY Version 2\n\n[Software\\\\Classes\\\\CLSID\\\\{1643E180-90F5-11CE-97D5-00AA0055595A}\\\\InprocServer32] 123\n@=\"C:\\\\windows\\\\system32\\\\quartz.dll\"\n\"ThreadingModel\"=\"Both\"\n",
+        )
+        .unwrap();
+
+        register_color_space_converter(dir.path());
+        let first = fs::read_to_string(&reg).unwrap();
+        assert!(first.contains(r#"@="C:\\windows\\system32\\obelisk_csc.dll""#));
+        assert!(!first.contains("quartz.dll"));
+
+        register_color_space_converter(dir.path());
+        let second = fs::read_to_string(&reg).unwrap();
+        assert_eq!(first, second);
     }
 }
