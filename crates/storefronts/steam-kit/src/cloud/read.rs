@@ -166,7 +166,12 @@ pub(crate) fn download_url(raw: &wire::DownloadResponse) -> Result<reqwest::Url,
                     && bucket
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            });
+            })
+        || matches!(
+            host,
+            "steamcloud-hkg.oss-accelerate.aliyuncs.com"
+                | "steamcloud-sgp.oss-accelerate.aliyuncs.com"
+        );
     if !allowed {
         return Err(CloudError::Host(host.to_owned()));
     }
@@ -350,6 +355,15 @@ mod tests {
         response.host = "steamcloud-paris.storage.googleapis.com".into();
         assert!(download_url(&response).is_ok());
         for host in [
+            "steamcloud-hkg.oss-accelerate.aliyuncs.com",
+            "steamcloud-sgp.oss-accelerate.aliyuncs.com",
+        ] {
+            response.host = host.into();
+            let url = download_url(&response).unwrap();
+            assert_eq!(url.host_str(), Some(host));
+            assert_eq!(url.query(), Some("signature=fixture"));
+        }
+        for host in [
             "localhost",
             "127.0.0.1",
             "steamusercontent.com.evil.invalid",
@@ -357,6 +371,13 @@ mod tests {
             "steamcloudparis.blob.core.windows.net.evil.invalid",
             "unrelated.blob.core.windows.net",
             "steamcloud.paris.blob.core.windows.net",
+            "steamcloud-hkg.oss-accelerate.aliyuncs.com.evil.invalid",
+            "unrelated.oss-accelerate.aliyuncs.com",
+            "steamcloud-unverified.oss-accelerate.aliyuncs.com",
+            "other.steamcloud-hkg.oss-accelerate.aliyuncs.com",
+            "steamcloud-hkg.oss-accelerate.aliyuncs.com:8443",
+            "steamcloud-.oss-accelerate.aliyuncs.com",
+            "steamcloud.hkg.oss-accelerate.aliyuncs.com",
         ] {
             response.host = host.into();
             assert!(download_url(&response).is_err());
