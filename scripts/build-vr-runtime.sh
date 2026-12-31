@@ -80,8 +80,8 @@ if [[ -f "$VD_DIR/vd_bridge_main.cpp" ]]; then
     fi
     if [[ "$NEEDS_VD_BUILD" -eq 1 ]]; then
         echo "Building ObeliskVDBridge..."
-        clang -O3 -arch arm64 -c "$VD_DIR/third_party/lz4.c" -o "$VD_BUILD_DIR/lz4.o"
-        clang++ -std=c++20 -O3 -arch arm64 -I"$VD_DIR" \
+        clang -O3 -arch arm64 "-mmacosx-version-min=$MINIMUM_MACOS" -c "$VD_DIR/third_party/lz4.c" -o "$VD_BUILD_DIR/lz4.o"
+        clang++ -std=c++20 -O3 -arch arm64 "-mmacosx-version-min=$MINIMUM_MACOS" -I"$VD_DIR" \
             "$VD_DIR/vd_crypto_apple.cpp" \
             "$VD_DIR/vd_wire.cpp" \
             "$VD_DIR/vd_settings.cpp" \
