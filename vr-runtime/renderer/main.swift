@@ -7320,16 +7320,10 @@ final class Lobby {
     private let spaceDragCache = WatchedFileCache<(drag: Any, binding: Any, rev: Int, resetRev: Int)>(
         path: "space-drag.txt", initial: (NSNull(), NSNull(), 0, 0)
     ) { txt, _ in
-        guard let txt else { return (NSNull(), NSNull(), 0, 0) }
-        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
-        var sd: Any = NSNull(), sdb: Any = NSNull(), rev = 0, rrev = 0
-        if parts.count >= 2, let mode = Int(parts[0]), let r = Int(parts[1]), r > 0 {
-            sd = (0...2).contains(mode) ? mode : 0
-            sdb = (0...4).contains(mode) ? mode : 0
-            rev = r
-        }
-        if parts.count >= 3, let rr = Int(parts[2]), rr > 0 { rrev = rr }
-        return (sd, sdb, rev, rrev)
+        // Space drag runs centrally in ObeliskVRRenderer (HostSpaceDrag) across
+        // Obelisk VR, Virtual Desktop, and ALVR. Always send 0 to Quest clients with
+        // rev=1 so older APKs disable client-side drag and never double-drag.
+        return (0, 0, 1, 0)
     }
     private let streamTuningWatcher = VnodeWatcher(path: "stream-tuning.txt")
     private var cachedRemoteTransport: Any = NSNull()
@@ -13571,6 +13565,501 @@ private nonisolated(unsafe) var poseXRScratch: [Float] = {
     }
 }
 
+// MARK: - Universal Host-Side Playspace Drag (Obelisk VR, Virtual Desktop, and ALVR)
+/// Applies playspace drag centrally inside ObeliskVRRenderer before forwarding 90 Hz poses to
+/// the VR game runtime and SlimeVR. Because every transport keeps its own undragged tracked pose
+/// for headset-side ATW/SSW reprojection and funnels the exact same 77-float `xr` + `hj0`/`hj1`
+/// JSON through `handleQuestMessage`, running drag here adds zero network hops or extra frames
+/// and supports every binding across Obelisk VR, Virtual Desktop, and ALVR uniformly.
+final class HostSpaceDrag: @unchecked Sendable {
+    static let shared = HostSpaceDrag()
+
+    enum Mode: Int {
+        case off = 0
+        case leftStick = 1
+        case rightStick = 2
+        case leftGripX = 3
+        case rightGripA = 4
+        case doubleTapB = 5
+        case doubleTapY = 6
+    }
+
+    private struct Config: Equatable {
+        let mode: Mode
+        let rev: Int
+        let resetRev: Int
+    }
+
+    private static let doubleTapNs: UInt64 = 400_000_000
+    private static let quickReleaseNs: UInt64 = 250_000_000
+    private static let stillMeters: Float = 0.03
+    private static let jumpMeters: Float = 0.25
+    private static let gripThreshold: Float = 0.5
+
+    private static let keyV = Array("\"V\":".utf8)
+    private static let keyXR = Array("\"xr\":".utf8)
+    private static let keyHJ0 = Array("\"hj0\":".utf8)
+    private static let keyHJ1 = Array("\"hj1\":".utf8)
+
+    private let lock = NSLock()
+    private let configCache = WatchedFileCache<Config>(
+        path: "space-drag.txt",
+        initial: Config(mode: .off, rev: 0, resetRev: 0)
+    ) { txt, _ in
+        guard let txt else { return Config(mode: .off, rev: 0, resetRev: 0) }
+        let parts = txt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\t")
+        let mode = parts.count >= 1 ? (Int(parts[0]).flatMap(Mode.init(rawValue:)) ?? .off) : .off
+        let rev = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        let resetRev = parts.count >= 3 ? (Int(parts[2]) ?? 0) : 0
+        return Config(mode: mode, rev: rev, resetRev: resetRev)
+    }
+
+    private var mode: Mode = .off
+    private var lastConfigRev = -1
+    private var lastResetRev = -1
+    private var overrideMode: Mode? = nil
+    private var vdDesktopMode = false
+
+    private var offset = SIMD3<Float>(0, 0, 0)
+    private var down = false
+    private var dragging = false
+    private var anchored = false
+    private var anchor = SIMD3<Float>(0, 0, 0)
+    private var tapNs: UInt64 = 0
+    private var tapOffset = SIMD3<Float>(0, 0, 0)
+    private var dragStartNs: UInt64 = 0
+    private var dragStartOffset = SIMD3<Float>(0, 0, 0)
+    private var dragMoved = false
+    // Keep suppressing the gesture button until physically released so VRChat never
+    // receives a stray menu/jump click at the start or end of a drag or reset.
+    private var suppressHand: Int = -1
+    private var suppressSlot: Int = -1
+    private var suppressGripHand: Int = -1
+
+    private var xrScratch: [Float] = {
+        var a: [Float] = []
+        a.reserveCapacity(80)
+        return a
+    }()
+    private var arrScratch: [Float] = {
+        var a: [Float] = []
+        a.reserveCapacity(192)
+        return a
+    }()
+    private var outScratch: [UInt8] = {
+        var b: [UInt8] = []
+        b.reserveCapacity(4096)
+        return b
+    }()
+
+    /// Optional haptic callback invoked on playspace reset with hand index (0 = left, 1 = right).
+    var onHaptic: ((Int) -> Void)?
+
+    func setVDDesktopMode(_ isDesktop: Bool) {
+        lock.lock()
+        vdDesktopMode = isDesktop
+        if isDesktop {
+            dragging = false
+            anchored = false
+            down = false
+        }
+        lock.unlock()
+    }
+
+    func setModeFromQuest(_ raw: Int) {
+        guard let m = Mode(rawValue: raw) else { return }
+        lock.lock()
+        overrideMode = m
+        lock.unlock()
+    }
+
+    func resetOnGameExit() {
+        lock.lock()
+        offset = SIMD3<Float>(0, 0, 0)
+        dragging = false
+        anchored = false
+        down = false
+        tapNs = 0
+        dragMoved = false
+        suppressHand = -1
+        suppressSlot = -1
+        suppressGripHand = -1
+        lock.unlock()
+    }
+
+    private func syncConfigLocked() {
+        let cfg = configCache.get()
+        if lastConfigRev == -1 {
+            lastConfigRev = cfg.rev
+            lastResetRev = cfg.resetRev
+            applyModeLocked(overrideMode ?? cfg.mode)
+            return
+        }
+        if cfg.rev != lastConfigRev {
+            lastConfigRev = cfg.rev
+            overrideMode = nil
+            applyModeLocked(cfg.mode)
+        } else if let ov = overrideMode, ov != mode {
+            applyModeLocked(ov)
+        }
+        if cfg.resetRev != lastResetRev {
+            lastResetRev = cfg.resetRev
+            offset = SIMD3<Float>(0, 0, 0)
+            dragging = false
+            anchored = false
+            tapNs = 0
+            dragMoved = false
+        }
+    }
+
+    private func applyModeLocked(_ newMode: Mode) {
+        guard newMode != mode else { return }
+        mode = newMode
+        down = false
+        dragging = false
+        anchored = false
+        tapNs = 0
+        dragMoved = false
+    }
+
+    /// Processes an incoming `{"type":"pose",...}` JSON line. Returns the original `Data`
+    /// untouched (zero allocation) when Space Drag is off with zero offset and no button
+    /// suppression active; otherwise returns a rewritten pose JSON with shifted coordinates.
+    func processPose(_ line: Data, gameActive: Bool, nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Data {
+        var hapticHand: Int = -1
+        let result: Data = {
+            lock.lock()
+            defer { lock.unlock() }
+            syncConfigLocked()
+
+            let hasOffset = offset.x != 0 || offset.y != 0 || offset.z != 0
+            let hasSuppress = suppressHand >= 0 || suppressGripHand >= 0
+            if mode == .off && !hasOffset && !hasSuppress {
+                return line
+            }
+
+            guard fastParseXR(line, into: &xrScratch), xrScratch.count >= 77 else {
+                return line
+            }
+
+            let canDrag = gameActive && !vdDesktopMode && mode != .off
+
+            // Release button suppression once the physical button/grip is no longer held.
+            if suppressHand >= 0 && suppressSlot >= 0 {
+                let sBase = 23 + 27 * suppressHand
+                if xrScratch[sBase] < 0.5 || xrScratch[sBase + suppressSlot] < 0.5 {
+                    suppressHand = -1
+                    suppressSlot = -1
+                }
+            }
+            if suppressGripHand >= 0 {
+                let gBase = 23 + 27 * suppressGripHand
+                if xrScratch[gBase] < 0.5 || xrScratch[gBase + 16] < Self.gripThreshold {
+                    suppressGripHand = -1
+                }
+            }
+
+            if canDrag {
+                let hand: Int
+                let pressed: Bool
+                let onDoubleTap: Bool
+                let buttonSlot: Int
+                let usesGrip: Bool
+                switch mode {
+                case .off:
+                    hand = 0; pressed = false; onDoubleTap = false; buttonSlot = -1; usesGrip = false
+                case .leftStick:
+                    hand = 0; buttonSlot = 19; onDoubleTap = false; usesGrip = false
+                    pressed = xrScratch[23] >= 0.5 && xrScratch[23 + 19] >= 0.5
+                case .rightStick:
+                    hand = 1; buttonSlot = 19; onDoubleTap = false; usesGrip = false
+                    pressed = xrScratch[50] >= 0.5 && xrScratch[50 + 19] >= 0.5
+                case .leftGripX:
+                    hand = 0; buttonSlot = 20; onDoubleTap = false; usesGrip = true
+                    pressed = xrScratch[23] >= 0.5 && xrScratch[23 + 16] >= Self.gripThreshold && xrScratch[23 + 20] >= 0.5
+                case .rightGripA:
+                    hand = 1; buttonSlot = 20; onDoubleTap = false; usesGrip = true
+                    pressed = xrScratch[50] >= 0.5 && xrScratch[50 + 16] >= Self.gripThreshold && xrScratch[50 + 20] >= 0.5
+                case .doubleTapB:
+                    hand = 1; buttonSlot = 21; onDoubleTap = true; usesGrip = false
+                    pressed = xrScratch[50] >= 0.5 && xrScratch[50 + 21] >= 0.5
+                case .doubleTapY:
+                    hand = 0; buttonSlot = 21; onDoubleTap = true; usesGrip = false
+                    pressed = xrScratch[23] >= 0.5 && xrScratch[23 + 21] >= 0.5
+                }
+
+                if pressed && !down {
+                    let second = tapNs != 0 && (nowNs &- tapNs) <= Self.doubleTapNs
+                    let moved = simd_length(offset - tapOffset)
+                    let isReset = !onDoubleTap && second && moved <= Self.stillMeters
+                    if isReset {
+                        offset = SIMD3<Float>(0, 0, 0)
+                        dragging = false
+                        hapticHand = hand
+                    } else if onDoubleTap {
+                        dragging = second
+                        if second {
+                            dragStartNs = nowNs
+                            dragStartOffset = offset
+                            dragMoved = false
+                        }
+                    } else {
+                        dragging = true
+                        dragStartNs = nowNs
+                        dragStartOffset = offset
+                        dragMoved = false
+                    }
+                    tapNs = (onDoubleTap ? second : isReset) ? 0 : nowNs
+                    tapOffset = offset
+                    anchored = false
+
+                    if dragging || isReset {
+                        suppressHand = hand
+                        suppressSlot = buttonSlot
+                        if usesGrip { suppressGripHand = hand }
+                    }
+                } else if !pressed && down {
+                    if dragging && onDoubleTap {
+                        let heldNs = nowNs &- dragStartNs
+                        let nonZero = offset.x != 0 || offset.y != 0 || offset.z != 0
+                        if !dragMoved && heldNs <= Self.quickReleaseNs && nonZero {
+                            offset = SIMD3<Float>(0, 0, 0)
+                            hapticHand = hand
+                        }
+                    }
+                    dragging = false
+                    anchored = false
+                }
+                down = pressed
+
+                if dragging {
+                    let base = 23 + 27 * hand
+                    if xrScratch[base] >= 0.5 {
+                        let px = xrScratch[base + 1], py = xrScratch[base + 2], pz = xrScratch[base + 3]
+                        if px.isFinite && py.isFinite && pz.isFinite {
+                            let pos = SIMD3<Float>(px, py, pz)
+                            if anchored {
+                                let step = pos - anchor
+                                if simd_length(step) <= Self.jumpMeters {
+                                    offset -= step
+                                    if simd_length(offset - dragStartOffset) > Self.stillMeters {
+                                        dragMoved = true
+                                    }
+                                }
+                            }
+                            anchor = pos
+                            anchored = true
+                        } else {
+                            anchored = false
+                        }
+                    } else {
+                        anchored = false
+                    }
+                }
+            } else {
+                dragging = false
+                anchored = false
+                down = false
+            }
+
+            let curOffset = offset
+            let needsShift = curOffset.x != 0 || curOffset.y != 0 || curOffset.z != 0
+            let needsSuppress = suppressHand >= 0 || suppressGripHand >= 0
+            if !needsShift && !needsSuppress {
+                return line
+            }
+
+            // Apply spatial shift + button suppression to xrScratch.
+            if needsShift {
+                if xrScratch[0] >= 0.5 {
+                    xrScratch[1] += curOffset.x; xrScratch[2] += curOffset.y; xrScratch[3] += curOffset.z
+                    xrScratch[12] += curOffset.x; xrScratch[13] += curOffset.y; xrScratch[14] += curOffset.z
+                }
+                for h in 0..<2 {
+                    let base = 23 + 27 * h
+                    if xrScratch[base] >= 0.5 {
+                        xrScratch[base + 1] += curOffset.x; xrScratch[base + 2] += curOffset.y; xrScratch[base + 3] += curOffset.z
+                        xrScratch[base + 8] += curOffset.x; xrScratch[base + 9] += curOffset.y; xrScratch[base + 10] += curOffset.z
+                    }
+                }
+            }
+            if suppressHand >= 0 && suppressSlot >= 0 {
+                let sBase = 23 + 27 * suppressHand
+                xrScratch[sBase + suppressSlot] = 0
+            }
+            if suppressGripHand >= 0 {
+                let gBase = 23 + 27 * suppressGripHand
+                xrScratch[gBase + 16] = 0
+            }
+
+            return rewritePoseJSONLocked(line, offset: curOffset, shiftViewsAndJoints: needsShift)
+        }()
+
+        if hapticHand >= 0 {
+            onHaptic?(hapticHand)
+        }
+        return result
+    }
+
+    private struct ArrayPatch {
+        let start: Int  // index right after '['
+        let end: Int    // index of ']'
+        let values: [Float]
+    }
+
+    private func rewritePoseJSONLocked(_ line: Data, offset: SIMD3<Float>, shiftViewsAndJoints: Bool) -> Data {
+        var patches: [ArrayPatch] = []
+        patches.reserveCapacity(5)
+
+        line.withUnsafeBytes { raw in
+            guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = raw.count
+
+            // 1. Shift each eye's view matrix "V":[16 floats] if offset is non-zero.
+            if shiftViewsAndJoints {
+                var searchFrom = 0
+                while let range = Self.findArrayRange(p, n, key: Self.keyV, from: searchFrom) {
+                    searchFrom = range.end + 1
+                    if Self.parseFloatArray(p, start: range.start, end: range.end, into: &arrScratch),
+                       arrScratch.count == 16 {
+                        var v = arrScratch
+                        v[12] -= v[0] * offset.x + v[4] * offset.y + v[8] * offset.z
+                        v[13] -= v[1] * offset.x + v[5] * offset.y + v[9] * offset.z
+                        v[14] -= v[2] * offset.x + v[6] * offset.y + v[10] * offset.z
+                        patches.append(ArrayPatch(start: range.start, end: range.end, values: v))
+                    }
+                }
+            }
+
+            // 2. Replace "xr":[77 floats] with shifted/suppressed xrScratch.
+            if let xrRange = Self.findArrayRange(p, n, key: Self.keyXR, from: 0) {
+                patches.append(ArrayPatch(start: xrRange.start, end: xrRange.end, values: xrScratch))
+            }
+
+            // 3. Shift optional 26-joint hand skeletons "hj0" / "hj1".
+            if shiftViewsAndJoints {
+                for key in [Self.keyHJ0, Self.keyHJ1] {
+                    if let range = Self.findArrayRange(p, n, key: key, from: 0),
+                       Self.parseFloatArray(p, start: range.start, end: range.end, into: &arrScratch),
+                       arrScratch.count >= 7, arrScratch.count % 7 == 0 {
+                        var hj = arrScratch
+                        var j = 0
+                        while j + 2 < hj.count {
+                            hj[j] += offset.x
+                            hj[j + 1] += offset.y
+                            hj[j + 2] += offset.z
+                            j += 7
+                        }
+                        patches.append(ArrayPatch(start: range.start, end: range.end, values: hj))
+                    }
+                }
+            }
+        }
+
+        guard !patches.isEmpty else { return line }
+        patches.sort { $0.start < $1.start }
+
+        outScratch.removeAll(keepingCapacity: true)
+        line.withUnsafeBytes { raw in
+            guard let p = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let n = raw.count
+            var cursor = 0
+            for patch in patches {
+                if patch.start > cursor {
+                    outScratch.append(contentsOf: UnsafeBufferPointer(start: p + cursor, count: patch.start - cursor))
+                }
+                Self.appendFloatArray(patch.values, into: &outScratch)
+                cursor = patch.end
+            }
+            if cursor < n {
+                outScratch.append(contentsOf: UnsafeBufferPointer(start: p + cursor, count: n - cursor))
+            }
+        }
+        return Data(outScratch)
+    }
+
+    private static func findArrayRange(_ p: UnsafePointer<UInt8>, _ n: Int, key: [UInt8], from startOffset: Int) -> (start: Int, end: Int)? {
+        let m = key.count
+        guard n >= startOffset + m + 2 else { return nil }
+        for i in startOffset...(n - m) {
+            var match = true
+            for j in 0..<m where p[i + j] != key[j] { match = false; break }
+            if match {
+                var k = i + m
+                while k < n && (p[k] == 0x20 || p[k] == 0x09) { k += 1 }
+                guard k < n && p[k] == 0x5B else { continue } // '['
+                let start = k + 1
+                var end = start
+                while end < n && p[end] != 0x5D { end += 1 } // ']'
+                guard end < n else { return nil }
+                return (start, end)
+            }
+        }
+        return nil
+    }
+
+    private static func parseFloatArray(_ p: UnsafePointer<UInt8>, start: Int, end: Int, into out: inout [Float]) -> Bool {
+        out.removeAll(keepingCapacity: true)
+        var k = start
+        while k < end {
+            while k < end && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k >= end { break }
+            var neg = false
+            if p[k] == 0x2D { neg = true; k += 1 }
+            else if p[k] == 0x2B { k += 1 }
+            var val: Double = 0
+            var any = false
+            while k < end && p[k] >= 0x30 && p[k] <= 0x39 {
+                val = val * 10.0 + Double(p[k] - 0x30)
+                any = true; k += 1
+            }
+            if k < end && p[k] == 0x2E {
+                k += 1
+                var frac: Double = 0
+                var div: Double = 1
+                while k < end && p[k] >= 0x30 && p[k] <= 0x39 {
+                    frac = frac * 10.0 + Double(p[k] - 0x30)
+                    div *= 10.0
+                    any = true; k += 1
+                }
+                val += frac / div
+            }
+            if k < end && (p[k] == 0x65 || p[k] == 0x45) {
+                k += 1
+                var expNeg = false
+                if k < end && p[k] == 0x2D { expNeg = true; k += 1 }
+                else if k < end && p[k] == 0x2B { k += 1 }
+                var expVal = 0
+                while k < end && p[k] >= 0x30 && p[k] <= 0x39 {
+                    expVal = expVal * 10 + Int(p[k] - 0x30)
+                    k += 1
+                }
+                val *= pow(10.0, Double(expNeg ? -expVal : expVal))
+            }
+            guard any else { return false }
+            out.append(Float(neg ? -val : val))
+            while k < end && (p[k] == 0x20 || p[k] == 0x09 || p[k] == 0x0A || p[k] == 0x0D) { k += 1 }
+            if k < end && p[k] == 0x2C { k += 1 }
+        }
+        return !out.isEmpty
+    }
+
+    private static func appendFloatArray(_ values: [Float], into out: inout [UInt8]) {
+        for (idx, f) in values.enumerated() {
+            if idx > 0 { out.append(0x2C) } // ','
+            if f == 0 || !f.isFinite {
+                out.append(0x30) // '0'
+            } else if f == 1 {
+                out.append(0x31) // '1'
+            } else if f == -1 {
+                out.append(0x2D); out.append(0x31) // '-1'
+            } else {
+                out.append(contentsOf: String(f).utf8)
+            }
+        }
+    }
+}
+
 var vdInputSink: ((Data) -> Void)? = nil
 private let vdInputTypePrefix = Data("{\"type\":\"vd_input\"".utf8)
 
@@ -13595,13 +14084,14 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let pid = fastJsonUInt64(line, keyBytes: poseIdKeyBytes, startOffset: poseTypePrefix.count) {
             AdaptiveRelease.shared.released(id: pid, t: DispatchTime.now().uptimeNanoseconds)
         }
-        game.sendLine(line)
+        let poseLine = fromWeb ? line : HostSpaceDrag.shared.processPose(line, gameActive: shared.gameActive && !Vigia.shared.on)
+        game.sendLine(poseLine)
         if shared.gameActive && !Vigia.shared.on && renderer.lobby?.mode2D != true && shared.xr.count >= 23 {
             if !fromWeb && SlimeVRPoseFeeder.shared.shouldIngestNow() {
                 questLock.lock()
-                if fastParseXR(line, into: &poseXRScratch) {
+                if fastParseXR(poseLine, into: &poseXRScratch) {
                     SlimeVRPoseFeeder.shared.ingest(poseXRScratch)
-                } else if let p = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let x = p.xr {
+                } else if let p = try? questDecoder.decode(PoseOnlyMsg.self, from: poseLine), let x = p.xr {
                     SlimeVRPoseFeeder.shared.ingest(x)
                 }
                 questLock.unlock()
@@ -13611,7 +14101,7 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         questLock.lock(); defer { questLock.unlock() }
         if Vigia.shared.on { Vigia.shared.lastPoseAt = Date() }
         if renderer.lobby?.mode2D == true { renderQueue.async { renderer.lobby?.mode2D = false } }
-        guard let m = try? questDecoder.decode(PoseOnlyMsg.self, from: line), let id = m.id, let vs = m.views else { return }
+        guard let m = try? questDecoder.decode(PoseOnlyMsg.self, from: poseLine), let id = m.id, let vs = m.views else { return }
         if let x = m.xr {
             shared.setXR(x)
             if !fromWeb { SlimeVRPoseFeeder.shared.ingest(x) }
@@ -13707,7 +14197,10 @@ func handleQuestMessage(_ line: Data, fromWeb: Bool = false) {
         if let fg = m.frameGen { o["frameGen"] = max(0, min(2, fg)) }
         if let c = m.cableOnly { o["cableOnly"] = c }
         if let ht = m.height { o["height"] = ht > 0.5 ? ht : 0.0 }
-        if let sd = m.spaceDragBinding ?? m.spaceDrag, (0...4).contains(sd) { o["spaceDrag"] = sd }
+        if let sd = m.spaceDragBinding ?? m.spaceDrag, (0...6).contains(sd) {
+            o["spaceDrag"] = sd
+            HostSpaceDrag.shared.setModeFromQuest(sd)
+        }
         if let tr = m.transport, ["auto", "udp", "tcp"].contains(tr.lowercased()) {
             let v = tr.lowercased(); o["transport"] = v
             if TRANSPORT_MODE != v { TRANSPORT_MODE = v; shared.requestKey() }
@@ -15423,14 +15916,17 @@ vd.onConnect = {
         stopVDDesktopIfAvailable()
         Foveator.vdFoveationActive = !native.isConnected
         vd.sendSetSource("vr")
+        HostSpaceDrag.shared.setVDDesktopMode(false)
         vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
         vdEncoder?.requestRecovery()
     } else if vd.isVRMode {
+        HostSpaceDrag.shared.setVDDesktopMode(false)
         stopVDDesktopIfAvailable()
         Foveator.vdFoveationActive = !native.isConnected
         vdEncoder?.updateNegotiatedCodec(hevc: vd.negotiatedHevc)
         vdEncoder?.requestRecovery()
     } else {
+        HostSpaceDrag.shared.setVDDesktopMode(true)
         Foveator.vdFoveationActive = false
         startVDDesktopIfAvailable()
     }
@@ -15440,6 +15936,7 @@ vd.onConnect = {
     }
 }
 vd.onDisconnect = {
+    HostSpaceDrag.shared.setVDDesktopMode(false)
     Foveator.vdFoveationActive = false
     vdEncoder?.clearTextureCaches()
     vdDesktopInput.releaseAll()
@@ -15464,6 +15961,7 @@ vd.onRequestDesktopIDR = {
     }
 }
 vd.onSourceChange = { mode in
+    HostSpaceDrag.shared.setVDDesktopMode(vd.isConnected && mode != "vr")
     let returning = mode == "vr" && game.hasConnectedClients
     vdStateLock.lock()
     vdResumeStarted = returning ? DispatchTime.now().uptimeNanoseconds : nil
@@ -15537,6 +16035,7 @@ vd.onExitGame = { _ in
     toHost(["qvb": "obelisk_quit"])
 }
 game.onClientChange = { active in
+    if !active { HostSpaceDrag.shared.resetOnGameExit() }
     vdStateLock.lock()
     vdWasGameRunning = active
     if !active { vdResumeStarted = nil }
@@ -15571,6 +16070,11 @@ renderer.lobby?.sendNative = { native.send($0) }
 QuestProTongueTracker.shared.startIfAvailable()
 game.sendNative = { native.send($0) }
 game.sendHaptic = { vd.sendHaptic($0) }
+HostSpaceDrag.shared.onHaptic = { hand in
+    let h = Data("{\"type\":\"haptic\",\"hand\":\(hand),\"dur\":40.0,\"amp\":0.45,\"freq\":0.0}".utf8)
+    var d = Data([3]); d.append(h); native.send(d)
+    vd.sendHaptic(h)
+}
 native.onConnect = { renderQueue.async { renderer.lobby?.mode2D = false; renderer.lobby?.uiInHeadset = false; renderer.lobby?.stopWindows() }; renderer.lobby?.requestResend() }
 renderer.lobby?.queue = renderQueue
 VRRecorder.shared.isGameActive = { shared.gameActive }

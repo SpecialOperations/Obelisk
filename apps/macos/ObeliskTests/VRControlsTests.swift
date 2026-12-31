@@ -33,7 +33,7 @@ final class VRControlsTests: XCTestCase {
             XCTAssertEqual(defaults.string(forKey: "obelisk.vr.overlay.shortcut"), raw)
             XCTAssertEqual(VRModel(locations: locations, defaults: defaults).overlayShortcut, binding)
         }
-        let drag: [VRSpaceDragMode] = [.off, .leftStick, .rightStick, .leftGripX, .rightGripA]
+        let drag: [VRSpaceDragMode] = [.off, .leftStick, .rightStick, .leftGripX, .rightGripA, .doubleTapB, .doubleTapY]
         for (raw, binding) in drag.enumerated() {
             vr.spaceDragMode = binding
             XCTAssertEqual(defaults.object(forKey: "obelisk.vr.spaceDragMode") as? Int, raw)
