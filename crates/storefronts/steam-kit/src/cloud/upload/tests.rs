@@ -728,6 +728,10 @@ fn upload_plans_honor_explicit_bodies_offsets_methods_and_authorities() {
     }];
     assert!(block_request(&block, b"abcdef").is_err());
     block.headers.clear();
+    block.host = "steamcloud-sgp.oss-accelerate.aliyuncs.com".into();
+    let request = block_request(&block, b"abcdef").unwrap();
+    assert_eq!(request.method(), reqwest::Method::PUT);
+    assert_eq!(request.url().host_str(), Some(block.host.as_str()));
     block.https = false;
     assert!(block_request(&block, b"abcdef").is_err());
     block.https = true;
