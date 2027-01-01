@@ -10,7 +10,9 @@
 //! signatures, clones the newest installed upstream Voile into `Voile/current`
 //! using APFS copy-on-write, applies the overlay, and syncs updated DLLs into
 //! existing Linux prefixes.
-use super::{DEVELOPMENT, Failure, Install, UNFINISHED, has_wine, newest, Offer};
+use super::{DEVELOPMENT, Failure, Install, Offer, UNFINISHED, has_wine, newest};
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +24,29 @@ use std::{
 };
 
 const USER_AGENT: &str = "Obelisk-FX";
+/// Signed overlay manifest and detached Ed25519 signature published on the
+/// latest `SpecialOperations/voile-lkd` GitHub release.
+const MANIFEST_URL: &str =
+    "https://github.com/SpecialOperations/voile-lkd/releases/latest/download/overlay-manifest.json";
+const MANIFEST_SIG_URL: &str = "https://github.com/SpecialOperations/voile-lkd/releases/latest/download/overlay-manifest.json.sig";
+/// Domain-separation prefix prepended before Ed25519 signing/verification.
+const MANIFEST_DOMAIN: &[u8] = b"obelisk-fx-overlay-manifest-v1\n";
+/// Base64 of the 32-byte Ed25519 public key whose private half lives only in
+/// the maintainer's local macOS Keychain (`ObeliskFXOverlaySigningKey`).
+const MANIFEST_PUBLIC_KEY: &str = "pSMhbgt5jKeLpb6oMmRA4oUiGZ94pf/a/3L5A0DB0Ps=";
+/// Supported overlay manifest schema version.
+const MANIFEST_FORMAT: u32 = 1;
+/// Required HTTPS release download prefix for all overlay assets.
+const OVERLAY_RELEASE_BASE: &str =
+    "https://github.com/SpecialOperations/voile-lkd/releases/download/";
+/// macOS code-signing requirement enforced on every installed arm64 Mach-O
+/// overlay binary (Apple Developer ID Team `V2HZFA9C59`).
+const MACHO_CODE_REQUIREMENT: &str =
+    "=anchor apple generic and certificate leaf[subject.OU] = V2HZFA9C59";
+/// Cached signed overlay manifest and its detached signature inside `Voile/`.
+/// Both are re-verified against `MANIFEST_PUBLIC_KEY` on every read.
+pub(super) const MANIFEST_FILE: &str = "fx-overlay-manifest.json";
+pub(super) const MANIFEST_SIG_FILE: &str = "fx-overlay-manifest.json.sig";
 /// Marker file inside `Voile/` recording that the player opted in to the
 /// optional Proton Experimental runtime.
 pub(super) const PROTON_EXPERIMENTAL_OPT_IN: &str = "proton-experimental";
@@ -32,6 +57,12 @@ pub(super) const PROTON_GE_OPT_IN: &str = "proton-ge";
 /// A `Voile/current/` directory without this marker is treated as a manual
 /// developer runtime and left untouched.
 const STAMP_FILE: &str = ".obelisk-fx-overlay.json";
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct OverlayManifest {
+    format: u32,
+    release: OverlayRelease,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct OverlayAsset {
@@ -74,39 +105,38 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// The overlay release this build of Obelisk FX installs. Its sizes and
-/// checksums ship inside the signed app, so whoever can publish a release on
-/// `voile-lkd` cannot change what a launch runs. Publishing a new overlay
-/// means updating this pin.
+/// The minimum built-in pinned overlay release for this build of Obelisk FX.
+/// Used offline and as the anti-downgrade floor for Ed25519-signed live
+/// overlay manifests published on `SpecialOperations/voile-lkd`.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.23-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.24-metalfx";
     OverlayRelease {
-        tag: "v0.1.23-metalfx".into(),
+        tag: "v0.1.24-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 364_544,
-            sha256: "3c77f42b31cd1b736094a8bc095c881a2fcb3d7ee89045437c501640c2e3e5ba".into(),
+            size: 382_672,
+            sha256: "dc806f0b81a032a286cd29176a8bbd299a6c5beede5c09ca013abf2ca8b4f57c".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
-            size: 4_209_968,
-            sha256: "5300d3ee170a28e34f704e4871b84e019e3cb599f4a2d55417f93a39ea688e74".into(),
+            size: 4_228_112,
+            sha256: "0a5559e86963662f58d2127e4345a9147b5f8138b04b0836c58e8b65b6b2bf37".into(),
         }),
         virgl_render_server: Some(OverlayAsset {
             url: format!("{BASE}/virgl_render_server-arm64"),
-            size: 1_630_480,
-            sha256: "0f974be4568b3341e1a78be52b21a24f300cc8db60a8fa8fbd32542b08e022b9".into(),
+            size: 1_648_624,
+            sha256: "43f1d8a172c1baa68eb7e0bb149320b3f936bdea58160c839710f98b026099aa".into(),
         }),
         libvirglrenderer: Some(OverlayAsset {
             url: format!("{BASE}/libvirglrenderer.1.dylib-arm64"),
-            size: 2_062_032,
-            sha256: "e5f37e61577a579960740065d89f79c0960003e9fa9478efeaeeac5d6416ad72".into(),
+            size: 2_080_192,
+            sha256: "9a210cc2c51b5654b3ffa5b9e33c5912739b6d30ac8866179c7588fd7b361fb8".into(),
         }),
         dxmt_native: Some(OverlayAsset {
             url: format!("{BASE}/dxmt-native-arm64"),
-            size: 30_162_832,
-            sha256: "04a89ab5721cbbc2c1923b0c1325f955014a1c2aeb0efd6ace38aebea80091f5".into(),
+            size: 30_180_976,
+            sha256: "16b74dd14d766eeebc987fb0c256d7c2aeb6ef2a1e60828b9f743fd1b8761afa".into(),
         }),
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
@@ -134,6 +164,14 @@ fn built_in() -> OverlayRelease {
             sha256: "0be02e1f4bb5e38c13a8aa0858a8dfbbb4da7883add48b1be3c233d65d3ebd68".into(),
         }),
     }
+}
+
+fn tag_version_key(tag: &str) -> Vec<u64> {
+    let trimmed = tag.trim_start_matches('v');
+    let core = trimmed.split('-').next().unwrap_or(trimmed);
+    core.split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
 }
 
 fn disabled() -> bool {
@@ -217,8 +255,9 @@ impl OptionalProton {
         dir_size_bytes(&dir)
     }
 
-    fn download_bytes(self) -> u64 {
-        self.asset(&built_in()).map_or(0, |asset| asset.size)
+    fn download_bytes(self, voile_root: &Path) -> u64 {
+        let rel = wanted(voile_root);
+        self.asset(&rel).map_or(0, |asset| asset.size)
     }
 
     fn update_stamp(self, voile_root: &Path, installed: bool) {
@@ -270,7 +309,8 @@ impl OptionalProton {
             return Ok(());
         };
 
-        let rel = built_in();
+        refresh(voile_root).await;
+        let rel = wanted(voile_root);
         let asset = self.asset(&rel).ok_or(Failure::Download)?.clone();
 
         fs::create_dir_all(voile_root)?;
@@ -387,8 +427,8 @@ pub fn proton_experimental_disk_bytes(voile_root: &Path) -> u64 {
 
 /// Compressed archive size in bytes for the optional Proton Experimental
 /// runtime in the current overlay release.
-pub fn proton_experimental_download_bytes() -> u64 {
-    OptionalProton::Experimental.download_bytes()
+pub fn proton_experimental_download_bytes(voile_root: &Path) -> u64 {
+    OptionalProton::Experimental.download_bytes(voile_root)
 }
 
 /// Removes the installed Proton Experimental runtime from disk to reclaim
@@ -428,8 +468,8 @@ pub fn proton_ge_disk_bytes(voile_root: &Path) -> u64 {
 
 /// Compressed archive size in bytes for the optional Proton-GE runtime in the
 /// current overlay release.
-pub fn proton_ge_download_bytes() -> u64 {
-    OptionalProton::Ge.download_bytes()
+pub fn proton_ge_download_bytes(voile_root: &Path) -> u64 {
+    OptionalProton::Ge.download_bytes(voile_root)
 }
 
 /// Removes the installed Proton-GE runtime from disk to reclaim storage space
@@ -447,6 +487,180 @@ pub async fn install_proton_ge(voile_root: &Path) -> Result<(), Failure> {
 fn read_stamp(current_dir: &Path) -> Option<OverlayStamp> {
     let bytes = fs::read(current_dir.join(STAMP_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_asset_for_tag(asset: &OverlayAsset, expected_prefix: &str) -> bool {
+    let Some(filename) = asset.url.strip_prefix(expected_prefix) else {
+        return false;
+    };
+    !filename.is_empty()
+        && !filename.contains('/')
+        && !filename.contains("..")
+        && asset.size > 0
+        && is_valid_sha256(&asset.sha256)
+}
+
+fn is_valid_release(rel: &OverlayRelease) -> bool {
+    if rel.tag.is_empty() || rel.tag.contains('/') || rel.tag.contains("..") {
+        return false;
+    }
+    let prefix = format!("{OVERLAY_RELEASE_BASE}{}/", rel.tag);
+    let ok = |a: &OverlayAsset| is_valid_asset_for_tag(a, &prefix);
+    ok(&rel.wsd)
+        && rel.fexdarwin_run.as_ref().is_none_or(ok)
+        && rel.virgl_render_server.as_ref().is_none_or(ok)
+        && rel.libvirglrenderer.as_ref().is_none_or(ok)
+        && rel.dxmt_native.as_ref().is_none_or(ok)
+        && rel.neptune_windows.as_ref().is_none_or(ok)
+        && rel.gst_rtsp_root.as_ref().is_none_or(ok)
+        && rel.wine_media_clipboard.as_ref().is_none_or(ok)
+        && rel.proton_experimental.as_ref().is_none_or(ok)
+        && rel.proton_ge.as_ref().is_none_or(ok)
+}
+
+fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_b64: &[u8],
+    public_key_b64: &str,
+) -> bool {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let (Ok(key), Ok(signature)) = (
+        base64.decode(public_key_b64),
+        base64.decode(signature_b64.trim_ascii()),
+    ) else {
+        return false;
+    };
+    let mut payload = Vec::with_capacity(MANIFEST_DOMAIN.len() + manifest_bytes.len());
+    payload.extend_from_slice(MANIFEST_DOMAIN);
+    payload.extend_from_slice(manifest_bytes);
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(&payload, &signature)
+        .is_ok()
+}
+
+fn parse_verified_manifest(
+    manifest_bytes: &[u8],
+    signature_b64: &[u8],
+    public_key_b64: &str,
+) -> Option<OverlayRelease> {
+    if !verify_manifest_signature(manifest_bytes, signature_b64, public_key_b64) {
+        return None;
+    }
+    let manifest: OverlayManifest = serde_json::from_slice(manifest_bytes).ok()?;
+    if manifest.format != MANIFEST_FORMAT || !is_valid_release(&manifest.release) {
+        return None;
+    }
+    Some(manifest.release)
+}
+
+fn read_verified_manifest_with_key(
+    voile_root: &Path,
+    public_key_b64: &str,
+) -> Option<OverlayRelease> {
+    let manifest_bytes = fs::read(voile_root.join(MANIFEST_FILE)).ok()?;
+    let sig_bytes = fs::read(voile_root.join(MANIFEST_SIG_FILE)).ok()?;
+    parse_verified_manifest(&manifest_bytes, &sig_bytes, public_key_b64)
+}
+
+/// The overlay release Obelisk FX wants installed: the Ed25519-verified cached
+/// manifest when strictly newer than the built-in pin (and never older than an
+/// already-verified installed stamp), else the built-in pin.
+pub(crate) fn wanted(voile_root: &Path) -> OverlayRelease {
+    wanted_with_key(voile_root, MANIFEST_PUBLIC_KEY)
+}
+
+fn wanted_with_key(voile_root: &Path, public_key_b64: &str) -> OverlayRelease {
+    let fallback = built_in();
+    let installed_verified_key = read_stamp(&voile_root.join(DEVELOPMENT))
+        .filter(|s| s.pinned)
+        .map(|s| tag_version_key(&s.tag));
+    match read_verified_manifest_with_key(voile_root, public_key_b64) {
+        Some(cached)
+            if tag_version_key(&cached.tag) > tag_version_key(&fallback.tag)
+                && installed_verified_key
+                    .as_ref()
+                    .is_none_or(|cur| tag_version_key(&cached.tag) >= *cur) =>
+        {
+            cached
+        }
+        _ => fallback,
+    }
+}
+
+/// Fetches the latest signed overlay manifest and its detached Ed25519
+/// signature from `SpecialOperations/voile-lkd`, verifies the signature
+/// against `MANIFEST_PUBLIC_KEY` and enforces monotonic versioning, then
+/// caches both files inside `Voile/`. Silently keeps the previous cache or
+/// built-in pin on network error, invalid signature, or downgrade attempt.
+pub(crate) async fn refresh(voile_root: &Path) {
+    if disabled() {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(6))
+        .timeout(Duration::from_secs(12))
+        .build()
+    else {
+        return;
+    };
+    let fetch = |url: &'static str| {
+        let client = client.clone();
+        async move {
+            client
+                .get(url)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .bytes()
+                .await
+                .ok()
+                .map(|b| b.to_vec())
+        }
+    };
+    let (manifest_bytes, sig_bytes) = tokio::join!(fetch(MANIFEST_URL), fetch(MANIFEST_SIG_URL));
+    if let (Some(manifest_bytes), Some(sig_bytes)) = (manifest_bytes, sig_bytes) {
+        let _ = store_verified_manifest(
+            voile_root,
+            &manifest_bytes,
+            &sig_bytes,
+            MANIFEST_PUBLIC_KEY,
+        );
+    }
+}
+
+fn store_verified_manifest(
+    voile_root: &Path,
+    manifest_bytes: &[u8],
+    sig_bytes: &[u8],
+    public_key_b64: &str,
+) -> bool {
+    let Some(rel) = parse_verified_manifest(manifest_bytes, sig_bytes, public_key_b64) else {
+        return false;
+    };
+    let new_key = tag_version_key(&rel.tag);
+    if new_key < tag_version_key(&built_in().tag) {
+        return false;
+    }
+    if let Some(prev) = read_verified_manifest_with_key(voile_root, public_key_b64)
+        && new_key < tag_version_key(&prev.tag)
+    {
+        return false;
+    }
+    if let Some(stamp) = read_stamp(&voile_root.join(DEVELOPMENT)).filter(|s| s.pinned)
+        && new_key < tag_version_key(&stamp.tag)
+    {
+        return false;
+    }
+    crate::remote::keep(&voile_root.join(MANIFEST_FILE), manifest_bytes).is_ok()
+        && crate::remote::keep(&voile_root.join(MANIFEST_SIG_FILE), sig_bytes).is_ok()
 }
 
 /// Whether the Obelisk FX runtime overlay should be installed or updated in
@@ -469,7 +683,7 @@ pub(crate) fn needs_install(voile_root: &Path) -> bool {
             // Manual developer runtime (e.g., install-dev.sh or manual script): never clobber.
             return false;
         };
-        let wanted = built_in();
+        let wanted = wanted(voile_root);
         let base_matches = base_name.as_deref().is_none_or(|b| b == stamp.base_voile);
         let wsd_present = current.join("linux/engine/wsd").is_file();
         let pe_ok = !proton_experimental_enabled(voile_root)
@@ -545,7 +759,7 @@ pub(crate) async fn install(
         return Ok(());
     }
 
-    let overlay = built_in();
+    let overlay = wanted(voile_root);
     let already_has_managed = is_managed(voile_root);
 
     let neptune_ok = matches_neptune(&base_dir);
@@ -864,6 +1078,8 @@ fn run_cmd(program: &str, args: &[&Path]) -> Result<(), Failure> {
 fn verify_macho_codesign(path: &Path) -> Result<(), Failure> {
     let status = std::process::Command::new("/usr/bin/codesign")
         .arg("--verify")
+        .arg("-R")
+        .arg(MACHO_CODE_REQUIREMENT)
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1279,6 +1495,7 @@ mod tests {
     #[test]
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
+        assert!(is_valid_release(&rel));
         for asset in [
             Some(&rel.wsd),
             rel.fexdarwin_run.as_ref(),
@@ -1292,12 +1509,12 @@ mod tests {
             rel.proton_ge.as_ref(),
         ] {
             let asset = asset.expect("the pin names every asset");
-            assert!(asset.url.starts_with("https://github.com/SpecialOperations/voile-lkd/"));
+            assert!(asset.url.starts_with(OVERLAY_RELEASE_BASE));
             assert!(asset.size > 0);
             assert_eq!(asset.sha256.len(), 64, "{}", asset.url);
             assert!(asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }
-        assert_eq!(rel.tag, "v0.1.23-metalfx");
+        assert_eq!(rel.tag, "v0.1.24-metalfx");
         assert!(rel.dxmt_native.is_some());
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
@@ -1506,7 +1723,7 @@ mod tests {
         assert!(!proton_experimental_enabled(&root));
         assert!(!proton_experimental_installed(&root));
         assert_eq!(proton_experimental_disk_bytes(&root), 0);
-        assert!(proton_experimental_download_bytes() > 0);
+        assert!(proton_experimental_download_bytes(&root) > 0);
 
         // Managed current without Proton Experimental is up-to-date while opt-in is OFF.
         fs::create_dir_all(root.join("current/bin")).unwrap();
@@ -1651,5 +1868,98 @@ mod tests {
             fs::read_link(fw.join("dxmt-native")).unwrap(),
             Path::new("Versions/Current/dxmt-native")
         );
+    }
+
+    fn sign_test_manifest(
+        pair: &aws_lc_rs::signature::Ed25519KeyPair,
+        release: &OverlayRelease,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let manifest = OverlayManifest {
+            format: MANIFEST_FORMAT,
+            release: release.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let mut payload = Vec::with_capacity(MANIFEST_DOMAIN.len() + bytes.len());
+        payload.extend_from_slice(MANIFEST_DOMAIN);
+        payload.extend_from_slice(&bytes);
+        let sig = pair.sign(&payload);
+        let sig_b64 = base64::engine::general_purpose::STANDARD.encode(sig.as_ref());
+        (bytes, format!("{sig_b64}\n").into_bytes())
+    }
+
+    fn release_for_tag(tag: &str) -> OverlayRelease {
+        let mut rel = built_in();
+        let old_base = format!("{OVERLAY_RELEASE_BASE}{}/", rel.tag);
+        let new_base = format!("{OVERLAY_RELEASE_BASE}{tag}/");
+        rel.tag = tag.into();
+        let rewrite = |a: &mut OverlayAsset| {
+            a.url = a.url.replace(&old_base, &new_base);
+        };
+        rewrite(&mut rel.wsd);
+        for opt in [
+            &mut rel.fexdarwin_run,
+            &mut rel.virgl_render_server,
+            &mut rel.libvirglrenderer,
+            &mut rel.dxmt_native,
+            &mut rel.neptune_windows,
+            &mut rel.gst_rtsp_root,
+            &mut rel.wine_media_clipboard,
+            &mut rel.proton_experimental,
+            &mut rel.proton_ge,
+        ] {
+            if let Some(a) = opt.as_mut() {
+                rewrite(a);
+            }
+        }
+        rel
+    }
+
+    #[test]
+    fn signed_overlay_manifest_enforces_signature_origin_and_monotonic_version() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap();
+        let wrong_pair = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let pub_b64 = base64.encode(pair.public_key().as_ref());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Voile");
+        fake_base_voile(&root, "v26.3.0-26");
+
+        // Valid signed newer manifest is stored and selected by wanted_with_key.
+        let newer = release_for_tag("v0.1.99-metalfx");
+        let (manifest_bytes, sig_bytes) = sign_test_manifest(&pair, &newer);
+        assert!(store_verified_manifest(&root, &manifest_bytes, &sig_bytes, &pub_b64));
+        assert_eq!(wanted_with_key(&root, &pub_b64).tag, "v0.1.99-metalfx");
+
+        // Tampering with the cached manifest on disk fails re-verification on read.
+        let mut tampered = manifest_bytes.clone();
+        tampered.push(b' ');
+        fs::write(root.join(MANIFEST_FILE), &tampered).unwrap();
+        assert_eq!(wanted_with_key(&root, &pub_b64).tag, built_in().tag);
+
+        // Restore valid v0.1.99 cache, then verify remove_replaced preserves both files.
+        assert!(store_verified_manifest(&root, &manifest_bytes, &sig_bytes, &pub_b64));
+        crate::voile::remove_replaced(&root);
+        assert!(root.join(MANIFEST_FILE).is_file());
+        assert!(root.join(MANIFEST_SIG_FILE).is_file());
+
+        // A valid signature from a different key is rejected.
+        let (wrong_bytes, wrong_sig) = sign_test_manifest(&wrong_pair, &release_for_tag("v0.2.0-metalfx"));
+        assert!(!store_verified_manifest(&root, &wrong_bytes, &wrong_sig, &pub_b64));
+        assert_eq!(wanted_with_key(&root, &pub_b64).tag, "v0.1.99-metalfx");
+
+        // A legitimately signed older tag cannot downgrade past v0.1.99 or built_in().
+        let (older_bytes, older_sig) = sign_test_manifest(&pair, &release_for_tag("v0.1.50-metalfx"));
+        assert!(!store_verified_manifest(&root, &older_bytes, &older_sig, &pub_b64));
+        let (below_pin_bytes, below_pin_sig) =
+            sign_test_manifest(&pair, &release_for_tag("v0.1.20-metalfx"));
+        assert!(!store_verified_manifest(&root, &below_pin_bytes, &below_pin_sig, &pub_b64));
+
+        // Even a signed manifest pointing at an external host or mismatched tag is rejected.
+        let mut bad_url = release_for_tag("v0.2.1-metalfx");
+        bad_url.wsd.url = "https://evil.example/wsd-arm64".into();
+        let (bad_bytes, bad_sig) = sign_test_manifest(&pair, &bad_url);
+        assert!(!store_verified_manifest(&root, &bad_bytes, &bad_sig, &pub_b64));
     }
 }
