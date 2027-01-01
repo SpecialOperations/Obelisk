@@ -297,7 +297,7 @@ fn an_ownership_token_lives_as_long_as_its_prepared_game() {
     );
     assert_eq!(fs::read(&token).unwrap(), b"ownership");
     let host = Host {
-        _ownership: started.kept,
+        _ownership: started.kept.map(|folder| Ownership::hold(folder).unwrap()),
         relaunch: None,
     };
     assert!(token.exists());
@@ -473,4 +473,37 @@ fn an_epic_configuration_keeps_the_names_its_cloud_record_persists_and_still_loa
     assert_eq!((loaded.title.as_str(), loaded.prefix), ("", None));
     older["added_later"] = true.into();
     assert!(serde_json::from_value::<Configuration>(older).is_err());
+}
+
+#[test]
+fn a_later_launch_removes_the_tokens_of_killed_launches_only() {
+    let parent = tempfile::tempdir().unwrap();
+    let token = |settled: bool| {
+        let (folder, path) =
+            crate::files::private_temp_file(parent.path(), ".obelisk-", OWNERSHIP, b"token")
+                .unwrap();
+        if settled {
+            let made = std::time::SystemTime::now() - 2 * SETTLED;
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(made)
+                .unwrap();
+        }
+        folder
+    };
+    let held = token(true);
+    let running = held.path().to_owned();
+    let _held = Ownership::hold(held).unwrap();
+    let starting = token(false).keep();
+    let killed = token(true).keep();
+    // Another launch's folder, which holds no token.
+    let other = parent.path().join("obelisk-xbox-1");
+    fs::create_dir(&other).unwrap();
+
+    sweep(parent.path());
+
+    assert!(running.exists() && starting.exists() && other.exists());
+    assert!(!killed.exists());
 }

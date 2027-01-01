@@ -174,7 +174,9 @@ impl Services for FakeXbox {
         fs::write(folder.join("Game.exe"), crate::wine::tests::pe())?;
         Ok(())
     }
-    fn host(&self, socket: &Path) -> Result<FakeHost> {
+    fn host(&self, socket: &Path, application: Option<Application>) -> Result<FakeHost> {
+        // The installation's configuration names it.
+        assert_eq!(application.unwrap().client_id, "000000004C12AE6F");
         record(&fixture_directory().0, "host");
         Ok(FakeHost {
             _listener: std::os::unix::net::UnixListener::bind(socket)?,

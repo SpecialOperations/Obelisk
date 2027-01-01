@@ -49,7 +49,7 @@ use xodus::{
 use crate::{XboxError, http::Refusal};
 
 /// The Microsoft account client Xodus signs in as: the Xbox app's.
-const CLIENT_ID: &str = "000000004424da1f";
+pub(crate) const CLIENT_ID: &str = "000000004424da1f";
 /// The scope of the ticket Xbox Live's user authentication takes.
 const USER_AUTH_SCOPE: &str = "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0";
 /// The token broker, whose ticket renews the account's own.

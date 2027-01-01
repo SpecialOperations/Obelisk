@@ -19,15 +19,16 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 
 use crate::{
     XboxError,
+    client::Application,
     content::{HEADER_FILE, installed_path},
     http,
     upstream::{
-        Account, FRAME_MAGIC, Package, RuntimeRequest, SignInTickets, runtime_request,
+        Account, CLIENT_ID, FRAME_MAGIC, Package, RuntimeRequest, SignInTickets, runtime_request,
         tickets_payload,
     },
 };
@@ -103,9 +104,10 @@ impl Player {
 
     /// Answers the game's runtime at `socket`, a path in a private folder,
     /// until the returned host is dropped: the runtime asks the tickets it
-    /// signs the player in with there, as it asks Xodus's own service.
-    pub fn host(&self, socket: &Path) -> Result<Host, XboxError> {
-        Host::of(self.account.clone(), socket)
+    /// signs the player in with there, as it asks Xodus's own service. Only
+    /// the tickets of `application`, the game's own, are given out.
+    pub fn host(&self, socket: &Path, application: Option<Application>) -> Result<Host, XboxError> {
+        Host::of(self.account.clone(), socket, application)
     }
 }
 
@@ -138,18 +140,28 @@ pub struct Host {
 }
 
 impl Host {
-    /// Answers the runtime at `socket` with the tickets `account` holds.
-    fn of(account: impl Tickets, socket: &Path) -> Result<Self, XboxError> {
+    /// Answers the runtime at `socket` with the tickets `account` holds for
+    /// `application`.
+    fn of(
+        account: impl Tickets,
+        socket: &Path,
+        application: Option<Application>,
+    ) -> Result<Self, XboxError> {
         // Only the folder's owner reaches the socket, and is answered.
         let owner = socket
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
             .metadata()?
             .uid();
+        // No game is the Xbox app, whose tickets open all of Xbox Live.
+        let application =
+            application.filter(|game| !game.client_id.eq_ignore_ascii_case(CLIENT_ID));
         let listener = UnixListener::bind(socket)?;
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
         let serving = tokio::spawn(async move {
             let connections = Arc::new(Semaphore::new(CONNECTIONS));
+            // Dropped with the host, so no connection outlives the game.
+            let mut served = JoinSet::new();
             loop {
                 let Ok(permit) = connections.clone().acquire_owned().await else {
                     return;
@@ -160,10 +172,12 @@ impl Host {
                 if stream.peer_cred().map(|peer| peer.uid()).ok() != Some(owner) {
                     continue;
                 }
+                while served.try_join_next().is_some() {}
                 let account = account.clone();
-                tokio::spawn(async move {
+                let application = application.clone();
+                served.spawn(async move {
                     let _permit = permit;
-                    let _ = serve(stream, &account).await;
+                    let _ = serve(stream, &account, application.as_ref()).await;
                 });
             }
         });
@@ -183,7 +197,11 @@ impl Drop for Host {
 
 /// Answers the frames of one connection until it closes or says what no
 /// runtime says.
-async fn serve(mut stream: UnixStream, account: &impl Tickets) -> io::Result<()> {
+async fn serve(
+    mut stream: UnixStream,
+    account: &impl Tickets,
+    application: Option<&Application>,
+) -> io::Result<()> {
     loop {
         let mut header = [0; 8];
         stream.read_exact(&mut header).await?;
@@ -200,26 +218,29 @@ async fn serve(mut stream: UnixStream, account: &impl Tickets) -> io::Result<()>
             RuntimeRequest::Tickets {
                 client_id,
                 full_trust,
-            } => (
-                TICKETS_ANSWER,
-                // An empty answer tells the runtime no ticket came.
-                tickets(account, &client_id, full_trust)
-                    .await
-                    .unwrap_or_default(),
-            ),
+            } => {
+                let asked = Application {
+                    client_id,
+                    full_trust,
+                };
+                // An empty answer tells the runtime no ticket came. Any
+                // process of the player's can connect, so the game's own
+                // application is the only one answered.
+                let payload = match application == Some(&asked) {
+                    true => tickets(account, &asked).await.unwrap_or_default(),
+                    false => Vec::new(),
+                };
+                (TICKETS_ANSWER, payload)
+            }
             RuntimeRequest::Unknown => return Err(io::ErrorKind::InvalidData.into()),
         };
         stream.write_all(&frame(answer, &payload)?).await?;
     }
 }
 
-/// The payload that answers a request for the tickets of the application
-/// `client_id` names.
-async fn tickets(
-    account: &impl Tickets,
-    client_id: &str,
-    full_trust: bool,
-) -> Result<Vec<u8>, XboxError> {
+/// The payload that answers a request for the tickets of `application`.
+async fn tickets(account: &impl Tickets, application: &Application) -> Result<Vec<u8>, XboxError> {
+    let client_id = &application.client_id;
     // The application names a request to Microsoft.
     let named = !client_id.is_empty()
         && client_id.len() <= 64
@@ -229,7 +250,7 @@ async fn tickets(
     if !named {
         return Err(XboxError::Protocol);
     }
-    tickets_payload(account.tickets(client_id, full_trust).await?)
+    tickets_payload(account.tickets(client_id, application.full_trust).await?)
 }
 
 /// A frame of the runtime's protocol: its magic, its type and its payload's

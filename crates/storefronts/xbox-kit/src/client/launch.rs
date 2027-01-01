@@ -25,7 +25,15 @@ pub struct InstalledLaunch {
     pub installation: Installation,
     /// The Microsoft account application the game signs its player in as,
     /// when its configuration names one.
-    pub msa_app_id: Option<String>,
+    pub application: Option<Application>,
+}
+
+/// A Microsoft account application, as a game's configuration names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Application {
+    pub client_id: String,
+    /// Whether the game asks its tickets with full trust.
+    pub full_trust: bool,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +42,8 @@ struct Config {
     executables: Executables,
     #[serde(rename = "MSAAppId", default)]
     msa_app_id: Option<String>,
+    #[serde(rename = "MSAFullTrust", default)]
+    msa_full_trust: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -106,7 +116,14 @@ pub fn installed_launch(product_id: &str, directory: &Path) -> Result<InstalledL
     Ok(InstalledLaunch {
         target,
         installation,
-        msa_app_id: config.msa_app_id.filter(|id| !id.is_empty()),
+        application: config
+            .msa_app_id
+            .filter(|id| !id.is_empty())
+            .map(|client_id| Application {
+                client_id,
+                // The values the runtime of Voile's Wine reads as true.
+                full_trust: matches!(config.msa_full_trust.as_deref(), Some("true" | "1")),
+            }),
     })
 }
 
@@ -191,7 +208,13 @@ mod tests {
             program.parent().unwrap().to_string_lossy()
         );
         assert!(launch.target.arguments.is_empty());
-        assert_eq!(launch.msa_app_id.as_deref(), Some("000000004C12AE6F"));
+        assert_eq!(
+            launch.application,
+            Some(Application {
+                client_id: "000000004C12AE6F".into(),
+                full_trust: false,
+            })
+        );
         assert_eq!(launch.installation.version_id, "build-1");
     }
 
@@ -202,7 +225,29 @@ mod tests {
         let root = installation(Some(config));
         let launch = installed_launch("BQVQTL3PCH05", root.path()).unwrap();
         assert!(launch.target.executable.ends_with("Binaries/NMS.exe"));
-        assert_eq!(launch.msa_app_id, None);
+        assert_eq!(launch.application, None);
+    }
+
+    #[test]
+    fn full_trust_is_what_the_configuration_says_as_the_runtime_reads_it() {
+        for (value, full_trust) in [
+            ("true", true),
+            ("1", true),
+            ("false", false),
+            ("yes", false),
+        ] {
+            let config = CONFIG_XML.replace(
+                "</MSAAppId>",
+                &format!("</MSAAppId><MSAFullTrust>{value}</MSAFullTrust>"),
+            );
+            let root = installation(Some(&config));
+            let launch = installed_launch("BQVQTL3PCH05", root.path()).unwrap();
+            assert_eq!(
+                launch.application.unwrap().full_trust,
+                full_trust,
+                "{value}"
+            );
+        }
     }
 
     #[test]
