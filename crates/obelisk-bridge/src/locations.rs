@@ -114,7 +114,7 @@ fn read_proton_experimental_status(voile: &Path) -> ProtonRuntimeStatus {
         enabled: game_runtime::voile::proton_experimental_enabled(voile),
         installed: game_runtime::voile::proton_experimental_installed(voile),
         installed_bytes: game_runtime::voile::proton_experimental_disk_bytes(voile),
-        download_bytes: game_runtime::voile::proton_experimental_download_bytes(voile),
+        download_bytes: game_runtime::voile::proton_experimental_download_bytes(),
     }
 }
 
@@ -123,7 +123,7 @@ fn read_proton_ge_status(voile: &Path) -> ProtonRuntimeStatus {
         enabled: game_runtime::voile::proton_ge_enabled(voile),
         installed: game_runtime::voile::proton_ge_installed(voile),
         installed_bytes: game_runtime::voile::proton_ge_disk_bytes(voile),
-        download_bytes: game_runtime::voile::proton_ge_download_bytes(voile),
+        download_bytes: game_runtime::voile::proton_ge_download_bytes(),
     }
 }
 

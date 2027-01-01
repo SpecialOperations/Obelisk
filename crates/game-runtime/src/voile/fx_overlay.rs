@@ -21,10 +21,7 @@ use std::{
     time::Duration,
 };
 
-const RELEASES_API: &str = "https://api.github.com/repos/SpecialOperations/voile-lkd/releases/latest";
 const USER_AGENT: &str = "Obelisk-FX";
-/// Cached overlay release metadata inside `Voile/`.
-pub(super) const FEED_FILE: &str = "fx-overlay-feed.json";
 /// Marker file inside `Voile/` recording that the player opted in to the
 /// optional Proton Experimental runtime.
 pub(super) const PROTON_EXPERIMENTAL_OPT_IN: &str = "proton-experimental";
@@ -66,6 +63,10 @@ pub(crate) struct OverlayRelease {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct OverlayStamp {
     tag: String,
+    /// Checked against the pin. Builds up to 0.7.2 checked an overlay only
+    /// against its own release, so what they installed is downloaded again.
+    #[serde(default)]
+    pinned: bool,
     base_voile: String,
     #[serde(default)]
     proton_experimental: bool,
@@ -73,18 +74,19 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.21-metalfx` so Obelisk FX can download
-/// and verify the runtime overlay directly from GitHub release assets even if
-/// GitHub's REST API is rate-limited.
+/// The overlay release this build of Obelisk FX installs. Its sizes and
+/// checksums ship inside the signed app, so whoever can publish a release on
+/// `voile-lkd` cannot change what a launch runs. Publishing a new overlay
+/// means updating this pin.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.21-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.23-metalfx";
     OverlayRelease {
-        tag: "v0.1.21-metalfx".into(),
+        tag: "v0.1.23-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 341_728,
-            sha256: "8bdafb2526f9ee763ee86fcaf3936a25f98360520cd302c7c3d613279bc01d0c".into(),
+            size: 364_544,
+            sha256: "3c77f42b31cd1b736094a8bc095c881a2fcb3d7ee89045437c501640c2e3e5ba".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
@@ -118,28 +120,20 @@ fn built_in() -> OverlayRelease {
         }),
         wine_media_clipboard: Some(OverlayAsset {
             url: format!("{BASE}/wine-media-clipboard-x86_64.tar.gz"),
-            size: 5_686_275,
-            sha256: "a264bbc747eeebfdb4aa37ba48a0d8bb5bd84ecf7bf0dbb97d2ecc4b623e54bb".into(),
+            size: 5_689_919,
+            sha256: "f38a6fbdb1116e0788884f4b3dc16fa40b1289a3cd18a11c24b564d7efbe5688".into(),
         }),
         proton_experimental: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-experimental-x86_64.tar.gz"),
-            size: 153_250_741,
-            sha256: "51b050c47e51fe86a88c42862512d4de736185f7f64c56a222858600fa8da6ad".into(),
+            size: 153_325_056,
+            sha256: "0d2eaa6777c60fd2fced70aba268357492000ec9c5b9a10b888da9e41904beec".into(),
         }),
         proton_ge: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-ge-x86_64.tar.gz"),
-            size: 143_621_856,
-            sha256: "cb82906f90515f99acbe7951103949bef8427925b6dac5419f4b43aecaa9fad1".into(),
+            size: 143_684_127,
+            sha256: "0be02e1f4bb5e38c13a8aa0858a8dfbbb4da7883add48b1be3c233d65d3ebd68".into(),
         }),
     }
-}
-
-fn tag_version_key(tag: &str) -> Vec<u64> {
-    let trimmed = tag.trim_start_matches('v');
-    let core = trimmed.split('-').next().unwrap_or(trimmed);
-    core.split('.')
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
 }
 
 fn disabled() -> bool {
@@ -223,9 +217,8 @@ impl OptionalProton {
         dir_size_bytes(&dir)
     }
 
-    fn download_bytes(self, voile_root: &Path) -> u64 {
-        let rel = wanted(voile_root);
-        self.asset(&rel).map_or(0, |asset| asset.size)
+    fn download_bytes(self) -> u64 {
+        self.asset(&built_in()).map_or(0, |asset| asset.size)
     }
 
     fn update_stamp(self, voile_root: &Path, installed: bool) {
@@ -277,8 +270,7 @@ impl OptionalProton {
             return Ok(());
         };
 
-        refresh(voile_root).await;
-        let rel = wanted(voile_root);
+        let rel = built_in();
         let asset = self.asset(&rel).ok_or(Failure::Download)?.clone();
 
         fs::create_dir_all(voile_root)?;
@@ -395,8 +387,8 @@ pub fn proton_experimental_disk_bytes(voile_root: &Path) -> u64 {
 
 /// Compressed archive size in bytes for the optional Proton Experimental
 /// runtime in the current overlay release.
-pub fn proton_experimental_download_bytes(voile_root: &Path) -> u64 {
-    OptionalProton::Experimental.download_bytes(voile_root)
+pub fn proton_experimental_download_bytes() -> u64 {
+    OptionalProton::Experimental.download_bytes()
 }
 
 /// Removes the installed Proton Experimental runtime from disk to reclaim
@@ -436,8 +428,8 @@ pub fn proton_ge_disk_bytes(voile_root: &Path) -> u64 {
 
 /// Compressed archive size in bytes for the optional Proton-GE runtime in the
 /// current overlay release.
-pub fn proton_ge_download_bytes(voile_root: &Path) -> u64 {
-    OptionalProton::Ge.download_bytes(voile_root)
+pub fn proton_ge_download_bytes() -> u64 {
+    OptionalProton::Ge.download_bytes()
 }
 
 /// Removes the installed Proton-GE runtime from disk to reclaim storage space
@@ -455,49 +447,6 @@ pub async fn install_proton_ge(voile_root: &Path) -> Result<(), Failure> {
 fn read_stamp(current_dir: &Path) -> Option<OverlayStamp> {
     let bytes = fs::read(current_dir.join(STAMP_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
-}
-
-fn read_cached_feed(voile_root: &Path) -> Option<OverlayRelease> {
-    let bytes = fs::read(voile_root.join(FEED_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-/// The overlay release Obelisk FX wants to have installed: the cached latest
-/// release from `SpecialOperations/voile-lkd` when newer than the built-in pin,
-/// else the built-in pin.
-pub(crate) fn wanted(voile_root: &Path) -> OverlayRelease {
-    let fallback = built_in();
-    match read_cached_feed(voile_root) {
-        Some(cached)
-            if is_valid_release(&cached)
-                && tag_version_key(&cached.tag) > tag_version_key(&fallback.tag) =>
-        {
-            cached
-        }
-        _ => fallback,
-    }
-}
-
-fn is_valid_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_valid_asset(asset: &OverlayAsset) -> bool {
-    asset.url.starts_with("https://") && asset.size > 0 && is_valid_sha256(&asset.sha256)
-}
-
-fn is_valid_release(rel: &OverlayRelease) -> bool {
-    !rel.tag.is_empty()
-        && is_valid_asset(&rel.wsd)
-        && rel.fexdarwin_run.as_ref().is_none_or(is_valid_asset)
-        && rel.virgl_render_server.as_ref().is_none_or(is_valid_asset)
-        && rel.libvirglrenderer.as_ref().is_none_or(is_valid_asset)
-        && rel.dxmt_native.as_ref().is_none_or(is_valid_asset)
-        && rel.neptune_windows.as_ref().is_none_or(is_valid_asset)
-        && rel.gst_rtsp_root.as_ref().is_none_or(is_valid_asset)
-        && rel.wine_media_clipboard.as_ref().is_none_or(is_valid_asset)
-        && rel.proton_experimental.as_ref().is_none_or(is_valid_asset)
-        && rel.proton_ge.as_ref().is_none_or(is_valid_asset)
 }
 
 /// Whether the Obelisk FX runtime overlay should be installed or updated in
@@ -520,7 +469,7 @@ pub(crate) fn needs_install(voile_root: &Path) -> bool {
             // Manual developer runtime (e.g., install-dev.sh or manual script): never clobber.
             return false;
         };
-        let wanted = wanted(voile_root);
+        let wanted = built_in();
         let base_matches = base_name.as_deref().is_none_or(|b| b == stamp.base_voile);
         let wsd_present = current.join("linux/engine/wsd").is_file();
         let pe_ok = !proton_experimental_enabled(voile_root)
@@ -529,7 +478,7 @@ pub(crate) fn needs_install(voile_root: &Path) -> bool {
         let ge_ok = !proton_ge_enabled(voile_root)
             || wanted.proton_ge.is_none()
             || (stamp.proton_ge && proton_ge_installed(voile_root));
-        !(stamp.tag == wanted.tag && base_matches && wsd_present && pe_ok && ge_ok)
+        !(stamp.pinned && stamp.tag == wanted.tag && base_matches && wsd_present && pe_ok && ge_ok)
     } else {
         // No Voile/current yet: apply overlay as soon as a base Voile with Linux engine exists.
         base_name.is_some_and(|name| {
@@ -539,126 +488,6 @@ pub(crate) fn needs_install(voile_root: &Path) -> bool {
                 .is_file()
         })
     }
-}
-
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    assets: Vec<GitHubAsset>,
-}
-
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    size: u64,
-    browser_download_url: String,
-}
-
-/// Refreshes `Voile/fx-overlay-feed.json` from `SpecialOperations/voile-lkd`
-/// latest release. Silently keeps the previous cache or built-in fallback on
-/// network errors or rate limits.
-pub(crate) async fn refresh(voile_root: &Path) {
-    if disabled() {
-        return;
-    }
-    let Ok(client) = reqwest::Client::builder()
-        .https_only(true)
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(12))
-        .build()
-    else {
-        return;
-    };
-    let Ok(resp) = client
-        .get(RELEASES_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    else {
-        return;
-    };
-    let Ok(resp) = resp.error_for_status() else {
-        return;
-    };
-    let Ok(gh) = resp.json::<GitHubRelease>().await else {
-        return;
-    };
-    // Skip re-fetching .sha256 sidecars when the cached feed already matches this tag.
-    if read_cached_feed(voile_root).is_some_and(|c| c.tag == gh.tag_name && is_valid_release(&c)) {
-        return;
-    }
-
-    let Some(wsd) = resolve_asset(&client, &gh.assets, "wsd-arm64").await else {
-        return;
-    };
-    let fexdarwin_run = resolve_asset(&client, &gh.assets, "fexdarwin-run-arm64").await;
-    let virgl_render_server =
-        resolve_asset(&client, &gh.assets, "virgl_render_server-arm64").await;
-    let libvirglrenderer =
-        resolve_asset(&client, &gh.assets, "libvirglrenderer.1.dylib-arm64").await;
-    let dxmt_native = match resolve_asset(&client, &gh.assets, "dxmt-native-arm64").await {
-        Some(asset) => Some(asset),
-        None => resolve_asset(&client, &gh.assets, "dxmt-native.framework-arm64.tar.gz").await,
-    };
-    let neptune_windows =
-        resolve_asset(&client, &gh.assets, "neptune-windows-x86_64.tar.gz").await;
-    let gst_rtsp_root =
-        resolve_asset(&client, &gh.assets, "gst-rtsp-root-x86_64.tar.gz").await;
-    let wine_media_clipboard =
-        resolve_asset(&client, &gh.assets, "wine-media-clipboard-x86_64.tar.gz").await;
-    let proton_experimental =
-        resolve_asset(&client, &gh.assets, "wine-proton-experimental-x86_64.tar.gz").await;
-    let proton_ge = resolve_asset(&client, &gh.assets, "wine-proton-ge-x86_64.tar.gz").await;
-
-    let release = OverlayRelease {
-        tag: gh.tag_name,
-        wsd,
-        fexdarwin_run,
-        virgl_render_server,
-        libvirglrenderer,
-        dxmt_native,
-        neptune_windows,
-        gst_rtsp_root,
-        wine_media_clipboard,
-        proton_experimental,
-        proton_ge,
-    };
-    if !is_valid_release(&release) {
-        return;
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&release) {
-        let _ = crate::remote::keep(&voile_root.join(FEED_FILE), &bytes);
-    }
-}
-
-async fn resolve_asset(
-    client: &reqwest::Client,
-    assets: &[GitHubAsset],
-    name: &str,
-) -> Option<OverlayAsset> {
-    let bin = assets.iter().find(|a| a.name == name)?;
-    let sha_name = format!("{name}.sha256");
-    let sha_asset = assets.iter().find(|a| a.name == sha_name)?;
-    let text = client
-        .get(&sha_asset.browser_download_url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .text()
-        .await
-        .ok()?;
-    let sha256 = text.split_whitespace().next()?.to_ascii_lowercase();
-    if !is_valid_sha256(&sha256) {
-        return None;
-    }
-    Some(OverlayAsset {
-        url: bin.browser_download_url.clone(),
-        size: bin.size,
-        sha256,
-    })
 }
 
 /// Checks whether the base Voile runtime's `runtime.json` matches the Neptune
@@ -716,7 +545,7 @@ pub(crate) async fn install(
         return Ok(());
     }
 
-    let overlay = wanted(voile_root);
+    let overlay = built_in();
     let already_has_managed = is_managed(voile_root);
 
     let neptune_ok = matches_neptune(&base_dir);
@@ -1333,6 +1162,7 @@ fn apply_staged_inner(
 
     let stamp = OverlayStamp {
         tag: tag.to_owned(),
+        pinned: true,
         base_voile: base_version.to_owned(),
         proton_experimental: files.proton_experimental.is_some(),
         proton_ge: files.proton_ge.is_some(),
@@ -1449,8 +1279,25 @@ mod tests {
     #[test]
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
-        assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.21-metalfx");
+        for asset in [
+            Some(&rel.wsd),
+            rel.fexdarwin_run.as_ref(),
+            rel.virgl_render_server.as_ref(),
+            rel.libvirglrenderer.as_ref(),
+            rel.dxmt_native.as_ref(),
+            rel.neptune_windows.as_ref(),
+            rel.gst_rtsp_root.as_ref(),
+            rel.wine_media_clipboard.as_ref(),
+            rel.proton_experimental.as_ref(),
+            rel.proton_ge.as_ref(),
+        ] {
+            let asset = asset.expect("the pin names every asset");
+            assert!(asset.url.starts_with("https://github.com/SpecialOperations/voile-lkd/"));
+            assert!(asset.size > 0);
+            assert_eq!(asset.sha256.len(), 64, "{}", asset.url);
+            assert!(asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert_eq!(rel.tag, "v0.1.23-metalfx");
         assert!(rel.dxmt_native.is_some());
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
@@ -1488,7 +1335,7 @@ mod tests {
         fs::write(
             root.join("current").join(STAMP_FILE),
             format!(
-                r#"{{"tag":"{}","base_voile":"v26.3.0-26"}}"#,
+                r#"{{"tag":"{}","pinned":true,"base_voile":"v26.3.0-26"}}"#,
                 built_in().tag
             ),
         )
@@ -1498,6 +1345,39 @@ mod tests {
         // Newer upstream base Voile installed -> needs re-apply on top of newer base.
         fake_base_voile(&root, "v26.3.0-27");
         assert!(needs_install(&root));
+    }
+
+    /// Builds up to 0.7.2 kept the latest `voile-lkd` release here and
+    /// installed it, with the checksums that release published for itself.
+    #[test]
+    fn a_feed_kept_by_an_older_build_changes_nothing_and_goes_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("Voile");
+        fake_base_voile(&root, "v26.3.0-26");
+        fs::create_dir_all(root.join("current/bin")).unwrap();
+        fs::create_dir_all(root.join("current/linux/engine")).unwrap();
+        fs::write(root.join("current/bin/wine"), "wine").unwrap();
+        fs::write(root.join("current/linux/engine/wsd"), "wsd").unwrap();
+        fs::write(
+            root.join("current").join(STAMP_FILE),
+            format!(r#"{{"tag":"{}","pinned":true,"base_voile":"v26.3.0-26"}}"#, built_in().tag),
+        )
+        .unwrap();
+        let feed = root.join("fx-overlay-feed.json");
+        let mut newer = built_in();
+        newer.tag = "v9.9.9-metalfx".into();
+        fs::write(&feed, serde_json::to_vec(&newer).unwrap()).unwrap();
+
+        assert!(!needs_install(&root));
+        // The same tag, when an older build installed it.
+        fs::write(
+            root.join("current").join(STAMP_FILE),
+            format!(r#"{{"tag":"{}","base_voile":"v26.3.0-26"}}"#, built_in().tag),
+        )
+        .unwrap();
+        assert!(needs_install(&root));
+        crate::voile::remove_replaced(&root);
+        assert!(!feed.exists());
     }
 
     #[test]
@@ -1626,7 +1506,7 @@ mod tests {
         assert!(!proton_experimental_enabled(&root));
         assert!(!proton_experimental_installed(&root));
         assert_eq!(proton_experimental_disk_bytes(&root), 0);
-        assert!(proton_experimental_download_bytes(&root) > 0);
+        assert!(proton_experimental_download_bytes() > 0);
 
         // Managed current without Proton Experimental is up-to-date while opt-in is OFF.
         fs::create_dir_all(root.join("current/bin")).unwrap();
@@ -1639,7 +1519,7 @@ mod tests {
         fs::write(
             root.join("current").join(STAMP_FILE),
             format!(
-                r#"{{"tag":"{}","base_voile":"v26.3.0-26","proton_experimental":false}}"#,
+                r#"{{"tag":"{}","pinned":true,"base_voile":"v26.3.0-26","proton_experimental":false}}"#,
                 built_in().tag
             ),
         )
