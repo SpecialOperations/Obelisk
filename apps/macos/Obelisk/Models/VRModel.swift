@@ -23,7 +23,7 @@ enum VRQualityPreset: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .native: "Native (Headset)"
+        case .native: L10n.string("ui.vr.preset.native")
         case .low: L10n.string("ui.vr.preset.low")
         case .medium: L10n.string("ui.vr.preset.medium")
         case .high: L10n.string("ui.vr.preset.high")
@@ -172,30 +172,30 @@ enum VRSpaceDragMode: Int, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .off: "Off"
-        case .leftGripX: "Left Grip + X"
-        case .rightGripA: "Right Grip + A"
-        case .leftStick: "Left Stick"
-        case .rightStick: "Right Stick"
-        case .doubleTapB: "Double-Tap B"
-        case .doubleTapY: "Double-Tap Y"
+        case .off: L10n.string("ui.vr.space_drag.off")
+        case .leftGripX: L10n.string("ui.vr.space_drag.left_grip_x")
+        case .rightGripA: L10n.string("ui.vr.space_drag.right_grip_a")
+        case .leftStick: L10n.string("ui.vr.space_drag.left_stick")
+        case .rightStick: L10n.string("ui.vr.space_drag.right_stick")
+        case .doubleTapB: L10n.string("ui.vr.space_drag.double_tap_b")
+        case .doubleTapY: L10n.string("ui.vr.space_drag.double_tap_y")
         }
     }
 
     var instructions: String {
         switch self {
         case .off:
-            "Choose a binding to drag your playspace across Obelisk VR, Virtual Desktop, and ALVR."
+            L10n.string("ui.vr.space_drag.off_instructions")
         case .leftGripX:
-            "Hold left Grip, then hold X and move your hand. Keep Grip held and double-tap X to reset."
+            L10n.string("ui.vr.space_drag.left_grip_x_instructions")
         case .rightGripA:
-            "Hold right Grip, then hold A and move your hand. Keep Grip held and double-tap A to reset."
+            L10n.string("ui.vr.space_drag.right_grip_a_instructions")
         case .leftStick, .rightStick:
-            "Hold the selected thumbstick down and move your hand. Double-click the stick to reset."
+            L10n.string("ui.vr.space_drag.stick_instructions")
         case .doubleTapB:
-            "Double-tap B and keep it held on the second tap to drag. Quick double-tap without moving (or click Reset) to return."
+            L10n.string("ui.vr.space_drag.double_tap_b_instructions")
         case .doubleTapY:
-            "Double-tap Y and keep it held on the second tap to drag. Quick double-tap without moving (or click Reset) to return."
+            L10n.string("ui.vr.space_drag.double_tap_y_instructions")
         }
     }
 }
@@ -209,9 +209,9 @@ enum VRVideoTransport: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .auto: "Automatic (UDP + FEC)"
-        case .udp: "UDP + FEC + LTR"
-        case .tcp: "TCP (Legacy)"
+        case .auto: L10n.string("ui.vr.transport.auto")
+        case .udp: L10n.string("ui.vr.transport.udp")
+        case .tcp: L10n.string("ui.vr.transport.tcp")
         }
     }
 }
@@ -229,7 +229,7 @@ enum VRRecordingResolution: String, CaseIterable, Identifiable, Sendable {
         case .p720: "720p"
         case .p1080: "1080p"
         case .p1440: "1440p"
-        case .native: "Native"
+        case .native: L10n.string("ui.vr.recording.res.native")
         }
     }
 }
@@ -243,9 +243,9 @@ enum VRRecordingFPS: Int, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .fps30: "30 fps"
-        case .fps60: "60 fps"
-        case .native: "Native (Game Hz)"
+        case .fps30: L10n.string("ui.vr.recording.fps.30")
+        case .fps60: L10n.string("ui.vr.recording.fps.60")
+        case .native: L10n.string("ui.vr.recording.fps.native")
         }
     }
 }
@@ -260,10 +260,10 @@ enum VRRecordingView: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .left: "Left Eye (16:9)"
-        case .right: "Right Eye (16:9)"
-        case .leftFull: "Left Eye (Full)"
-        case .sbs: "Side-by-Side 3D"
+        case .left: L10n.string("ui.vr.recording.view.left")
+        case .right: L10n.string("ui.vr.recording.view.right")
+        case .leftFull: L10n.string("ui.vr.recording.view.left_full")
+        case .sbs: L10n.string("ui.vr.recording.view.sbs")
         }
     }
 }
@@ -291,8 +291,8 @@ enum VROverlayWatchHand: Int, CaseIterable, Identifiable, Sendable {
     var id: Int { rawValue }
     var title: String {
         switch self {
-        case .left: "Left Wrist"
-        case .right: "Right Wrist"
+        case .left: L10n.string("ui.vr.overlay.watch_hand.left")
+        case .right: L10n.string("ui.vr.overlay.watch_hand.right")
         }
     }
 }
@@ -306,21 +306,21 @@ enum VROverlayShortcut: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .doubleTapMenu: "Double-Tap Left Menu"
-        case .doubleTapY: "Double-Tap Y"
-        case .doubleTapX: "Double-Tap X"
-        case .watchOnly: "No Button Shortcut"
+        case .doubleTapMenu: L10n.string("ui.vr.overlay.shortcut.menu")
+        case .doubleTapY: L10n.string("ui.vr.overlay.shortcut.y")
+        case .doubleTapX: L10n.string("ui.vr.overlay.shortcut.x")
+        case .watchOnly: L10n.string("ui.vr.overlay.shortcut.watch_only")
         }
     }
 
     func instructions(watchEnabled: Bool) -> String {
         switch self {
-        case .doubleTapY: "Double-tap Y to show or hide unpinned windows and the Layout Toolbar."
-        case .doubleTapX: "Double-tap X to show or hide unpinned windows and the Layout Toolbar."
-        case .doubleTapMenu: "Double-tap Left Menu to show or hide unpinned windows and the Layout Toolbar."
+        case .doubleTapY: L10n.string("ui.vr.overlay.shortcut.y_instructions")
+        case .doubleTapX: L10n.string("ui.vr.overlay.shortcut.x_instructions")
+        case .doubleTapMenu: L10n.string("ui.vr.overlay.shortcut.menu_instructions")
         case .watchOnly:
-            watchEnabled ? "Use the wristwatch or Obelisk VR Quick Settings to toggle Layout Mode."
-                : "Hold Left Menu and toggle Layout Mode in Obelisk VR Quick Settings."
+            watchEnabled ? L10n.string("ui.vr.overlay.shortcut.watch_only_with_watch")
+                : L10n.string("ui.vr.overlay.shortcut.watch_only_no_watch")
         }
     }
 }
@@ -333,9 +333,9 @@ enum VROverlayCurvature: Int, CaseIterable, Identifiable, Sendable {
     var id: Int { rawValue }
     var title: String {
         switch self {
-        case .flat: "Flat"
-        case .subtle: "Subtle"
-        case .curved: "Curved"
+        case .flat: L10n.string("ui.vr.overlay.curve.flat")
+        case .subtle: L10n.string("ui.vr.overlay.curve.subtle")
+        case .curved: L10n.string("ui.vr.overlay.curve.curved")
         }
     }
 }
@@ -348,9 +348,9 @@ enum VROverlayDeskAudio: Int, CaseIterable, Identifiable, Sendable {
     var id: Int { rawValue }
     var title: String {
         switch self {
-        case .off: "Mac Only (Game Audio Only)"
-        case .quest: "Mix into Quest"
-        case .both: "Quest & Mac Speakers"
+        case .off: L10n.string("ui.vr.overlay.desk_audio.off")
+        case .quest: L10n.string("ui.vr.overlay.desk_audio.quest")
+        case .both: L10n.string("ui.vr.overlay.desk_audio.both")
         }
     }
 }
@@ -1011,9 +1011,9 @@ final class VRModel {
 
     static func playHeightTitle(_ meters: Double) -> String {
         if meters <= 0.5 {
-            return "Real (Headset Floor)"
+            return L10n.string("ui.vr.play_height.real")
         }
-        return String(format: "Seated %.2f m", meters)
+        return L10n.string("ui.vr.play_height.seated", meters)
     }
 
     static func snapPlayHeight(_ meters: Double) -> Double {

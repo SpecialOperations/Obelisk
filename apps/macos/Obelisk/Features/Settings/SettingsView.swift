@@ -111,7 +111,7 @@ struct SettingsView: View {
                         }
                     }
                     #if DEBUG
-                    GamePageSection(title: "Developer") {
+                    GamePageSection(title: L10n.string("ui.settings.developer")) {
                         DeveloperModalsCard()
                     }
                     #endif
@@ -483,14 +483,14 @@ struct SettingsView: View {
         } detail: {
             if let updateVer {
                 Text(model.updates.isUpdateReadyToInstall
-                     ? "\(AppIdentity.name) \(updateVer) is ready to install"
-                     : "\(AppIdentity.name) \(updateVer) is available")
+                     ? L10n.string("ui.settings.update_ready", AppIdentity.name, updateVer)
+                     : L10n.string("ui.settings.update_available", AppIdentity.name, updateVer))
             } else {
                 Text(L10n.string("ui.settings.version_description", AppIdentity.name))
             }
         } accessory: {
             if updateVer != nil {
-                AccentCapsuleButton(title: "Update", identifier: "settings-check-updates",
+                AccentCapsuleButton(title: L10n.string("ui.settings.update_action"), identifier: "settings-check-updates",
                                     action: model.updates.check)
                     .disabled(!model.updates.canCheck)
             } else {

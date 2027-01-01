@@ -193,17 +193,17 @@ struct VRView: View {
 
     @ViewBuilder
     private var virtualDesktopRows: some View {
-        ObeliskRow(title: "Virtual Desktop Bridge (Experimental)") {
+        ObeliskRow(title: L10n.string("ui.vr.vd.bridge_title")) {
             SymbolTile(
                 name: "desktopcomputer.and.arrow.down",
                 colors: vr.vdConnected ? TileColors.green : (vr.vdEnabled ? TileColors.blue : TileColors.graphite)
             )
         } detail: {
             Text(vr.vdConnected
-                 ? "Connected: \(vr.vdDisplayName) (\(vr.vdPeerIP))"
-                 : "Stream your macOS desktop and VR games to the official Virtual Desktop app (1.34.25+) with seamless Desktop ↔ VR switching. Sign into Virtual Desktop Streamer once, quit it, then enable this and start the VR server.")
+                 ? L10n.string("ui.vr.vd.connected_to", vr.vdDisplayName, vr.vdPeerIP)
+                 : L10n.string("ui.vr.vd.bridge_detail"))
         } accessory: {
-            Toggle("Virtual Desktop Bridge (Experimental)",
+            Toggle(L10n.string("ui.vr.vd.bridge_title"),
                    isOn: Binding(get: { vr.vdEnabled }, set: { vr.vdEnabled = $0 }))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -214,7 +214,7 @@ struct VRView: View {
         if vr.vdEnabled {
             ObeliskCardDivider()
 
-            ObeliskRow(title: "Virtual Desktop Status") {
+            ObeliskRow(title: L10n.string("ui.vr.vd.status_title")) {
                 SymbolTile(
                     name: vr.vdConnected ? "checkmark.circle.fill" : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? "exclamationmark.triangle.fill" : "waveform.path.ecg"),
                     colors: vr.vdConnected ? TileColors.green : ((vr.vdError != nil || vr.officialVDStreamerRunning) ? TileColors.gold : TileColors.blue)
@@ -226,8 +226,8 @@ struct VRView: View {
                     let isDesktop = vr.vdSourceMode == "desktop"
                     VStack(alignment: .leading, spacing: 4) {
                         Text(isDesktop
-                             ? "Desktop Mode (\(codecLabel), \(encLabel)) · \(vr.vdPeerIP). Launch a VR game or use Switch to VR from Quest or here."
-                             : "VR Mode · \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz (\(codecLabel), \(encLabel), VD Foveation) · \(vr.vdPeerIP).")
+                             ? L10n.string("ui.vr.vd.desktop_detail", codecLabel, encLabel, vr.vdPeerIP)
+                             : L10n.string("ui.vr.vd.vr_detail", vr.eye, vr.eyeH, vr.fps, codecLabel, encLabel, vr.vdPeerIP))
                         if let hint = vr.vdPermissionHint, !hint.isEmpty {
                             Text(hint)
                                 .foregroundStyle(.orange)
@@ -240,11 +240,11 @@ struct VRView: View {
                     Text(L10n.string("ui.vr.vd.conflict_detail"))
                         .foregroundStyle(.orange)
                 } else if !vr.vdStreamerInstalled {
-                    Text("Install Virtual Desktop Streamer.app in Applications once (for discovery protocol data), then keep it closed while Obelisk's bridge is active on UDP 38850.")
+                    Text(L10n.string("ui.vr.vd.streamer_missing"))
                 } else if vr.vdPairing {
-                    Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
+                    Text(L10n.string("ui.vr.vd.pairing_armed"))
                 } else {
-                    Text("Listening on your local network (UDP 38850). Click Pair New Headset the first time, then pick this Mac in Virtual Desktop on your headset.")
+                    Text(L10n.string("ui.vr.vd.listening"))
                 }
             } accessory: {
                 HStack(spacing: 8) {
@@ -260,14 +260,14 @@ struct VRView: View {
                     if vr.vdConnected {
                         let isDesktop = vr.vdSourceMode == "desktop"
                         GlassCapsuleButton(
-                            title: isDesktop ? "Switch to VR" : "Show Desktop",
+                            title: isDesktop ? L10n.string("ui.vr.vd.switch_to_vr") : L10n.string("ui.vr.vd.show_desktop"),
                             systemImage: isDesktop ? "visionpro" : "macwindow",
                             identifier: "vr-vd-toggle-source"
                         ) {
                             vr.vdSwitchSource(isDesktop ? "vr" : "desktop")
                         }
                         GlassCapsuleButton(
-                            title: "Disconnect",
+                            title: L10n.string("ui.vr.action.disconnect"),
                             systemImage: "xmark.circle",
                             identifier: "vr-vd-disconnect"
                         ) {
@@ -275,14 +275,14 @@ struct VRView: View {
                         }
                     } else if !vr.isRunning {
                         AccentCapsuleButton(
-                            title: "Start Server",
+                            title: L10n.string("ui.vr.action.start_server"),
                             identifier: "vr-vd-start-server"
                         ) {
                             vr.startServer()
                         }
                     } else if !vr.vdPairing {
                         GlassCapsuleButton(
-                            title: "Pair New Headset",
+                            title: L10n.string("ui.vr.vd.pair_new"),
                             systemImage: "link.badge.plus",
                             identifier: "vr-vd-pair"
                         ) {
@@ -296,15 +296,15 @@ struct VRView: View {
 
     @ViewBuilder
     private var alvrRows: some View {
-        ObeliskRow(title: "ALVR Bridge (Experimental)") {
+        ObeliskRow(title: L10n.string("ui.vr.alvr.bridge_title")) {
             SymbolTile(
                 name: "visionpro",
                 colors: vr.alvrConnected ? TileColors.green : (vr.alvrEnabled ? TileColors.violet : TileColors.graphite)
             )
         } detail: {
-            Text("Stream PCVR games like VRChat directly to the official ALVR app (v20.14.x) on Apple Vision Pro, Pico, Vive Focus, or Quest — no sideloading or extra app required. Supports PSVR2 Sense & standard VR controllers, 26-joint hand tracking, eye/face tracking → VRCFT OSC, and stereo audio.")
+            Text(L10n.string("ui.vr.alvr.bridge_detail"))
         } accessory: {
-            Toggle("ALVR Bridge (Experimental)",
+            Toggle(L10n.string("ui.vr.alvr.bridge_title"),
                    isOn: Binding(get: { vr.alvrEnabled }, set: { vr.alvrEnabled = $0 }))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -315,28 +315,30 @@ struct VRView: View {
         if vr.alvrEnabled {
             ObeliskCardDivider()
 
-            ObeliskRow(title: vr.alvrConnected ? "Connected: \(vr.alvrDisplayName.isEmpty ? "ALVR Headset" : vr.alvrDisplayName)" : "ALVR Discovery") {
+            ObeliskRow(title: vr.alvrConnected ? L10n.string("ui.vr.alvr.connected_title", vr.alvrDisplayName.isEmpty ? L10n.string("ui.vr.alvr.headset_default") : vr.alvrDisplayName) : L10n.string("ui.vr.alvr.discovery_title")) {
                 SymbolTile(
                     name: vr.alvrConnected ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right",
                     colors: vr.alvrConnected ? TileColors.green : TileColors.blue
                 )
             } detail: {
                 if vr.alvrConnected {
-                    let batText = vr.alvrBatteryPct.map { " · \(vr.alvrBatteryPlugged ? "⚡" : "Battery ")\($0)%" } ?? ""
-                    Text("Streaming over ALVR v20.14 to \(vr.alvrPeerIP)\(batText). Launch VRChat above whenever you're ready.")
+                    let batText = vr.alvrBatteryPct.map { pct in
+                        vr.alvrBatteryPlugged ? " · ⚡\(pct)%" : " · \(L10n.string("ui.vr.alvr.battery_label", pct))"
+                    } ?? ""
+                    Text(L10n.string("ui.vr.alvr.streaming_detail", vr.alvrPeerIP, batText))
                 } else if let err = vr.alvrError, !err.isEmpty {
                     Text(err).foregroundStyle(.orange)
                 } else if !vr.isRunning {
-                    Text("Start the VR Server above, then open ALVR (v20.14.x) on your headset.")
+                    Text(L10n.string("ui.vr.alvr.start_server_hint"))
                 } else if vr.alvrDiscoveredDevices.isEmpty {
-                    Text("Listening via Bonjour (_alvr._tcp) and UDP 9943 for Vision Pro or any ALVR v20.14.x headset on your Wi-Fi…")
+                    Text(L10n.string("ui.vr.alvr.listening"))
                 } else {
-                    Text("Found \(vr.alvrDiscoveredDevices.count) ALVR headset(s) on your local network.")
+                    Text(L10n.string("ui.vr.alvr.found_devices", vr.alvrDiscoveredDevices.count))
                 }
             } accessory: {
                 if vr.alvrConnected {
                     GlassCapsuleButton(
-                        title: "Disconnect",
+                        title: L10n.string("ui.vr.action.disconnect"),
                         systemImage: "xmark.circle",
                         identifier: "vr-alvr-disconnect"
                     ) {
@@ -344,7 +346,7 @@ struct VRView: View {
                     }
                 } else if !vr.isRunning {
                     AccentCapsuleButton(
-                        title: "Start Server",
+                        title: L10n.string("ui.vr.action.start_server"),
                         identifier: "vr-alvr-start-server"
                     ) {
                         vr.startServer()
@@ -357,15 +359,16 @@ struct VRView: View {
                 ObeliskRow(title: dev.name) {
                     SymbolTile(name: "visionpro.fill", colors: TileColors.blue)
                 } detail: {
-                    Text("\(dev.ip) · \(dev.hostname)")
+                    let hostSummary = "\(dev.ip) · \(dev.hostname)"
+                    Text(hostSummary)
                 } accessory: {
                     if vr.alvrConnected && vr.alvrPeerIP == dev.ip {
-                        Text("Connected")
+                        Text(L10n.string("ui.vr.status.connected_badge"))
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.green)
                     } else {
                         AccentCapsuleButton(
-                            title: "Connect",
+                            title: L10n.string("ui.vr.action.connect"),
                             identifier: "vr-alvr-connect-\(dev.ip)"
                         ) {
                             vr.alvrConnect(ip: dev.ip, hostname: dev.hostname)
@@ -376,12 +379,12 @@ struct VRView: View {
 
             ObeliskCardDivider()
 
-            ObeliskRow(title: "Auto-Connect ALVR Headsets") {
+            ObeliskRow(title: L10n.string("ui.vr.alvr.auto_connect")) {
                 SymbolTile(name: "bolt.horizontal.fill", colors: vr.alvrAutoConnect ? TileColors.green : TileColors.graphite)
             } detail: {
-                Text("Connects to any ALVR headset that appears on your network, without asking. Turn this on only on a network you trust.")
+                Text(L10n.string("ui.vr.alvr.auto_connect_detail"))
             } accessory: {
-                Toggle("Auto-Connect ALVR Headsets",
+                Toggle(L10n.string("ui.vr.alvr.auto_connect"),
                        isOn: Binding(get: { vr.alvrAutoConnect }, set: { vr.alvrAutoConnect = $0 }))
                     .toggleStyle(.switch)
                     .labelsHidden()
@@ -391,10 +394,10 @@ struct VRView: View {
 
             ObeliskCardDivider()
 
-            ObeliskRow(title: "Manual Headset IP") {
+            ObeliskRow(title: L10n.string("ui.vr.alvr.manual_ip")) {
                 SymbolTile(name: "network", colors: TileColors.graphite)
             } detail: {
-                Text("Optional fallback if Bonjour/UDP discovery is blocked by your router. Check the IP shown in ALVR on your headset.")
+                Text(L10n.string("ui.vr.alvr.manual_ip_detail"))
             } accessory: {
                 HStack(spacing: 8) {
                     TextField("192.168.1.50", text: Binding(get: { vr.alvrManualIP }, set: { vr.alvrManualIP = $0 }))
@@ -402,7 +405,7 @@ struct VRView: View {
                         .frame(width: 145)
                         .accessibilityIdentifier("vr-alvr-manual-ip")
                     GlassCapsuleButton(
-                        title: "Connect",
+                        title: L10n.string("ui.vr.action.connect"),
                         systemImage: "arrow.right.circle",
                         identifier: "vr-alvr-manual-connect"
                     ) {
@@ -414,10 +417,10 @@ struct VRView: View {
 
             ObeliskCardDivider()
 
-            ObeliskRow(title: "ALVR Quick Setup") {
+            ObeliskRow(title: L10n.string("ui.vr.alvr.quick_setup")) {
                 SymbolTile(name: "list.number", colors: TileColors.gold)
             } detail: {
-                Text("1. Install ALVR v20.14.x on your headset (free on the Apple Vision Pro App Store).  2. Pair controllers (e.g. PSVR2 Sense on Vision Pro) or use hand tracking.  3. Start VR Server above, open ALVR, click Connect next to your headset, and launch VRChat.")
+                Text(L10n.string("ui.vr.alvr.quick_setup_detail"))
             } accessory: {
                 EmptyView()
             }
@@ -427,14 +430,18 @@ struct VRView: View {
     private var statusTitle: String {
         if vr.alvrConnected {
             let name = vr.alvrDisplayName.isEmpty ? "Apple Vision Pro" : vr.alvrDisplayName
-            return vr.gameStreaming ? "Streaming to \(name) (ALVR)" : "Connected · \(name) (ALVR)"
+            return vr.gameStreaming
+                ? L10n.string("ui.vr.status.streaming_alvr", name)
+                : L10n.string("ui.vr.status.connected_alvr", name)
         }
         if vr.vdConnected {
-            let name = vr.vdDisplayName.isEmpty ? "Virtual Desktop Headset" : vr.vdDisplayName
+            let name = vr.vdDisplayName.isEmpty ? L10n.string("ui.vr.vd.headset_default") : vr.vdDisplayName
             if vr.vdSourceMode == "desktop" {
-                return "Desktop Mode · \(name) (Virtual Desktop)"
+                return L10n.string("ui.vr.status.desktop_vd", name)
             }
-            return vr.gameStreaming ? "Streaming to \(name) (Virtual Desktop)" : "Connected · \(name) (Virtual Desktop)"
+            return vr.gameStreaming
+                ? L10n.string("ui.vr.status.streaming_vd", name)
+                : L10n.string("ui.vr.status.connected_vd", name)
         }
         if vr.questConnected {
             return vr.gameStreaming
@@ -450,7 +457,9 @@ struct VRView: View {
         if vr.alvrConnected {
             var parts = ["ALVR v20.14 · \(vr.eye)×\(vr.eyeH) @ \(vr.fps) Hz · \(vr.mbps) Mbps (\(vr.codec.title))"]
             if !vr.alvrPeerIP.isEmpty { parts.append(vr.alvrPeerIP) }
-            if let bat = vr.alvrBatteryPct { parts.append("\(vr.alvrBatteryPlugged ? "⚡" : "Battery ")\(bat)%") }
+            if let bat = vr.alvrBatteryPct {
+                parts.append(vr.alvrBatteryPlugged ? "⚡\(bat)%" : L10n.string("ui.vr.alvr.battery_label", bat))
+            }
             return parts.joined(separator: " · ")
         }
         if vr.vdConnected {
@@ -458,8 +467,8 @@ struct VRView: View {
             let codecLabel = vr.vdCodec.isEmpty ? vr.codec.title : vr.vdCodec.uppercased()
             var parts = [
                 vr.vdSourceMode == "desktop"
-                    ? "Virtual Desktop · Desktop Mode (\(codecLabel), \(encLabel))"
-                    : "Virtual Desktop · VR \(vr.eye)×\(vr.eyeH) per eye @ \(vr.fps) Hz · \(vr.mbps) Mbps (\(codecLabel), \(encLabel))"
+                    ? L10n.string("ui.vr.status.vd_desktop_detail", codecLabel, encLabel)
+                    : L10n.string("ui.vr.status.vd_vr_detail", vr.eye, vr.eyeH, vr.fps, vr.mbps, codecLabel, encLabel)
             ]
             if !vr.vdPeerIP.isEmpty { parts.append(vr.vdPeerIP) }
             return parts.joined(separator: " · ")
@@ -472,7 +481,7 @@ struct VRView: View {
             if vr.alvrEnabled { transports.append("Apple Vision Pro (ALVR v20.14.x)") }
             if vr.vdEnabled { transports.append("Virtual Desktop") }
             if transports.count > 1 {
-                return "Waiting for \(transports.joined(separator: ", ")) on your local network…"
+                return L10n.string("ui.vr.status.waiting_transports", transports.joined(separator: ", "))
             }
             return L10n.string("ui.vr.status.waiting_detail")
         }
@@ -790,7 +799,7 @@ struct VRView: View {
                     SymbolTile(name: "viewfinder", colors: TileColors.blue)
                 } detail: {
                     if let native = vr.detectedHeadsetNative {
-                        Text("Automatically defaults to your headset's native display (\(native.label): \(native.resolution.label)). Use Render Scale below to adjust GPU load with MetalFX upscaling.")
+                        Text(L10n.string("ui.vr.streaming.resolution_native_detail", native.label, native.resolution.label))
                     } else {
                         Text(L10n.string("ui.vr.streaming.resolution_detail"))
                     }
@@ -934,7 +943,7 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Headset Microphone (Obelisk VR Mic)") {
+                ObeliskRow(title: L10n.string("ui.vr.mic.title")) {
                     SymbolTile(
                         name: vr.useQuestMic ? "mic.fill" : "mic.slash.fill",
                         colors: !vr.useQuestMic ? TileColors.graphite : (vr.micDriverInstalled ? TileColors.green : TileColors.gold)
@@ -948,14 +957,14 @@ struct VRView: View {
                                 .controlSize(.small)
                         } else if !vr.micDriverInstalled {
                             GlassCapsuleButton(
-                                title: "Install Driver",
+                                title: L10n.string("ui.vr.mic.install_driver"),
                                 systemImage: "arrow.down.circle",
                                 identifier: "vr-mic-driver-install"
                             ) {
                                 vr.installMicDriver()
                             }
                         }
-                        Toggle("Headset Microphone",
+                        Toggle(L10n.string("ui.vr.mic.toggle_label"),
                                isOn: Binding(
                                 get: { vr.useQuestMic },
                                 set: { next in
@@ -976,18 +985,18 @@ struct VRView: View {
 
     private var questMicDetailText: String {
         if vr.isInstallingMicDriver {
-            return "Installing Obelisk VR Mic CoreAudio driver…"
+            return L10n.string("ui.vr.mic.installing")
         }
         if let err = vr.micDriverError, !err.isEmpty {
             return err
         }
         if !vr.micDriverInstalled {
-            return "Install the Obelisk VR Mic audio driver to route your Quest headset microphone into VR games."
+            return L10n.string("ui.vr.mic.not_installed_detail")
         }
         if vr.useQuestMic {
-            return "Automatically routes your Quest headset microphone into VR games while streaming (restores your Mac mic when done)."
+            return L10n.string("ui.vr.mic.enabled_detail")
         }
-        return "Off — VR games will use your Mac's default microphone."
+        return L10n.string("ui.vr.mic.disabled_detail")
     }
 
     // MARK: Tracking & OSC
@@ -995,19 +1004,19 @@ struct VRView: View {
     private var expandedTongueDetailText: String {
         switch vr.tongueAddonPhase {
         case .downloading(let progress):
-            return "Downloading CoreML stereo tongue models (\(Int((progress * 100).rounded()))%)…"
+            return L10n.string("ui.vr.tongue.downloading", Int((progress * 100).rounded()))
         case .installing:
-            return "Verifying SHA-256 checksum and installing CoreML models…"
+            return L10n.string("ui.vr.tongue.installing_detail")
         case .failed(let message):
-            return "Install failed: \(message)"
+            return L10n.string("ui.vr.tongue.install_failed", message)
         case .idle:
             if vr.expandedTongueInstalled {
                 if vr.hasTongueCalibration {
-                    return "Installed (\(vr.expandedTongueSizeLabel)) · Personalized 2D calibration active."
+                    return L10n.string("ui.vr.tongue.installed_calibrated", vr.expandedTongueSizeLabel)
                 }
-                return "Installed (\(vr.expandedTongueSizeLabel)) · Run calibration to tune left/right/up/down to your face."
+                return L10n.string("ui.vr.tongue.installed_uncalibrated", vr.expandedTongueSizeLabel)
             }
-            return "Optional add-on (~\(vr.expandedTongueSizeLabel)). Adds full 2D/3D tongue tracking via Quest Pro Camera Service + CoreML ANE."
+            return L10n.string("ui.vr.tongue.available_detail", vr.expandedTongueSizeLabel)
         }
     }
 
@@ -1021,7 +1030,7 @@ struct VRView: View {
                          ? L10n.string("ui.vr.streaming.face_tracking_active")
                          : L10n.string("ui.vr.streaming.face_tracking_detail"))
                     if vr.vdEnabled && !vr.faceTrackingActive {
-                        Text("On Quest, open Virtual Desktop → Streaming and enable Forward tracking data to PC.")
+                        Text(L10n.string("ui.vr.vd.face_tracking_hint"))
                     }
                 } accessory: {
                     Toggle(L10n.string("ui.vr.streaming.face_tracking"),
@@ -1033,7 +1042,7 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Expanded Tongue Tracking (Rooted Quest Pro)") {
+                ObeliskRow(title: L10n.string("ui.vr.tongue.title")) {
                     SymbolTile(
                         name: vr.expandedTongueInstalled ? "scope" : "arrow.down.circle",
                         colors: vr.expandedTongueInstalled ? TileColors.green : TileColors.graphite
@@ -1046,7 +1055,7 @@ struct VRView: View {
                         HStack(spacing: 8) {
                             ProgressView(value: progress, total: 1.0)
                                 .frame(width: 90)
-                            Text("\(Int((progress * 100).rounded()))%")
+                            Text(L10n.string("ui.vr.format.percent", Int((progress * 100).rounded())))
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(width: 32, alignment: .trailing)
@@ -1055,7 +1064,7 @@ struct VRView: View {
                         HStack(spacing: 6) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Installing…")
+                            Text(L10n.string("ui.vr.tongue.installing_label"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
@@ -1063,14 +1072,14 @@ struct VRView: View {
                         if vr.expandedTongueInstalled {
                             HStack(spacing: 8) {
                                 GlassCapsuleButton(
-                                    title: vr.hasTongueCalibration ? "Recalibrate…" : "Calibrate…",
+                                    title: vr.hasTongueCalibration ? L10n.string("ui.vr.tongue.recalibrate") : L10n.string("ui.vr.tongue.calibrate"),
                                     systemImage: "slider.horizontal.3",
                                     identifier: "vr-tongue-cal-open"
                                 ) {
                                     showingTongueWizard = true
                                 }
                                 GlassCapsuleButton(
-                                    title: "Offload",
+                                    title: L10n.string("ui.vr.action.offload"),
                                     systemImage: "trash",
                                     identifier: "vr-tongue-addon-offload"
                                 ) {
@@ -1079,7 +1088,7 @@ struct VRView: View {
                             }
                         } else {
                             GlassCapsuleButton(
-                                title: "Install",
+                                title: L10n.string("ui.vr.action.install"),
                                 systemImage: "arrow.down.circle",
                                 identifier: "vr-tongue-addon-install"
                             ) {
@@ -1177,12 +1186,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Hide Desktop Window in VR") {
+                ObeliskRow(title: L10n.string("ui.vr.headset.hide_desktop")) {
                     SymbolTile(name: "macwindow.badge.minus", colors: vr.hideDesktopWindowInVR ? TileColors.violet : TileColors.graphite)
                 } detail: {
-                    Text("Skips creating a 2D macOS mirror window for Linux Engine VR games (like VRChat) to maximize FPS. Takes effect on next game launch; turn off if you need to use a 2D login screen.")
+                    Text(L10n.string("ui.vr.headset.hide_desktop_detail"))
                 } accessory: {
-                    Toggle("Hide Desktop Window in VR",
+                    Toggle(L10n.string("ui.vr.headset.hide_desktop"),
                            isOn: Binding(get: { vr.hideDesktopWindowInVR }, set: { vr.hideDesktopWindowInVR = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1205,13 +1214,13 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Floor & Play Height") {
+                ObeliskRow(title: L10n.string("ui.vr.headset.play_height")) {
                     SymbolTile(name: "figure.stand", colors: TileColors.blue)
                 } detail: {
-                    Text("Real uses your headset floor so VRChat's Seated / Standing mode works natively. Pick a height only to lift a seated view to standing height.")
+                    Text(L10n.string("ui.vr.headset.play_height_detail"))
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Floor & Play Height",
+                        title: L10n.string("ui.vr.headset.play_height"),
                         value: VRModel.playHeightTitle(vr.playHeightM),
                         selection: Binding(get: { vr.playHeightM }, set: { vr.playHeightM = $0 }),
                         identifier: "vr-play-height"
@@ -1224,7 +1233,7 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Playspace Drag") {
+                ObeliskRow(title: L10n.string("ui.vr.headset.space_drag")) {
                     SymbolTile(name: "hand.draw.fill", colors: vr.spaceDragMode == .off ? TileColors.graphite : TileColors.violet)
                 } detail: {
                     Text(vr.spaceDragMode.instructions)
@@ -1232,7 +1241,7 @@ struct VRView: View {
                     HStack(spacing: 8) {
                         if vr.spaceDragMode != .off {
                             GlassCapsuleButton(
-                                title: "Reset",
+                                title: L10n.string("ui.vr.action.reset"),
                                 systemImage: "arrow.counterclockwise",
                                 identifier: "vr-space-drag-reset"
                             ) {
@@ -1240,7 +1249,7 @@ struct VRView: View {
                             }
                         }
                         GlassMenuPicker(
-                            title: "Playspace Drag",
+                            title: L10n.string("ui.vr.headset.space_drag"),
                             value: vr.spaceDragMode.title,
                             selection: Binding(get: { vr.spaceDragMode }, set: { vr.spaceDragMode = $0 }),
                             identifier: "vr-space-drag"
@@ -1311,14 +1320,14 @@ struct VRView: View {
     // MARK: Desktop Overlay (Wristwatch, Layout Mode & In-Game Mac Desktop Control)
 
     private var desktopOverlaySection: some View {
-        GamePageSection(title: "Desktop Overlay") {
+        GamePageSection(title: L10n.string("ui.vr.overlay.section")) {
             ObeliskCard {
-                ObeliskRow(title: "In-Game Overlay") {
+                ObeliskRow(title: L10n.string("ui.vr.overlay.enabled")) {
                     SymbolTile(name: "rectangle.on.rectangle", colors: vr.overlayEnabled ? TileColors.blue : TileColors.graphite)
                 } detail: {
-                    Text("Use Layout Mode to arrange Mac windows in VR. Pin a window to keep it visible when you leave Layout Mode. Double tap Y or use the wristwatch.")
+                    Text(L10n.string("ui.vr.overlay.enabled_detail"))
                 } accessory: {
-                    Toggle("In-Game Overlay",
+                    Toggle(L10n.string("ui.vr.overlay.enabled"),
                            isOn: Binding(get: { vr.overlayEnabled }, set: { vr.overlayEnabled = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1329,14 +1338,14 @@ struct VRView: View {
                 if vr.overlayEnabled {
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Wristwatch") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.watch")) {
                         SymbolTile(name: "applewatch.side.right", colors: vr.overlayWatchEnabled ? TileColors.blue : TileColors.graphite)
                     } detail: {
-                        Text("Glance at your wrist to fade the watch in (clock, session timer, media controls, and Layout Mode). Swap wrists anytime from the Layout Toolbar or by grabbing the watch in Layout Mode.")
+                        Text(L10n.string("ui.vr.overlay.watch_detail"))
                     } accessory: {
                         HStack(spacing: 10) {
                             GlassMenuPicker(
-                                title: "Wristwatch Hand",
+                                title: L10n.string("ui.vr.overlay.watch_hand"),
                                 value: vr.overlayWatchHand.title,
                                 selection: Binding(get: { vr.overlayWatchHand }, set: { vr.overlayWatchHand = $0 }),
                                 identifier: "vr-overlay-hand"
@@ -1348,7 +1357,7 @@ struct VRView: View {
                             .disabled(!vr.overlayWatchEnabled)
                             .opacity(vr.overlayWatchEnabled ? 1.0 : 0.5)
 
-                            Toggle("Wristwatch",
+                            Toggle(L10n.string("ui.vr.overlay.watch"),
                                    isOn: Binding(get: { vr.overlayWatchEnabled }, set: { vr.overlayWatchEnabled = $0 }))
                                 .toggleStyle(.switch)
                                 .labelsHidden()
@@ -1359,13 +1368,13 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Layout Mode Shortcut") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.shortcut")) {
                         SymbolTile(name: "rectangle.on.rectangle.angled", colors: TileColors.gold)
                     } detail: {
                         Text(vr.overlayShortcut.instructions(watchEnabled: vr.overlayWatchEnabled))
                     } accessory: {
                         GlassMenuPicker(
-                            title: "Layout Mode Shortcut",
+                            title: L10n.string("ui.vr.overlay.shortcut"),
                             value: vr.overlayShortcut.title,
                             selection: Binding(get: { vr.overlayShortcut }, set: { vr.overlayShortcut = $0 }),
                             identifier: "vr-overlay-shortcut"
@@ -1378,10 +1387,10 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Overlay Opacity") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.opacity")) {
                         SymbolTile(name: "circle.lefthalf.filled", colors: TileColors.violet)
                     } detail: {
-                        Text("Adjusts transparency of floating Mac screens and windows in-game so you can keep an eye on your surroundings.")
+                        Text(L10n.string("ui.vr.overlay.opacity_detail"))
                     } accessory: {
                         HStack(spacing: 10) {
                             Slider(
@@ -1390,7 +1399,7 @@ struct VRView: View {
                                 step: 5
                             )
                             .frame(width: 150)
-                            Text("\(vr.overlayOpacity)%")
+                            Text(L10n.string("ui.vr.format.percent", vr.overlayOpacity))
                                 .font(.system(size: 12, weight: .medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .frame(width: 44, alignment: .trailing)
@@ -1399,13 +1408,13 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Default Screen Curvature") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.curvature")) {
                         SymbolTile(name: "display", colors: TileColors.blue)
                     } detail: {
-                        Text("Default curve for newly opened Mac displays and windows. Adjust any screen live with Grip + Trigger + Joystick X.")
+                        Text(L10n.string("ui.vr.overlay.curvature_detail"))
                     } accessory: {
                         GlassMenuPicker(
-                            title: "Default Screen Curvature",
+                            title: L10n.string("ui.vr.overlay.curvature"),
                             value: vr.overlayCurve.title,
                             selection: Binding(get: { vr.overlayCurve }, set: { vr.overlayCurve = $0 }),
                             identifier: "vr-overlay-curve"
@@ -1418,13 +1427,13 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Mac Desktop Audio in VR") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.desk_audio")) {
                         SymbolTile(name: "speaker.wave.3.fill", colors: vr.overlayDeskAudio != .off ? TileColors.green : TileColors.graphite)
                     } detail: {
-                        Text("Mixes Mac apps (Discord, YouTube, Spotify) into your Quest headset alongside VRChat while connected.")
+                        Text(L10n.string("ui.vr.overlay.desk_audio_detail"))
                     } accessory: {
                         GlassMenuPicker(
-                            title: "Mac Desktop Audio in VR",
+                            title: L10n.string("ui.vr.overlay.desk_audio"),
                             value: vr.overlayDeskAudio.title,
                             selection: Binding(get: { vr.overlayDeskAudio }, set: { vr.overlayDeskAudio = $0 }),
                             identifier: "vr-overlay-audio"
@@ -1437,12 +1446,12 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "XSOverlay Notifications") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.xsoverlay")) {
                         SymbolTile(name: "bell.badge.fill", colors: vr.overlayNotifications ? TileColors.blue : TileColors.graphite)
                     } detail: {
-                        Text("Listens on 127.0.0.1:42069 for standard XSOverlay JSON notifications (VRCX, Discord relays, and VRChat tools) and shows click-through floating HUD toasts in VR.")
+                        Text(L10n.string("ui.vr.overlay.xsoverlay_detail"))
                     } accessory: {
-                        Toggle("XSOverlay Notifications",
+                        Toggle(L10n.string("ui.vr.overlay.xsoverlay"),
                                isOn: Binding(get: { vr.overlayNotifications }, set: { vr.overlayNotifications = $0 }))
                             .toggleStyle(.switch)
                             .labelsHidden()
@@ -1452,13 +1461,13 @@ struct VRView: View {
 
                     ObeliskCardDivider()
 
-                    ObeliskRow(title: "Overlay Controls") {
+                    ObeliskRow(title: L10n.string("ui.vr.overlay.controls")) {
                         SymbolTile(name: "gamecontroller.fill", colors: TileColors.graphite)
                     } detail: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Click with Trigger, right-click with A/X, middle-click with B/Y and scroll with the stick.")
-                            Text("Hold Grip to move a window. Use the stick to push or pull it, or add Trigger to resize and curve it.")
-                            Text("Save up to three layouts. Set each window’s pin, lock, anchor, opacity and frame rate in the toolbar.")
+                            Text(L10n.string("ui.vr.overlay.controls_line1"))
+                            Text(L10n.string("ui.vr.overlay.controls_line2"))
+                            Text(L10n.string("ui.vr.overlay.controls_line3"))
                         }
                     } accessory: {
                         EmptyView()
@@ -1471,28 +1480,28 @@ struct VRView: View {
     // MARK: Recording (Direct Mac MP4, synced live with Quest VRmin in-game menu)
 
     private var recordingSection: some View {
-        GamePageSection(title: "Recording") {
+        GamePageSection(title: L10n.string("ui.vr.recording.section")) {
             ObeliskCard {
-                ObeliskRow(title: vr.isRecording ? "Recording · \(vr.formattedRecordingElapsed)" : "VR Gameplay Recording") {
+                ObeliskRow(title: vr.isRecording ? L10n.string("ui.vr.recording.active_title", vr.formattedRecordingElapsed) : L10n.string("ui.vr.recording.title")) {
                     SymbolTile(
                         name: vr.isRecording ? "record.circle.fill" : "video.fill",
                         colors: vr.isRecording ? TileColors.red : TileColors.violet
                     )
                 } detail: {
                     if vr.isRecording {
-                        Text("Saving \(vr.recordingResolution.title) · \(vr.recordingFps.title) · \(vr.recordingMbps) Mbps (\(vr.recordingCodec.title)) directly to your Mac.")
+                        Text(L10n.string("ui.vr.recording.saving_detail", vr.recordingResolution.title, vr.recordingFps.title, vr.recordingMbps, vr.recordingCodec.title))
                     } else if let err = vr.recordingError, !err.isEmpty {
                         Text(err).foregroundStyle(.orange)
                     } else if !vr.lastRecordingPath.isEmpty {
-                        Text("Last saved: \(URL(fileURLWithPath: vr.lastRecordingPath).lastPathComponent). Also controllable from the in-game Obelisk VR menu.")
+                        Text(L10n.string("ui.vr.recording.last_saved", URL(fileURLWithPath: vr.lastRecordingPath).lastPathComponent))
                     } else {
-                        Text("Records clean gameplay directly to an MP4 on your Mac with hardware encoding. Start or stop from here or from the in-game Obelisk VR menu.")
+                        Text(L10n.string("ui.vr.recording.idle_detail"))
                     }
                 } accessory: {
                     HStack(spacing: 8) {
                         if !vr.lastRecordingPath.isEmpty && !vr.isRecording {
                             GlassCapsuleButton(
-                                title: "Show Clip",
+                                title: L10n.string("ui.vr.recording.show_clip"),
                                 systemImage: "magnifyingglass",
                                 identifier: "vr-rec-reveal"
                             ) {
@@ -1501,14 +1510,14 @@ struct VRView: View {
                         }
                         if vr.isRecording {
                             AccentCapsuleButton(
-                                title: "Stop Recording",
+                                title: L10n.string("ui.vr.recording.stop"),
                                 identifier: "vr-rec-stop"
                             ) {
                                 vr.stopRecording()
                             }
                         } else {
                             AccentCapsuleButton(
-                                title: "Start Recording",
+                                title: L10n.string("ui.vr.recording.start"),
                                 identifier: "vr-rec-start"
                             ) {
                                 vr.startRecording()
@@ -1521,7 +1530,7 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Save Folder") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.save_folder")) {
                     SymbolTile(name: "folder.fill", colors: TileColors.blue)
                 } detail: {
                     Text(vr.resolvedRecordingSaveDir)
@@ -1530,7 +1539,7 @@ struct VRView: View {
                     HStack(spacing: 8) {
                         if !vr.recordingSaveDir.isEmpty {
                             GlassCapsuleButton(
-                                title: "Reset",
+                                title: L10n.string("ui.vr.action.reset"),
                                 systemImage: "xmark",
                                 identifier: "vr-rec-dir-reset"
                             ) {
@@ -1538,14 +1547,14 @@ struct VRView: View {
                             }
                         }
                         GlassCapsuleButton(
-                            title: "Open",
+                            title: L10n.string("ui.vr.action.open"),
                             systemImage: "arrow.up.forward.square",
                             identifier: "vr-rec-dir-open"
                         ) {
                             vr.openRecordingFolder()
                         }
                         GlassCapsuleButton(
-                            title: "Choose Folder…",
+                            title: L10n.string("ui.vr.recording.choose_folder"),
                             systemImage: "folder.badge.plus",
                             identifier: "vr-rec-dir-choose"
                         ) {
@@ -1556,13 +1565,13 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Resolution") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.resolution")) {
                     SymbolTile(name: "rectangle.expand.vertical", colors: TileColors.violet)
                 } detail: {
-                    Text("Output video resolution. Synced live with the in-game Obelisk VR recording menu.")
+                    Text(L10n.string("ui.vr.recording.resolution_detail"))
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Resolution",
+                        title: L10n.string("ui.vr.recording.resolution"),
                         value: vr.recordingResolution.title,
                         selection: Binding(get: { vr.recordingResolution }, set: { vr.recordingResolution = $0 }),
                         identifier: "vr-rec-res"
@@ -1575,13 +1584,13 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Frame Rate") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.fps")) {
                     SymbolTile(name: "gauge.with.needle.fill", colors: TileColors.green)
                 } detail: {
-                    Text("60 fps is ideal for YouTube, X, and Discord; Native captures every game frame.")
+                    Text(L10n.string("ui.vr.recording.fps_detail"))
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Frame Rate",
+                        title: L10n.string("ui.vr.recording.fps"),
                         value: vr.recordingFps.title,
                         selection: Binding(get: { vr.recordingFps }, set: { vr.recordingFps = $0 }),
                         identifier: "vr-rec-fps"
@@ -1594,10 +1603,10 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Bitrate") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.bitrate")) {
                     SymbolTile(name: "speedometer", colors: TileColors.blue)
                 } detail: {
-                    Text("Higher bitrate preserves sharp motion and particles at larger file sizes (25 Mbps recommended for 1080p60).")
+                    Text(L10n.string("ui.vr.recording.bitrate_detail"))
                 } accessory: {
                     HStack(spacing: 10) {
                         Slider(
@@ -1606,7 +1615,7 @@ struct VRView: View {
                             step: 5
                         )
                         .frame(width: 150)
-                        Text("\(vr.recordingMbps) Mbps")
+                        Text(L10n.string("ui.vr.format.mbps", vr.recordingMbps))
                             .font(.system(size: 12, weight: .medium).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(width: 70, alignment: .trailing)
@@ -1615,13 +1624,13 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Camera View") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.camera_view")) {
                     SymbolTile(name: "eye.fill", colors: TileColors.gold)
                 } detail: {
-                    Text("Left or Right Eye (16:9) crops a clean widescreen view without stretching; Side-by-Side 3D records both eyes.")
+                    Text(L10n.string("ui.vr.recording.camera_view_detail"))
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Camera View",
+                        title: L10n.string("ui.vr.recording.camera_view"),
                         value: vr.recordingView.title,
                         selection: Binding(get: { vr.recordingView }, set: { vr.recordingView = $0 }),
                         identifier: "vr-rec-view"
@@ -1634,13 +1643,13 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Video Codec") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.codec")) {
                     SymbolTile(name: "film", colors: TileColors.graphite)
                 } detail: {
-                    Text("H.264 plays everywhere (Discord, X, Reddit, browsers). HEVC gives smaller files at the same quality.")
+                    Text(L10n.string("ui.vr.recording.codec_detail"))
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Video Codec",
+                        title: L10n.string("ui.vr.recording.codec"),
                         value: vr.recordingCodec.title,
                         selection: Binding(get: { vr.recordingCodec }, set: { vr.recordingCodec = $0 }),
                         identifier: "vr-rec-codec"
@@ -1653,12 +1662,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Record Game Audio") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.game_audio")) {
                     SymbolTile(name: "speaker.wave.2.fill", colors: vr.recordingGameAudio ? TileColors.green : TileColors.graphite)
                 } detail: {
-                    Text("Captures stereo game audio directly from Wine into the MP4 (AAC 192 kbps).")
+                    Text(L10n.string("ui.vr.recording.game_audio_detail"))
                 } accessory: {
-                    Toggle("Record Game Audio",
+                    Toggle(L10n.string("ui.vr.recording.game_audio"),
                            isOn: Binding(get: { vr.recordingGameAudio }, set: { vr.recordingGameAudio = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1668,12 +1677,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Record Headset Mic") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.mic_audio")) {
                     SymbolTile(name: "mic.fill", colors: vr.recordingMicAudio ? TileColors.red : TileColors.graphite)
                 } detail: {
-                    Text("Mixes your Quest headset microphone into the recording alongside game audio.")
+                    Text(L10n.string("ui.vr.recording.mic_audio_detail"))
                 } accessory: {
-                    Toggle("Record Headset Mic",
+                    Toggle(L10n.string("ui.vr.recording.mic_audio"),
                            isOn: Binding(get: { vr.recordingMicAudio }, set: { vr.recordingMicAudio = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1683,12 +1692,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Performance HUD Overlay") {
+                ObeliskRow(title: L10n.string("ui.vr.recording.hud_overlay")) {
                     SymbolTile(name: "gauge.with.dots.needle.67percent", colors: vr.recordingHudOverlay ? TileColors.blue : TileColors.graphite)
                 } detail: {
-                    Text("Overlays live VR FPS, latency, bitrate, and Mac/Quest timings in the top-left corner of the recorded video. Can be toggled live.")
+                    Text(L10n.string("ui.vr.recording.hud_overlay_detail"))
                 } accessory: {
-                    Toggle("Performance HUD Overlay",
+                    Toggle(L10n.string("ui.vr.recording.hud_overlay"),
                            isOn: Binding(get: { vr.recordingHudOverlay }, set: { vr.recordingHudOverlay = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1702,22 +1711,22 @@ struct VRView: View {
     // MARK: Advanced (Transport, ABR, Display Lock, Desktop Sharpening)
 
     private var advancedSection: some View {
-        GamePageSection(title: "Advanced") {
+        GamePageSection(title: L10n.string("ui.vr.advanced.section")) {
             ObeliskCard {
-                ObeliskRow(title: "Video Transport") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.transport")) {
                     SymbolTile(name: "waveform.path.ecg", colors: vr.videoTransport == .tcp ? TileColors.graphite : TileColors.blue)
                 } detail: {
                     if vr.linkTelemetry.isLive {
                         let t = vr.linkTelemetry
                         let modeLabel = t.transport == "udp" ? "UDP + FEC + LTR" : "TCP"
                         let linkLabel = t.usb ? "USB-C" : "Wi-Fi"
-                        Text("Live: \(modeLabel) (\(linkLabel)) · \(t.abrMbps) Mbps · FEC \(t.fecPct)% · LTR \(t.ltrRef) / IDR \(t.idrRec) · Pace \(String(format: "%.1f", t.paceMs)) ms")
+                        Text(L10n.string("ui.vr.advanced.transport_live", modeLabel, linkLabel, t.abrMbps, t.fecPct, t.ltrRef, t.idrRec, t.paceMs))
                     } else {
-                        Text("UDP + Reed-Solomon FEC + VideoToolbox LTR eliminates Wi-Fi micro-freezes without waiting on TCP retransmissions. Falls back cleanly to TCP for older APKs.")
+                        Text(L10n.string("ui.vr.advanced.transport_detail"))
                     }
                 } accessory: {
                     GlassMenuPicker(
-                        title: "Video Transport",
+                        title: L10n.string("ui.vr.advanced.transport"),
                         value: vr.videoTransport.title,
                         selection: Binding(get: { vr.videoTransport }, set: { vr.videoTransport = $0 }),
                         identifier: "vr-video-transport"
@@ -1730,12 +1739,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Adaptive Bitrate (ABR)") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.abr")) {
                     SymbolTile(name: "gauge.with.dots.needle.67percent", colors: vr.adaptiveBitrate ? TileColors.green : TileColors.graphite)
                 } detail: {
-                    Text("Starts Wi-Fi safely without bufferbloat stalls, drops bitrate quickly on congestion bursts, and ramps back to your target ceiling once calm.")
+                    Text(L10n.string("ui.vr.advanced.abr_detail"))
                 } accessory: {
-                    Toggle("Adaptive Bitrate (ABR)",
+                    Toggle(L10n.string("ui.vr.advanced.abr"),
                            isOn: Binding(get: { vr.adaptiveBitrate }, set: { vr.adaptiveBitrate = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1744,12 +1753,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Display Lock Pacing") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.display_lock")) {
                     SymbolTile(name: "clock.arrow.trianglehead.2.counterclockwise.rotate.90", colors: vr.displayLockPacing ? TileColors.blue : TileColors.graphite)
                 } detail: {
-                    Text("Aligns Mac VideoToolbox encoding with the Quest compositor VSync grid so frames arrive right before pick with lower motion-to-photon latency.")
+                    Text(L10n.string("ui.vr.advanced.display_lock_detail"))
                 } accessory: {
-                    Toggle("Display Lock Pacing",
+                    Toggle(L10n.string("ui.vr.advanced.display_lock"),
                            isOn: Binding(get: { vr.displayLockPacing }, set: { vr.displayLockPacing = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1758,12 +1767,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Desktop Text Sharpening") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.desktop_sharpening")) {
                     SymbolTile(name: "textformat.size.larger", colors: vr.desktopSharpening ? TileColors.gold : TileColors.graphite)
                 } detail: {
-                    Text("Uses Quest compositor Normal Sharpening, hardware VTPixelTransfer average scaling, and a dynamic QP ≤ 18 text ceiling for crisp Mac desktop panels.")
+                    Text(L10n.string("ui.vr.advanced.desktop_sharpening_detail"))
                 } accessory: {
-                    Toggle("Desktop Text Sharpening",
+                    Toggle(L10n.string("ui.vr.advanced.desktop_sharpening"),
                            isOn: Binding(get: { vr.desktopSharpening }, set: { vr.desktopSharpening = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1772,12 +1781,12 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Upscale on Headset (SGSR)") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.sgsr")) {
                     SymbolTile(name: "sparkles.rectangle.stack", colors: vr.headsetUpscale ? TileColors.violet : TileColors.graphite)
                 } detail: {
-                    Text("When Render Resolution is below 100%, skips Mac MetalFX upscaling and encodes at the game's native rendered size, letting the Quest upscale via Snapdragon SGSR for ~10–15 ms lower latency and extra Mac GPU headroom. Upscaled image may look different from MetalFX solution. Toggle it live to compare.")
+                    Text(L10n.string("ui.vr.advanced.sgsr_detail"))
                 } accessory: {
-                    Toggle("Upscale on Headset (SGSR)",
+                    Toggle(L10n.string("ui.vr.advanced.sgsr"),
                            isOn: Binding(get: { vr.headsetUpscale }, set: { vr.headsetUpscale = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -1821,15 +1830,15 @@ struct VRView: View {
 
                 ObeliskCardDivider()
 
-                ObeliskRow(title: "Auto-Fix USB-C Connection") {
+                ObeliskRow(title: L10n.string("ui.vr.advanced.usb_ncm")) {
                     SymbolTile(
                         name: "cable.connector",
                         colors: vr.autoFixUsbNcm ? TileColors.blue : TileColors.graphite
                     )
                 } detail: {
-                    Text("Automatically switches a USB-connected Quest out of File Transfer (MTP) mode into USB-C Ethernet (CDC-NCM) via ADB so Obelisk VR streams over the cable instead of falling back to Wi-Fi.")
+                    Text(L10n.string("ui.vr.advanced.usb_ncm_detail"))
                 } accessory: {
-                    Toggle("Auto-Fix USB-C Connection",
+                    Toggle(L10n.string("ui.vr.advanced.usb_ncm"),
                            isOn: Binding(get: { vr.autoFixUsbNcm }, set: { vr.autoFixUsbNcm = $0 }))
                         .toggleStyle(.switch)
                         .labelsHidden()
@@ -2238,7 +2247,7 @@ private struct VRminInstallWizardSheet: View {
                     number: 4,
                     done: step4Done,
                     active: step3Done && !step4Done,
-                    title: "Install Quest Headset Microphone (Obelisk VR Mic)",
+                    title: L10n.string("ui.vr.wizard.step4_title"),
                     detail: step4Detail
                 ) {
                     if !step4Done {
@@ -2247,14 +2256,14 @@ private struct VRminInstallWizardSheet: View {
                                 .controlSize(.small)
                         } else if step3Done {
                             AccentCapsuleButton(
-                                title: "Install Driver",
+                                title: L10n.string("ui.vr.mic.install_driver"),
                                 identifier: "vr-wizard-install-mic"
                             ) {
                                 vr.installMicDriver()
                             }
                         } else {
                             GlassCapsuleButton(
-                                title: "Install Driver",
+                                title: L10n.string("ui.vr.mic.install_driver"),
                                 systemImage: "mic.fill",
                                 identifier: "vr-wizard-install-mic"
                             ) {
@@ -2416,15 +2425,15 @@ private struct VRminInstallWizardSheet: View {
 
     private var step4Detail: String {
         if step4Done {
-            return "Obelisk VR Mic is installed — your Quest headset microphone will be used automatically in VR games."
+            return L10n.string("ui.vr.wizard.step4_done")
         }
         if vr.isInstallingMicDriver {
-            return "Installing Obelisk VR Mic CoreAudio driver and reloading macOS audio…"
+            return L10n.string("ui.vr.wizard.step4_installing")
         }
         if let err = vr.micDriverError, !err.isEmpty {
             return err
         }
-        return "Installs the virtual Obelisk VR Mic driver so VRChat and other VR games use your Quest microphone instead of your Mac's mic."
+        return L10n.string("ui.vr.wizard.step4_detail")
     }
 }
 
@@ -2446,23 +2455,23 @@ private struct TongueCalibrationWizardSheet: View {
 
         var title: String {
             switch self {
-            case .neutral: return "Neutral (Mouth Closed)"
-            case .center:  return "Straight Out (Center)"
-            case .left:    return "Tongue Left"
-            case .right:   return "Tongue Right"
-            case .up:      return "Tongue Up"
-            case .down:    return "Tongue Down"
+            case .neutral: return L10n.string("ui.vr.tongue.pose.neutral")
+            case .center:  return L10n.string("ui.vr.tongue.pose.center")
+            case .left:    return L10n.string("ui.vr.tongue.pose.left")
+            case .right:   return L10n.string("ui.vr.tongue.pose.right")
+            case .up:      return L10n.string("ui.vr.tongue.pose.up")
+            case .down:    return L10n.string("ui.vr.tongue.pose.down")
             }
         }
 
         var instruction: String {
             switch self {
-            case .neutral: return "Relax your mouth with your tongue fully inside."
-            case .center:  return "Stick your tongue straight forward in the center."
-            case .left:    return "Point your tongue toward your left."
-            case .right:   return "Point your tongue toward your right."
-            case .up:      return "Point your tongue upward toward your upper lip."
-            case .down:    return "Point your tongue downward toward your chin."
+            case .neutral: return L10n.string("ui.vr.tongue.pose.neutral_hint")
+            case .center:  return L10n.string("ui.vr.tongue.pose.center_hint")
+            case .left:    return L10n.string("ui.vr.tongue.pose.left_hint")
+            case .right:   return L10n.string("ui.vr.tongue.pose.right_hint")
+            case .up:      return L10n.string("ui.vr.tongue.pose.up_hint")
+            case .down:    return L10n.string("ui.vr.tongue.pose.down_hint")
             }
         }
 
@@ -2514,9 +2523,9 @@ private struct TongueCalibrationWizardSheet: View {
             HStack(spacing: 12) {
                 SymbolTile(name: "scope", colors: isCameraLive ? TileColors.green : TileColors.violet)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Tongue Tracking Calibration")
+                    Text(L10n.string("ui.vr.tongue.wizard.title"))
                         .font(.system(size: 16, weight: .bold))
-                    Text("Tunes neutral visibility and 2D left/right/up/down range to your face.")
+                    Text(L10n.string("ui.vr.tongue.wizard.subtitle"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -2525,7 +2534,7 @@ private struct TongueCalibrationWizardSheet: View {
                     Circle()
                         .fill(isCameraLive ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(isCameraLive ? "Stereo Camera Live" : "Waiting for Camera")
+                    Text(isCameraLive ? L10n.string("ui.vr.tongue.wizard.camera_live") : L10n.string("ui.vr.tongue.wizard.camera_waiting"))
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(isCameraLive ? .green : .orange)
                 }
@@ -2542,15 +2551,15 @@ private struct TongueCalibrationWizardSheet: View {
                     if isRunningWizard, let step = activeStep {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack {
-                                Text("Step \(step.rawValue + 1) of \(PoseStep.allCases.count): \(step.title)")
+                                Text(L10n.string("ui.vr.tongue.wizard.step_header", step.rawValue + 1, PoseStep.allCases.count, step.title))
                                     .font(.system(size: 13, weight: .bold))
                                 Spacer()
                                 if case .getReady = phase {
-                                    Text("Get Ready…")
+                                    Text(L10n.string("ui.vr.tongue.wizard.get_ready"))
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.orange)
                                 } else {
-                                    Text("Capturing — Hold Still")
+                                    Text(L10n.string("ui.vr.tongue.wizard.capturing"))
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(.green)
                                 }
@@ -2580,7 +2589,7 @@ private struct TongueCalibrationWizardSheet: View {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
-                            Text("Start VR Stream in Obelisk FX and make sure Quest Pro Camera Service is running on your headset.")
+                            Text(L10n.string("ui.vr.tongue.wizard.camera_hint"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -2605,7 +2614,7 @@ private struct TongueCalibrationWizardSheet: View {
                                             .font(.system(size: 10, weight: .bold))
                                             .foregroundStyle(.green)
                                     } else {
-                                        Text("\(step.rawValue + 1)")
+                                        Text(String(step.rawValue + 1))
                                             .font(.system(size: 10, weight: .bold).monospacedDigit())
                                             .foregroundStyle(active ? ObeliskStyle.accent : .secondary)
                                     }
@@ -2625,17 +2634,17 @@ private struct TongueCalibrationWizardSheet: View {
                     if let cal = vr.tongueCalibration, !isRunningWizard {
                         Divider()
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Fine-Tune (Live in VRChat)")
+                            Text(L10n.string("ui.vr.tongue.wizard.fine_tune"))
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 16) {
-                                Toggle("Invert Left / Right", isOn: Binding(
+                                Toggle(L10n.string("ui.vr.tongue.wizard.invert_x"), isOn: Binding(
                                     get: { cal.invertX },
                                     set: { var next = cal; next.invertX = $0; vr.saveTongueCalibration(next) }
                                 ))
                                 .toggleStyle(.checkbox)
                                 .font(.system(size: 12))
-                                Toggle("Invert Up / Down", isOn: Binding(
+                                Toggle(L10n.string("ui.vr.tongue.wizard.invert_y"), isOn: Binding(
                                     get: { cal.invertY },
                                     set: { var next = cal; next.invertY = $0; vr.saveTongueCalibration(next) }
                                 ))
@@ -2643,7 +2652,7 @@ private struct TongueCalibrationWizardSheet: View {
                                 .font(.system(size: 12))
                             }
                             HStack(spacing: 8) {
-                                Text("Deadzone")
+                                Text(L10n.string("ui.vr.tongue.wizard.deadzone"))
                                     .font(.system(size: 12))
                                     .foregroundStyle(.secondary)
                                 Slider(
@@ -2654,14 +2663,14 @@ private struct TongueCalibrationWizardSheet: View {
                                     in: 0.0...0.25,
                                     step: 0.01
                                 )
-                                Text("\(Int((cal.deadzone * 100).rounded()))%")
+                                Text(L10n.string("ui.vr.format.percent", Int((cal.deadzone * 100).rounded())))
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .frame(width: 34, alignment: .trailing)
                             }
                         }
                     } else if !isRunningWizard {
-                        Toggle("Audio beeps during countdown (hands-free in headset)", isOn: $audioCues)
+                        Toggle(L10n.string("ui.vr.tongue.wizard.audio_beeps"), isOn: $audioCues)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
@@ -2721,15 +2730,15 @@ private struct TongueCalibrationWizardSheet: View {
                         }
                         // Cardinal labels
                         VStack {
-                            Text("UP").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Text(L10n.string("ui.vr.tongue.wizard.radar_up")).font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                             Spacer()
-                            Text("DOWN").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Text(L10n.string("ui.vr.tongue.wizard.radar_down")).font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                         }
                         .padding(6)
                         HStack {
-                            Text("L").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Text(L10n.string("ui.vr.tongue.wizard.radar_left")).font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                             Spacer()
-                            Text("R").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
+                            Text(L10n.string("ui.vr.tongue.wizard.radar_right")).font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                         }
                         .padding(7)
                     }
@@ -2737,12 +2746,12 @@ private struct TongueCalibrationWizardSheet: View {
 
                     // Compact meters
                     VStack(alignment: .leading, spacing: 6) {
-                        meterRow("Visibility", value: vr.tongueTelemetry.vis, color: vr.tongueTelemetry.visible ? .green : .secondary)
-                        meterRow("Extension", value: vr.tongueTelemetry.ext, color: ObeliskStyle.accent)
+                        meterRow(L10n.string("ui.vr.tongue.wizard.visibility"), value: vr.tongueTelemetry.vis, color: vr.tongueTelemetry.visible ? .green : .secondary)
+                        meterRow(L10n.string("ui.vr.tongue.wizard.extension"), value: vr.tongueTelemetry.ext, color: ObeliskStyle.accent)
                         HStack {
-                            Text(String(format: "Cal: %+.2f, %+.2f", vr.tongueTelemetry.calX, vr.tongueTelemetry.calY))
+                            Text(L10n.string("ui.vr.tongue.wizard.cal_values", vr.tongueTelemetry.calX, vr.tongueTelemetry.calY))
                             Spacer()
-                            Text(String(format: "Raw: %+.2f, %+.2f", vr.tongueTelemetry.rawH, vr.tongueTelemetry.rawV))
+                            Text(L10n.string("ui.vr.tongue.wizard.raw_values", vr.tongueTelemetry.rawH, vr.tongueTelemetry.rawV))
                         }
                         .font(.system(size: 10).monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -2757,18 +2766,18 @@ private struct TongueCalibrationWizardSheet: View {
             HStack(spacing: 10) {
                 if vr.hasTongueCalibration && !isRunningWizard {
                     GlassCapsuleButton(
-                        title: "Reset to Default",
+                        title: L10n.string("ui.vr.tongue.wizard.reset_default"),
                         systemImage: "arrow.counterclockwise",
                         identifier: "vr-tongue-wizard-reset"
                     ) {
                         vr.resetTongueCalibration()
-                        statusMessage = "Calibration reset to default."
+                        statusMessage = L10n.string("ui.vr.tongue.wizard.reset_done")
                     }
                 }
                 Spacer(minLength: 8)
                 if isRunningWizard {
                     GlassCapsuleButton(
-                        title: "Cancel",
+                        title: L10n.string("ui.common.cancel"),
                         systemImage: "xmark",
                         identifier: "vr-tongue-wizard-cancel"
                     ) {
@@ -2776,7 +2785,7 @@ private struct TongueCalibrationWizardSheet: View {
                     }
                 } else {
                     AccentCapsuleButton(
-                        title: vr.hasTongueCalibration ? "Run 6-Step Calibration Again" : "Start 6-Step Calibration",
+                        title: vr.hasTongueCalibration ? L10n.string("ui.vr.tongue.wizard.run_again") : L10n.string("ui.vr.tongue.wizard.start"),
                         identifier: "vr-tongue-wizard-start"
                     ) {
                         startWizard()
@@ -2784,7 +2793,7 @@ private struct TongueCalibrationWizardSheet: View {
                     .disabled(!isCameraLive)
 
                     GlassCapsuleButton(
-                        title: "Done",
+                        title: L10n.string("ui.vr.wizard.done"),
                         systemImage: "checkmark",
                         identifier: "vr-tongue-wizard-done"
                     ) {
@@ -2923,7 +2932,7 @@ private struct TongueCalibrationWizardSheet: View {
             guard !center.isEmpty, !left.isEmpty, !right.isEmpty, !up.isEmpty, !down.isEmpty else {
                 vr.sendTongueCalCommand("cancel")
                 phase = .idle
-                statusMessage = "Calibration interrupted — camera frames stopped arriving."
+                statusMessage = L10n.string("ui.vr.tongue.wizard.interrupted")
                 return
             }
 
@@ -2939,7 +2948,7 @@ private struct TongueCalibrationWizardSheet: View {
                 playCue("Glass")
                 phase = .completed
                 stepProgress = 1.0
-                statusMessage = vr.tongueCalLastMessage ?? "Personalized stereo calibration saved!"
+                statusMessage = vr.tongueCalLastMessage ?? L10n.string("ui.vr.tongue.wizard.saved_v3")
                 return
             }
 
@@ -2967,7 +2976,7 @@ private struct TongueCalibrationWizardSheet: View {
             playCue("Glass")
             phase = .completed
             stepProgress = 1.0
-            statusMessage = "Calibration saved! Move your tongue to test on the radar and live in VRChat."
+            statusMessage = L10n.string("ui.vr.tongue.wizard.saved_v2")
         }
     }
 }

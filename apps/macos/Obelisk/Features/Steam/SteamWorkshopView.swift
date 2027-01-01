@@ -510,7 +510,7 @@ struct SteamWorkshopView: View {
                 }
                 if item.votesUp + item.votesDown > 0 {
                     let pct = Int(round(item.voteScore * 100))
-                    Label("\(pct)%", systemImage: "hand.thumbsup.fill")
+                    Label(L10n.string("ui.vr.format.percent", pct), systemImage: "hand.thumbsup.fill")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
@@ -794,7 +794,7 @@ private struct SteamWorkshopItemSheet: View {
                             Label(WorkshopFormatting.compactCount(item.views), systemImage: "eye.fill")
                         }
                         if item.votesUp + item.votesDown > 0 {
-                            Label("\(Int(round(item.voteScore * 100)))%", systemImage: "hand.thumbsup.fill")
+                            Label(L10n.string("ui.vr.format.percent", Int(round(item.voteScore * 100))), systemImage: "hand.thumbsup.fill")
                         }
                         if item.timeUpdated > 0 {
                             Label(
