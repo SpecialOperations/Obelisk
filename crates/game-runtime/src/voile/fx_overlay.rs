@@ -73,43 +73,43 @@ struct OverlayStamp {
     proton_ge: bool,
 }
 
-/// Built-in pinned fallback for `v0.1.20-metalfx` so Obelisk FX can download
+/// Built-in pinned fallback for `v0.1.21-metalfx` so Obelisk FX can download
 /// and verify the runtime overlay directly from GitHub release assets even if
 /// GitHub's REST API is rate-limited.
 fn built_in() -> OverlayRelease {
     const BASE: &str =
-        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.20-metalfx";
+        "https://github.com/SpecialOperations/voile-lkd/releases/download/v0.1.21-metalfx";
     OverlayRelease {
-        tag: "v0.1.20-metalfx".into(),
+        tag: "v0.1.21-metalfx".into(),
         wsd: OverlayAsset {
             url: format!("{BASE}/wsd-arm64"),
-            size: 340_464,
-            sha256: "adf436d017f4951ef4b65f5aa974646c9c4fe5fa72c6165115a6207a807576c8".into(),
+            size: 341_728,
+            sha256: "8bdafb2526f9ee763ee86fcaf3936a25f98360520cd302c7c3d613279bc01d0c".into(),
         },
         fexdarwin_run: Some(OverlayAsset {
             url: format!("{BASE}/fexdarwin-run-arm64"),
             size: 4_209_968,
-            sha256: "e41555f8de5e169fab3b989c9e880d7d2e6d03a05b6ef45e911a0f35da7ba759".into(),
+            sha256: "5300d3ee170a28e34f704e4871b84e019e3cb599f4a2d55417f93a39ea688e74".into(),
         }),
         virgl_render_server: Some(OverlayAsset {
             url: format!("{BASE}/virgl_render_server-arm64"),
             size: 1_630_480,
-            sha256: "9bb8e4c696886c7ece40d7aac6fb6c80488e895fc9287b15dede25e6b02d16fd".into(),
+            sha256: "0f974be4568b3341e1a78be52b21a24f300cc8db60a8fa8fbd32542b08e022b9".into(),
         }),
         libvirglrenderer: Some(OverlayAsset {
             url: format!("{BASE}/libvirglrenderer.1.dylib-arm64"),
-            size: 2_062_016,
-            sha256: "2d3e91c8098e919403fa6112aad804e7d1c3bca9cdb5de1d8e12db06c973fa0f".into(),
+            size: 2_062_032,
+            sha256: "e5f37e61577a579960740065d89f79c0960003e9fa9478efeaeeac5d6416ad72".into(),
         }),
         dxmt_native: Some(OverlayAsset {
             url: format!("{BASE}/dxmt-native-arm64"),
-            size: 30_161_968,
-            sha256: "5e0d4b4915ffff224b9e018e280fbaeebb1f18744d237bdc26f2ed04f33ca14c".into(),
+            size: 30_162_832,
+            sha256: "04a89ab5721cbbc2c1923b0c1325f955014a1c2aeb0efd6ace38aebea80091f5".into(),
         }),
         neptune_windows: Some(OverlayAsset {
             url: format!("{BASE}/neptune-windows-x86_64.tar.gz"),
-            size: 1_742_806,
-            sha256: "d32010d17a623bc355ea1bc415a03fd630c88ab832816ac2b26ad121a5ff4fd3".into(),
+            size: 5_313_793,
+            sha256: "6f1f4ccc8659ccd7530982ec1828ca791952d9e4323c5051915cd463ad13c722".into(),
         }),
         gst_rtsp_root: Some(OverlayAsset {
             url: format!("{BASE}/gst-rtsp-root-x86_64.tar.gz"),
@@ -118,8 +118,8 @@ fn built_in() -> OverlayRelease {
         }),
         wine_media_clipboard: Some(OverlayAsset {
             url: format!("{BASE}/wine-media-clipboard-x86_64.tar.gz"),
-            size: 5_358_516,
-            sha256: "d812082c309fab693f4713a409fb5881d7f015d088b1b219ff1fe93117f06d7d".into(),
+            size: 5_686_275,
+            sha256: "a264bbc747eeebfdb4aa37ba48a0d8bb5bd84ecf7bf0dbb97d2ecc4b623e54bb".into(),
         }),
         proton_experimental: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-experimental-x86_64.tar.gz"),
@@ -128,8 +128,8 @@ fn built_in() -> OverlayRelease {
         }),
         proton_ge: Some(OverlayAsset {
             url: format!("{BASE}/wine-proton-ge-x86_64.tar.gz"),
-            size: 143_622_418,
-            sha256: "1cc54a905f1c9f3028a992aa929105d3d0bfbc915a57bfbd92201e1f4f33b14c".into(),
+            size: 143_621_856,
+            sha256: "cb82906f90515f99acbe7951103949bef8427925b6dac5419f4b43aecaa9fad1".into(),
         }),
     }
 }
@@ -1450,7 +1450,7 @@ mod tests {
     fn built_in_release_has_valid_urls_and_checksums() {
         let rel = built_in();
         assert!(is_valid_release(&rel));
-        assert_eq!(rel.tag, "v0.1.20-metalfx");
+        assert_eq!(rel.tag, "v0.1.21-metalfx");
         assert!(rel.dxmt_native.is_some());
         assert!(rel.neptune_windows.is_some());
         assert!(rel.gst_rtsp_root.is_some());
