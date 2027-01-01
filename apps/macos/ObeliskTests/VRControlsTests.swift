@@ -41,6 +41,28 @@ final class VRControlsTests: XCTestCase {
         }
     }
 
+    /// The renderer writes `emparejados.json` once a Quest pairs.
+    func testNetworkWakesTheRendererOnlyOnceAHeadsetPaired() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("emparejados.json")
+        XCTAssertFalse(VRModel.hasPairedHeadset(in: folder))
+        try Data("{}".utf8).write(to: file)
+        XCTAssertFalse(VRModel.hasPairedHeadset(in: folder))
+        try Data(#"{"quest-id-1":{"token":"t","name":"Quest 3"}}"#.utf8).write(to: file)
+        XCTAssertTrue(VRModel.hasPairedHeadset(in: folder))
+    }
+
+    @MainActor
+    func testALVRHeadsetsAreNotTrustedByDefault() throws {
+        let name = "com.zagrios.obelisk.tests.vr-alvr.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let library = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        XCTAssertFalse(VRModel(locations: ObeliskLocations.of(library: library), defaults: defaults).alvrAutoConnect)
+    }
+
     func testBaseAppleSiliconDetection() {
         XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M1", gpuCores: 8))
         XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M2", gpuCores: 10))

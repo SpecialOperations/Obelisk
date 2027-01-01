@@ -244,7 +244,7 @@ struct VRView: View {
                 } else if vr.vdPairing {
                     Text("Pairing armed — select this Mac from the Virtual Desktop Computers tab on your headset.")
                 } else {
-                    Text("Listening on your local network (UDP 38850). Open Virtual Desktop on your headset and pick this Mac, or click Pair New Headset.")
+                    Text("Listening on your local network (UDP 38850). Click Pair New Headset the first time, then pick this Mac in Virtual Desktop on your headset.")
                 }
             } accessory: {
                 HStack(spacing: 8) {
@@ -327,7 +327,7 @@ struct VRView: View {
                 } else if let err = vr.alvrError, !err.isEmpty {
                     Text(err).foregroundStyle(.orange)
                 } else if !vr.isRunning {
-                    Text("Start the VR Server above, then open ALVR (v20.14.x) on your headset to connect automatically.")
+                    Text("Start the VR Server above, then open ALVR (v20.14.x) on your headset.")
                 } else if vr.alvrDiscoveredDevices.isEmpty {
                     Text("Listening via Bonjour (_alvr._tcp) and UDP 9943 for Vision Pro or any ALVR v20.14.x headset on your Wi-Fi…")
                 } else {
@@ -379,7 +379,7 @@ struct VRView: View {
             ObeliskRow(title: "Auto-Connect ALVR Headsets") {
                 SymbolTile(name: "bolt.horizontal.fill", colors: vr.alvrAutoConnect ? TileColors.green : TileColors.graphite)
             } detail: {
-                Text("Automatically trusts and connects when you open ALVR on your headset on the same Wi-Fi network.")
+                Text("Connects to any ALVR headset that appears on your network, without asking. Turn this on only on a network you trust.")
             } accessory: {
                 Toggle("Auto-Connect ALVR Headsets",
                        isOn: Binding(get: { vr.alvrAutoConnect }, set: { vr.alvrAutoConnect = $0 }))
@@ -417,7 +417,7 @@ struct VRView: View {
             ObeliskRow(title: "ALVR Quick Setup") {
                 SymbolTile(name: "list.number", colors: TileColors.gold)
             } detail: {
-                Text("1. Install ALVR v20.14.x on your headset (free on the Apple Vision Pro App Store).  2. Pair controllers (e.g. PSVR2 Sense on Vision Pro) or use hand tracking.  3. Start VR Server above, open ALVR, and launch VRChat.")
+                Text("1. Install ALVR v20.14.x on your headset (free on the Apple Vision Pro App Store).  2. Pair controllers (e.g. PSVR2 Sense on Vision Pro) or use hand tracking.  3. Start VR Server above, open ALVR, click Connect next to your headset, and launch VRChat.")
             } accessory: {
                 EmptyView()
             }

@@ -730,7 +730,7 @@ public:
 			discovery_key = sk.key;
 		else
 			key_error = sk.error;
-		pairing = cfg.pairing or accounts.list().empty();
+		pairing = cfg.pairing;
 		active_source.store(cfg.initial_source, std::memory_order_relaxed);
 		desktop_hevc = cfg.prefer_hevc;
 		desktop_monitors = {MonitorFormat{}};
@@ -757,21 +757,13 @@ public:
 	{
 		try
 		{
-			if (not discovery_key)
-			{
-				fprintf(stderr, "[vd-bridge] %s\n", key_error.c_str());
-				char msg[512];
-				snprintf(msg, sizeof msg, "{\"event\":\"error\",\"message\":\"%s\"}", json_escape(key_error).c_str());
-				ipc.send_status(msg);
-			}
-			else
-			{
+			if (discovery_key)
 				udp_fd = bind_udp(cfg.discovery_port, bound_discovery);
-			}
 			uint16_t * bp[] = {&bound_control, &bound_data, &bound_video, &bound_audio};
 			uint16_t wp[] = {cfg.control_port, cfg.data_port, cfg.video_port, cfg.audio_port};
 			for (int i = 0; i < 4; ++i)
-				listen_fd[i] = listen_tcp(wp[i], *bp[i]);
+				// Without a key the channels are neither paired nor encrypted.
+				listen_fd[i] = listen_tcp(wp[i], *bp[i], discovery_key.has_value());
 		}
 		catch (const BindError & e)
 		{
@@ -811,6 +803,14 @@ public:
 		         bound_control, bound_discovery, pairing.load() ? "true" : "false",
 		         (cfg.encrypt_local and discovery_key) ? "true" : "false");
 		ipc.send_status(buf);
+		// After "listening", which clears the error the app shows.
+		if (not discovery_key)
+		{
+			fprintf(stderr, "[vd-bridge] %s\n", key_error.c_str());
+			char msg[512];
+			snprintf(msg, sizeof msg, "{\"event\":\"error\",\"message\":\"%s\"}", json_escape(key_error).c_str());
+			ipc.send_status(msg);
+		}
 
 		accept_th = std::thread([this] { accept_loop(); });
 		sender_th = std::thread([this] { sender_loop(); });
