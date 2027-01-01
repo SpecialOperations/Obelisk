@@ -14402,7 +14402,7 @@ final class ALVRLink {
             "--codec", (env["VR_CODEC"] ?? "hevc")
         ]
         if env["VR_TRANSPORT"]?.lowercased() == "tcp" { args.append("--tcp") }
-        if env["VR_ALVR_AUTO_TRUST"] == "0" { args.append("--no-auto-trust") }
+        if env["VR_ALVR_AUTO_TRUST"] == "1" { args.append("--auto-trust") }
         if let ip = env["VR_ALVR_IP"], !ip.isEmpty { args += ["--target-ip", ip] }
         p.arguments = args
         do {

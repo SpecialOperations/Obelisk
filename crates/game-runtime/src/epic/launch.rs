@@ -12,10 +12,17 @@ use crate::wine::EpicRelaunch;
 use epic_kit::{client::LaunchPlan, friends::Activity};
 use obelisk_core::OnlineStatus;
 use std::{
+    fs::File,
     io::{Read, Write},
     path::Path,
     sync::Arc,
 };
+
+/// The name of the file that holds a launch's ownership token.
+const OWNERSHIP: &str = "ownership.bin";
+/// How long a token is left alone once made: far longer than a launch takes
+/// to lock it.
+const SETTLED: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The Epic services a launch uses. Tests replace them.
 #[allow(async_fn_in_trait)]
@@ -95,12 +102,12 @@ pub(crate) struct Launch<S: Services = epic_kit::client::Client> {
     request: Request<Epic>,
     api: Option<Arc<S>>,
     activity: Option<Activity>,
-    ownership: Option<tempfile::TempDir>,
+    ownership: Option<Ownership>,
 }
 
 /// Keeps the launch plan's ownership token until the game exits.
 pub(crate) struct Host {
-    _ownership: Option<tempfile::TempDir>,
+    _ownership: Option<Ownership>,
     relaunch: Option<EpicRelaunch>,
 }
 
@@ -163,10 +170,14 @@ impl<S: Services> lifecycle::Launch for Launch<S> {
     ) -> Result<(Target, Option<Architecture>)> {
         let plan = self.api()?.launch_plan(&self.request.config).await?;
         session.cloud().check()?;
+        sweep(&std::env::temp_dir());
+        if let Some(wine) = &self.request.wine {
+            sweep(&wine.prefix.join("drive_c"));
+        }
         // A fresh plan, after Rosetta was installed, drops the old token.
         let started = started(&self.request, &plan)?;
         self.activity = plan.activity;
-        self.ownership = started.kept;
+        self.ownership = started.kept.map(Ownership::hold).transpose()?;
         Ok((started.target, Some(started.architecture)))
     }
 
@@ -241,13 +252,63 @@ fn started(request: &Request<Epic>, plan: &LaunchPlan) -> Result<Started> {
     request.target(&plan.target, ownership(plan), None)
 }
 
+/// An ownership token on disk. A launch holds a lock on its file, which macOS
+/// releases however the supervisor ends, so a later launch can tell a token
+/// in use from one that a killed launch left.
+struct Ownership {
+    _lock: File,
+    _folder: tempfile::TempDir,
+}
+
+impl Ownership {
+    fn hold(folder: tempfile::TempDir) -> std::io::Result<Self> {
+        let lock = File::open(folder.path().join(OWNERSHIP))?;
+        lock.lock_shared()?;
+        Ok(Self {
+            _lock: lock,
+            _folder: folder,
+        })
+    }
+}
+
+/// Removes the ownership tokens that killed launches left in `parent`. A
+/// token made within the last minute stays: its launch may not have locked
+/// it yet.
+fn sweep(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let private = entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && ["obelisk-", ".obelisk-"]
+                .iter()
+                .any(|prefix| name.to_string_lossy().starts_with(prefix));
+        if !private {
+            continue;
+        }
+        let Ok(token) = File::open(entry.path().join(OWNERSHIP)) else {
+            continue;
+        };
+        let settled = token
+            .metadata()
+            .and_then(|file| file.modified())
+            .is_ok_and(|made| made.elapsed().is_ok_and(|age| age >= SETTLED));
+        if settled && token.try_lock().is_ok() {
+            // Nothing but the token: the folder goes when that leaves it empty.
+            let _ = std::fs::remove_file(entry.path().join(OWNERSHIP));
+            let _ = std::fs::remove_dir(entry.path());
+        }
+    }
+}
+
 /// The plan's ownership token, which the game reads from a private file its
 /// `-epicovt` argument names.
 fn ownership(plan: &LaunchPlan) -> Option<ArgumentFile<'_>> {
     plan.ownership_token.as_deref().map(|bytes| ArgumentFile {
         argument: "-epicovt",
         folder: "obelisk-epic-ownership-",
-        name: "ownership.bin",
+        name: OWNERSHIP,
         bytes,
     })
 }

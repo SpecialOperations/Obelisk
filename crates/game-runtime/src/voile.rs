@@ -628,7 +628,6 @@ pub fn remove_replaced(root: &Path) {
             && Some(name) != kept.as_deref()
             && name != feed::KEPT
             && name != feed::PRERELEASES
-            && name != fx_overlay::FEED_FILE
             && name != fx_overlay::PROTON_EXPERIMENTAL_OPT_IN
             && name != fx_overlay::PROTON_GE_OPT_IN
             && !name.starts_with(UNFINISHED)

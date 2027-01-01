@@ -4,9 +4,9 @@ import os
 import Sparkle
 
 /// Obelisk's own updates, through Sparkle. Once a day Obelisk reads the latest
-/// release's appcast.xml and, by default, downloads a newer version and
-/// installs it when Obelisk really quits; otherwise Sparkle offers it in its
-/// own window. A player who takes beta releases gets the pre-releases the
+/// release's appcast.xml and Sparkle offers a newer version in its own
+/// window; when the player turns automatic updates on, Obelisk downloads it
+/// and installs it as it really quits. A player who takes beta releases gets the pre-releases the
 /// feed lists too, whichever version is newest; one who stops taking them
 /// goes back to the latest release, as `ReleaseReturn` tells.
 @MainActor

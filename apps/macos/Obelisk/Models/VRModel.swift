@@ -616,7 +616,8 @@ struct VRTongueCalibration: Codable, Equatable, Sendable {
 /// commands from ObeliskVRRenderer on UDP 9102.
 private final class VRNetworkBridge: @unchecked Sendable {
     struct Handlers: Sendable {
-        let onWakeRequest: @Sendable () -> Void
+        /// Whether the request came from this Mac.
+        let onWakeRequest: @Sendable (Bool) -> Void
         let onSettingsUpdate: @Sendable (Int?, Int?, Int?, Int?, String?, String?, String?) -> Void
         let onPrefUpdate: @Sendable (Bool?, Int?, Bool?, Bool?, Double?, Int?) -> Void
         let onTuningPrefUpdate: @Sendable (String?, Bool?, Bool?, Bool?) -> Void
@@ -951,7 +952,7 @@ private final class VRNetworkBridge: @unchecked Sendable {
                     continue
                 }
                 if text.contains("\"start\"") {
-                    self.handlers.onWakeRequest()
+                    self.handlers.onWakeRequest(isLocal)
                 }
             }
         }
@@ -1585,6 +1586,7 @@ final class VRModel {
     var vdError: String?
     private(set) var officialVDStreamerRunning = false
     @ObservationIgnored private var vdPendingPair = false
+    @ObservationIgnored private var reportedUnpairedWake = false
     @ObservationIgnored private var vdCommandRev = 0
     @ObservationIgnored private var alvrCommandRev = 0
 
@@ -1888,7 +1890,7 @@ final class VRModel {
         overlayNotifications = defaults.object(forKey: Keys.overlayNotifications) as? Bool ?? true
         autoFixUsbNcm = defaults.object(forKey: Keys.autoFixUsbNcm) as? Bool ?? true
         alvrEnabled = defaults.object(forKey: Keys.alvrEnabled) as? Bool ?? false
-        alvrAutoConnect = defaults.object(forKey: Keys.alvrAutoConnect) as? Bool ?? true
+        alvrAutoConnect = defaults.object(forKey: Keys.alvrAutoConnect) as? Bool ?? false
         alvrManualIP = defaults.string(forKey: Keys.alvrManualIP) ?? ""
         vdEnabled = defaults.object(forKey: Keys.vdEnabled) as? Bool ?? false
         let savedSteamVRPath = defaults.string(forKey: Keys.steamVRPath) ?? ""
@@ -3757,12 +3759,28 @@ final class VRModel {
         }
     }
 
+    /// Whether a Quest ever paired with this Mac. The renderer keeps the paired
+    /// ones in `emparejados.json`. A wake request carries no credential, so
+    /// until then the network cannot start the renderer.
+    nonisolated static func hasPairedHeadset(in dataDirectory: URL) -> Bool {
+        guard let data = try? Data(contentsOf: dataDirectory.appendingPathComponent("emparejados.json")),
+              let paired = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return !paired.isEmpty
+    }
+
     private func startNetworkBridge() {
         let hostName = (Host.current().localizedName ?? "Mac").replacingOccurrences(of: "\"", with: "")
         let handlers = VRNetworkBridge.Handlers(
-            onWakeRequest: { [weak self] in
+            onWakeRequest: { [weak self] isLocal in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isRunning else { return }
+                    guard isLocal || Self.hasPairedHeadset(in: self.dataDirectory) else {
+                        if !self.reportedUnpairedWake {
+                            self.reportedUnpairedWake = true
+                            self.appendLog("A headset asked to connect, but none is paired with this Mac yet. Start the VR server here to pair it.")
+                        }
+                        return
+                    }
                     self.appendLog("Quest requested connection — starting VR renderer")
                     self.startServer()
                 }

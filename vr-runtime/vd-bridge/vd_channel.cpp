@@ -405,7 +405,7 @@ void tune_socket(int fd, bool keepalive, int service_type)
 #endif
 }
 
-static int bind_any(int type, uint16_t port, uint16_t & bound)
+static int bind_port(int type, uint16_t port, uint16_t & bound, bool lan)
 {
 	int fd = socket(AF_INET6, type, 0);
 	if (fd < 0)
@@ -415,11 +415,18 @@ static int bind_any(int type, uint16_t port, uint16_t & bound)
 	}
 	int zero = 0, one = 1;
 	setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	// On the loopback it would hide that another program holds the port on
+	// every address, as the official Streamer does.
+	if (lan)
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 	sockaddr_in6 a{};
 	a.sin6_family = AF_INET6;
 	a.sin6_port = htons(port);
-	a.sin6_addr = in6addr_any;
+	// The IPv4-mapped loopback: the socket is dual-stack.
+	if (lan)
+		a.sin6_addr = in6addr_any;
+	else
+		inet_pton(AF_INET6, "::ffff:127.0.0.1", &a.sin6_addr);
 	if (bind(fd, (sockaddr *)&a, sizeof a) != 0)
 	{
 		int e = errno;
@@ -432,9 +439,9 @@ static int bind_any(int type, uint16_t port, uint16_t & bound)
 	return fd;
 }
 
-int listen_tcp(uint16_t port, uint16_t & bound)
+int listen_tcp(uint16_t port, uint16_t & bound, bool lan)
 {
-	int fd = bind_any(SOCK_STREAM, port, bound);
+	int fd = bind_port(SOCK_STREAM, port, bound, lan);
 	if (listen(fd, 4) != 0)
 	{
 		int e = errno;
@@ -446,7 +453,7 @@ int listen_tcp(uint16_t port, uint16_t & bound)
 
 int bind_udp(uint16_t port, uint16_t & bound)
 {
-	int fd = bind_any(SOCK_DGRAM, port, bound);
+	int fd = bind_port(SOCK_DGRAM, port, bound, true);
 	int one = 1;
 	setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
 	return fd;

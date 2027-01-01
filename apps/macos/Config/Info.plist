@@ -3,8 +3,8 @@
 <!-- What Xcode adds to the Info.plist it generates. Sparkle reads the latest release's appcast.xml, which
      .github/workflows/appcast.yml signs with the private key of SUPublicEDKey; it lists the newest pre-release, when
      newer than that release, on the beta channel, which Obelisk takes only with Settings' beta versions on. Obelisk
-     checks once a day without asking first, and installs a new version when it quits until the player turns that off
-     in Settings. -->
+     checks once a day without asking first, and asks before it downloads a new version until the player turns
+     automatic updates on in Settings. Sparkle checks an update's signature before it opens the disk image, not after. -->
 <plist version="1.0">
 <dict>
 	<key>SUFeedURL</key>
@@ -14,6 +14,8 @@
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 	<key>NSBonjourServices</key>
 	<array>

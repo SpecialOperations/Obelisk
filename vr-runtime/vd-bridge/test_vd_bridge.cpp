@@ -1060,6 +1060,27 @@ void test_e2e_bridge(const char * bridge_path)
 	printf("[test] ObeliskVDBridge full E2E loopback: PASS\n");
 }
 
+void test_listener_reach()
+{
+	for (bool lan: {false, true})
+	{
+		uint16_t port = 0;
+		int fd = listen_tcp(0, port, lan);
+		sockaddr_in6 a{};
+		socklen_t len = sizeof a;
+		::getsockname(fd, (sockaddr *)&a, &len);
+		in6_addr loopback{};
+		inet_pton(AF_INET6, "::ffff:127.0.0.1", &loopback);
+		const in6_addr & expected = lan ? in6addr_any : loopback;
+		check(IN6_ARE_ADDR_EQUAL(&a.sin6_addr, &expected), "only a LAN listener is open to other machines");
+		int peer = connect_tcp("127.0.0.1", port);
+		check(peer >= 0, "this Mac reaches the listener");
+		::close(peer);
+		::close(fd);
+	}
+	printf("[test] Listener reach: PASS\n");
+}
+
 void test_eaddrinuse_graceful(const char * bridge_path)
 {
 	// Occupy a TCP port to force EADDRINUSE
@@ -1620,6 +1641,7 @@ int main(int argc, char ** argv)
 	test_discovery_offers_and_accounts();
 	test_stick_scroll();
 	test_desktop_wire_and_input();
+	test_listener_reach();
 	if (argc >= 2)
 	{
 		test_e2e_bridge(argv[1]);

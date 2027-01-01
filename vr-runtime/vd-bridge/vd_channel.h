@@ -69,7 +69,8 @@ struct SliceHeader;
 size_t send_video_frame(Channel &, const FrameMetadata & md, std::span<const uint8_t> eye0, std::span<const uint8_t> eye1);
 size_t send_video_slice(Channel &, const SliceHeader & sh, std::span<const uint8_t> data);
 
-int listen_tcp(uint16_t port, uint16_t & bound_port);
+// Without `lan`, only this Mac reaches the port.
+int listen_tcp(uint16_t port, uint16_t & bound_port, bool lan);
 int bind_udp(uint16_t port, uint16_t & bound_port);
 void tune_socket(int fd, bool keepalive, int service_type = -1);
 int connect_tcp(const std::string & host, uint16_t port);

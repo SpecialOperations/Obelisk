@@ -2,6 +2,14 @@ use tokio::time::{Duration, timeout};
 
 use super::*;
 
+/// The application of the game these hosts serve.
+fn game(client_id: &str) -> Option<Application> {
+    Some(Application {
+        client_id: client_id.into(),
+        full_trust: true,
+    })
+}
+
 /// A host at a socket in a private folder, for a player who never signed in.
 fn hosting() -> (tempfile::TempDir, Host, PathBuf) {
     let folder = tempfile::Builder::new()
@@ -12,7 +20,7 @@ fn hosting() -> (tempfile::TempDir, Host, PathBuf) {
     let player = Player {
         account: Account::new(reqwest::Client::new()),
     };
-    let host = player.host(&socket).unwrap();
+    let host = player.host(&socket, game("000000004C12AE6F")).unwrap();
     (folder, host, socket)
 }
 
@@ -26,14 +34,15 @@ impl Signed {
     const ANSWER: &str = "<MSATokenResponse><Token>t=user&amp;p=</Token><Expiry>1800000000</Expiry>\
         <DeviceRps>t=device</DeviceRps><DeviceExpiry>1800000600</DeviceExpiry></MSATokenResponse>";
 
-    /// A host of this account at a socket in a private folder.
-    fn hosting(&self) -> (tempfile::TempDir, Host, PathBuf) {
+    /// A host of this account, for a game of `application`, at a socket in a
+    /// private folder.
+    fn hosting(&self, application: Option<Application>) -> (tempfile::TempDir, Host, PathBuf) {
         let folder = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap();
         let socket = folder.path().join("xbox.sock");
-        let host = Host::of(self.clone(), &socket).unwrap();
+        let host = Host::of(self.clone(), &socket, application).unwrap();
         (folder, host, socket)
     }
 }
@@ -90,7 +99,7 @@ async fn a_ping_is_answered_with_what_it_carried() {
 #[tokio::test]
 async fn a_request_for_tickets_is_answered_with_those_of_the_application_it_names() {
     let account = Signed::default();
-    let (_folder, _host, socket) = account.hosting();
+    let (_folder, _host, socket) = account.hosting(game("000000004C12AE6F"));
     let mut stream = UnixStream::connect(&socket).await.unwrap();
     let request = "<MSATokenRequest><ClientId>000000004C12AE6F</ClientId>\
         <AllowUi>false</AllowUi><MSAFullTrust>true</MSAFullTrust></MSATokenRequest>";
@@ -103,24 +112,46 @@ async fn a_request_for_tickets_is_answered_with_those_of_the_application_it_name
         *account.asked.lock().unwrap(),
         [("000000004C12AE6F".to_owned(), true)]
     );
-    // A name that could not name a request to Microsoft asks the account
-    // nothing.
-    let request = "<MSATokenRequest><ClientId>id&amp;scope=other</ClientId>\
-        <AllowUi>false</AllowUi><MSAFullTrust>false</MSAFullTrust></MSATokenRequest>";
-    assert_eq!(
-        asked(&mut stream, 3, request.as_bytes()).await.unwrap(),
-        (4, Vec::new())
-    );
-    assert_eq!(account.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_for_tickets_the_game_does_not_sign_in_with_asks_the_account_nothing() {
+    let request = |client_id: &str, full_trust: bool| {
+        format!(
+            "<MSATokenRequest><ClientId>{client_id}</ClientId><AllowUi>false</AllowUi>\
+            <MSAFullTrust>{full_trust}</MSAFullTrust></MSATokenRequest>"
+        )
+    };
+    for (application, request) in [
+        // Another application, the same one with another trust, then any at
+        // all from a game whose configuration names none.
+        (game("000000004C12AE6F"), request("000000004424DA1F", true)),
+        (game("000000004C12AE6F"), request("000000004C12AE6F", false)),
+        (None, request("000000004C12AE6F", true)),
+        // The Xbox app, which a game's configuration may not claim to be.
+        (game(CLIENT_ID), request(CLIENT_ID, true)),
+        // The game's own, when it could not name a request to Microsoft.
+        (game("id&scope=other"), request("id&amp;scope=other", true)),
+    ] {
+        let account = Signed::default();
+        let (_folder, _host, socket) = account.hosting(application);
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        assert_eq!(
+            asked(&mut stream, 3, request.as_bytes()).await.unwrap(),
+            (4, Vec::new()),
+            "{request}"
+        );
+        assert!(account.asked.lock().unwrap().is_empty(), "{request}");
+    }
 }
 
 #[tokio::test]
 async fn a_request_for_tickets_that_cannot_be_served_is_answered_empty() {
     let (_folder, _host, socket) = hosting();
     let mut stream = UnixStream::connect(&socket).await.unwrap();
-    // An application's name that could not name a request to Microsoft.
-    let request = "<MSATokenRequest><ClientId>id&amp;scope=other</ClientId>\
-        <AllowUi>false</AllowUi><MSAFullTrust>false</MSAFullTrust></MSATokenRequest>";
+    // The game's own application, for a player who never signed in.
+    let request = "<MSATokenRequest><ClientId>000000004C12AE6F</ClientId>\
+        <AllowUi>false</AllowUi><MSAFullTrust>true</MSAFullTrust></MSATokenRequest>";
     assert_eq!(
         asked(&mut stream, 3, request.as_bytes()).await.unwrap(),
         (4, Vec::new())
@@ -144,6 +175,17 @@ async fn what_no_runtime_says_ends_the_connection() {
         let ended = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
         assert!(matches!(ended, Ok(Ok(0))), "{bytes:?}");
     }
+}
+
+#[tokio::test]
+async fn an_open_connection_ends_with_its_host() {
+    let (_folder, host, socket) = hosting();
+    let mut stream = UnixStream::connect(&socket).await.unwrap();
+    asked(&mut stream, 1, b"").await.unwrap();
+    drop(host);
+    let mut answer = Vec::new();
+    let ended = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+    assert!(matches!(ended, Ok(Ok(0))));
 }
 
 #[tokio::test]
@@ -175,7 +217,7 @@ async fn live_the_runtime_of_voile_s_wine_is_handed_this_host_s_tickets() {
     let wine = std::env::var_os("WINE").expect("WINE names the wine of a Voile runtime");
     let program = std::env::var_os("OBELISK_XBOX_SIGN_IN").expect("OBELISK_XBOX_SIGN_IN");
     let account = Signed::default();
-    let (folder, _host, socket) = account.hosting();
+    let (folder, _host, socket) = account.hosting(game("000000004C12AE6F"));
     let game = folder.path().join("game");
     std::fs::create_dir(&game).unwrap();
     std::fs::copy(program, game.join("Game.exe")).unwrap();

@@ -21,7 +21,7 @@ mod download;
 mod launch;
 pub use crate::library::{Access, Game, GameInfo, valid_product_id};
 pub use download::{Installation, TransferProgress, TransferState, installation_directory_name};
-pub use launch::{InstalledLaunch, installed_launch};
+pub use launch::{Application, InstalledLaunch, installed_launch};
 
 /// How Obelisk names an Xbox game's builds in its receipts, folders and ids.
 /// The Store serves a PC build alone: no Xbox game has a Mac build.

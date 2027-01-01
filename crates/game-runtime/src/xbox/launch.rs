@@ -4,7 +4,7 @@
 //! place and which goes when the game exits, and answers the game's runtime
 //! there for as long as the game runs.
 use super::*;
-use crate::launch_shell::{Launchable as _, Request, Shared};
+use crate::launch_shell::{Request, Shared};
 use crate::supervisor::{
     Error as Core, Target,
     architecture::Architecture,
@@ -16,7 +16,7 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use xbox_kit::play::Player;
+use xbox_kit::{client::Application, play::Player};
 
 /// The installation whose sealed programs voile-wine reads elsewhere.
 const SEALED: &str = "WINE_OBELISK_SEALED";
@@ -50,8 +50,9 @@ pub(crate) trait Services: Sized + Send + Sync + 'static {
     /// `folder`, with the licence the Store grants now; it fails when the
     /// Store grants none.
     async fn unseal(&self, install: &Path, folder: &Path) -> Result<()>;
-    /// Answers the game's runtime at `socket`.
-    fn host(&self, socket: &Path) -> Result<Self::Host>;
+    /// Answers the game's runtime at `socket` with the tickets of
+    /// `application`, the game's own.
+    fn host(&self, socket: &Path, application: Option<Application>) -> Result<Self::Host>;
     fn rosetta(helper: &Path) -> std::result::Result<bool, Core>;
 }
 
@@ -65,8 +66,8 @@ impl Services for Player {
         Player::unseal(self, install, folder).await?;
         Ok(())
     }
-    fn host(&self, socket: &Path) -> Result<Self::Host> {
-        Ok(Player::host(self, socket)?)
+    fn host(&self, socket: &Path, application: Option<Application>) -> Result<Self::Host> {
+        Ok(Player::host(self, socket, application)?)
     }
     fn rosetta(helper: &Path) -> std::result::Result<bool, Core> {
         crate::supervisor::architecture::rosetta_available(helper)
@@ -133,7 +134,8 @@ impl<S: Services> lifecycle::Launch for Launch<S> {
     async fn target(&mut self, _: &Arc<Session<Xbox>>) -> Result<(Target, Option<Architecture>)> {
         self.check_runtime()?;
         let player = self.player.as_ref().ok_or(Error::Session)?;
-        let installed = Xbox::installed(&self.request.config)?;
+        let config = &self.request.config;
+        let installed = xbox_kit::client::installed_launch(&config.product_id, &config.install)?;
         // The folder of this launch's earlier target goes first.
         self.shared = None;
         let temporary = std::env::temp_dir();
@@ -143,7 +145,7 @@ impl<S: Services> lifecycle::Launch for Launch<S> {
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(&temporary)?;
         let shared = Host {
-            _host: player.host(&folder.path().join(HOST))?,
+            _host: player.host(&folder.path().join(HOST), installed.application)?,
             folder,
         };
         let folder = shared.folder.path();

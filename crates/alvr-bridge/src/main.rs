@@ -94,7 +94,7 @@ impl Default for BridgeConfig {
             mbps: 150,
             codec: CodecType::Hevc,
             use_tcp_stream: false,
-            auto_trust: true,
+            auto_trust: false,
             manual_ip: None,
         }
     }
@@ -1409,8 +1409,8 @@ fn parse_args() -> BridgeConfig {
                 cfg.use_tcp_stream = true;
                 i += 1;
             }
-            "--no-auto-trust" => {
-                cfg.auto_trust = false;
+            "--auto-trust" => {
+                cfg.auto_trust = true;
                 i += 1;
             }
             "--target-ip" if i + 1 < args.len() => {
