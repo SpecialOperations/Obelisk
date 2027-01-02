@@ -1,0 +1,4 @@
+## Novedades en Obelisk FX 0.7.2.3
+
+- **Voile base fijado en `v26.3.0-28` verificado (soluciona [#25](https://github.com/SpecialOperations/Obelisk/issues/25)):** Para evitar que betas o actualizaciones sin probar de Voile upstream desactiven el overlay de VR/DXMT/Neptune de Obelisk FX, la base de Voile queda fijada en `v26.3.0-28` y se oculta la opción de versiones beta en Ajustes (quienes la tenían activada vuelven automáticamente a la versión estable). Las actualizaciones firmadas del overlay propio de Obelisk FX siguen llegando automáticamente.
+- **Mejoras en el registro en vivo de VR:** El **Registro en vivo del renderizador** en **VR → Avanzado** ahora permite seleccionar texto multilínea, incluye un botón **Copiar registro** con un clic y guarda el registro automáticamente en `VR/renderer.log`.

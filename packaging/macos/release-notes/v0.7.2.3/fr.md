@@ -1,0 +1,4 @@
+## Nouveautés d’Obelisk FX 0.7.2.3
+
+- **Base Voile épinglée sur `v26.3.0-28` vérifiée (corrige [#25](https://github.com/SpecialOperations/Obelisk/issues/25)) :** Pour éviter que des versions bêta ou non testées de Voile en amont ne désactivent l’overlay VR/DXMT/Neptune d’Obelisk FX, la base Voile reste fixée sur `v26.3.0-28` et l’option Versions bêta est masquée dans les Réglages (toute activation antérieure est automatiquement réinitialisée). Les mises à jour signées de l’overlay Obelisk FX continuent d’arriver automatiquement.
+- **Amélioration du journal VR en direct :** Le **Journal du moteur de rendu en direct** sous **VR → Avancé** prend désormais en charge la sélection multi-lignes, ajoute un bouton **Copier le journal** en un clic et enregistre automatiquement le journal dans `VR/renderer.log`.

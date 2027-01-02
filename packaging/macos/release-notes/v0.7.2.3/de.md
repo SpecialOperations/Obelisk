@@ -1,0 +1,4 @@
+## Neu in Obelisk FX 0.7.2.3
+
+- **Basis-Voile auf getestetes `v26.3.0-28` fixiert (Behebung von [#25](https://github.com/SpecialOperations/Obelisk/issues/25)):** Um zu verhindern, dass Upstream-Voile-Betas oder ungetestete Updates das Obelisk-FX-VR-/DXMT-/Neptune-Overlay deaktivieren, bleibt Basis-Voile nun auf dem verifizierten `v26.3.0-28` fixiert und der Beta-Schalter in den Einstellungen ist ausgeblendet (zuvor aktivierte Beta-Optionen werden automatisch zurückgesetzt). Obelisk-FX-eigene signierte Live-Overlay-Updates werden weiterhin automatisch installiert.
+- **Besseres VR-Live-Renderer-Protokoll:** In **VR → Erweitert → Live-Renderer-Protokoll** lässt sich der Text nun mehrzeilig markieren und per **Protokoll kopieren**-Schaltfläche kopieren; zusätzlich wird das Protokoll automatisch unter `VR/renderer.log` gespeichert.
