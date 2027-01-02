@@ -272,6 +272,12 @@ struct Offer {
 
 impl Offer {
     fn read(root: &Path) -> Self {
+        if !feed::FOLLOW_UPSTREAM_FEED {
+            return Self {
+                offered: Vec::new(),
+                prereleases: false,
+            };
+        }
         Self {
             offered: feed::offered(root),
             prereleases: feed::takes_prereleases(root),
@@ -287,8 +293,21 @@ impl Offer {
     /// Whether Obelisk leaves the release named `version`, as `left` tells.
     /// A release the feed does not name stays, unless it is a beta while the
     /// player takes none: the feed keeps no beta older than its newest
-    /// release.
+    /// release. When base Voile is pinned (`!FOLLOW_UPSTREAM_FEED`), any
+    /// release newer than `voile-release.json` is also left so players stay
+    /// on the verified base Voile release.
     fn leaves(&self, version: &str) -> bool {
+        if !feed::FOLLOW_UPSTREAM_FEED && self.offered.is_empty() {
+            if is_beta(version) {
+                return true;
+            }
+            if let (Some(ver), Some(pinned)) = (numbers(version), numbers(&release().version))
+                && ver > pinned
+            {
+                return true;
+            }
+            return false;
+        }
         match self
             .offered
             .iter()
@@ -626,7 +645,7 @@ pub fn remove_replaced(root: &Path) {
     remove_entries(root, |name| {
         name != DEVELOPMENT
             && Some(name) != kept.as_deref()
-            && name != feed::KEPT
+            && !(feed::FOLLOW_UPSTREAM_FEED && name == feed::KEPT)
             && name != feed::PRERELEASES
             && name != fx_overlay::MANIFEST_FILE
             && name != fx_overlay::MANIFEST_SIG_FILE

@@ -12,6 +12,12 @@ use base64::Engine as _;
 use serde::Deserialize;
 use std::{fs, io, path::Path};
 
+/// Whether Obelisk FX follows Zagrios/Voile's upstream `voile-feed.json`.
+/// Kept `false` so base Voile stays pinned to the tested release in
+/// `voile-release.json` while live updates come from Obelisk FX's own
+/// Ed25519-signed `SpecialOperations/voile-lkd` overlay. Flip to `true` to
+/// re-enable upstream Voile feed updates.
+pub(super) const FOLLOW_UPSTREAM_FEED: bool = false;
 /// The feed, and its signature beside it with `.sig` added.
 const URL: &str = "https://raw.githubusercontent.com/Zagrios/Voile/main/voile-feed.json";
 /// The public key the feed is signed with, made by Voile's
@@ -64,7 +70,13 @@ pub(super) fn offered(root: &Path) -> Vec<Offered> {
 
 /// Reads the feed again and keeps it in `root` once its signature holds.
 /// Without the network, or with a feed it cannot check, the last one stays.
+/// When `FOLLOW_UPSTREAM_FEED` is `false`, removes any cached upstream feed
+/// from older builds and leaves base Voile pinned to `voile-release.json`.
 pub(crate) async fn refresh(root: &Path) {
+    if !FOLLOW_UPSTREAM_FEED {
+        let _ = fs::remove_file(root.join(KEPT));
+        return;
+    }
     let signature = format!("{URL}.sig");
     let (feed, signature) = tokio::join!(
         crate::remote::fetched(URL),

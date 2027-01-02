@@ -181,6 +181,9 @@ fn games_run_in_the_newest_release_of_obelisk_s_contract() {
 
 #[test]
 fn a_withdrawn_release_runs_no_game_and_goes_with_the_others_replaced() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-1", r#"{"version": "v1.0.0-1"}"#);
@@ -208,6 +211,9 @@ fn a_withdrawn_release_runs_no_game_and_goes_with_the_others_replaced() {
 
 #[test]
 fn the_release_wanted_is_the_newest_the_feed_offers_for_obelisk_s_contract() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     assert_eq!(&Offer::read(root).wanted(), release(), "no feed read yet");
@@ -246,7 +252,10 @@ fn asks(root: &Path, minimum: Option<&'static str>) -> Option<bool> {
 fn a_launch_waits_for_a_missing_release_and_asks_about_a_newer_one() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    feed(root, &offered("v1.0.0-3", 1, None));
+    let pinned = &release().version;
+    if feed::FOLLOW_UPSTREAM_FEED {
+        feed(root, &offered("v1.0.0-3", 1, None));
+    }
     assert_eq!(standing(root, None), Standing::Missing);
 
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -257,13 +266,18 @@ fn a_launch_waits_for_a_missing_release_and_asks_about_a_newer_one() {
         "the game needs the release offered"
     );
     assert_eq!(
-        asks(root, Some("v1.0.0-9")),
+        asks(root, Some("v99.0.0-9")),
         Some(false),
         "no release offered is enough: the game runs in the newest it can"
     );
     assert_eq!(asks(root, Some("v1.0.0-2")), Some(false));
 
-    lay(root, "v1.0.0-3", r#"{"version": "v1.0.0-3"}"#);
+    let current_ver = if feed::FOLLOW_UPSTREAM_FEED {
+        "v1.0.0-3"
+    } else {
+        pinned.as_str()
+    };
+    lay(root, current_ver, &format!(r#"{{"version": "{current_ver}"}}"#));
     assert_eq!(
         standing(
             root,
@@ -277,12 +291,14 @@ fn a_launch_waits_for_a_missing_release_and_asks_about_a_newer_one() {
 
     fs::create_dir_all(root.join("current/bin")).unwrap();
     fs::write(root.join("current/bin/wine"), "wine").unwrap();
-    feed(root, &offered("v1.0.0-4", 1, None));
+    if feed::FOLLOW_UPSTREAM_FEED {
+        feed(root, &offered("v1.0.0-4", 1, None));
+    }
     assert_eq!(
         standing(
             root,
             Some(Requirement {
-                minimum: Some("v1.0.0-4"),
+                minimum: Some("v99.0.0-1"),
                 ..Default::default()
             })
         ),
@@ -292,6 +308,9 @@ fn a_launch_waits_for_a_missing_release_and_asks_about_a_newer_one() {
 
 #[test]
 fn a_launch_offers_what_each_release_newer_than_the_one_in_place_brings() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -361,7 +380,12 @@ async fn a_release_keeps_the_ones_before_it_until_they_are_removed() {
 async fn repairing_an_installed_release_replaces_only_the_lost_linux_libraries() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().join("Voile");
-    let (archive, release) = release_archive(directory.path(), "v1.0.0-2", "v1.0.0-2");
+    let ver = if feed::FOLLOW_UPSTREAM_FEED {
+        "v1.0.0-2".to_owned()
+    } else {
+        release().version.clone()
+    };
+    let (archive, release) = release_archive(directory.path(), &ver, &ver);
     let install = Install::new();
     let folder = install
         .install(&root, &release, Some(&archive))
@@ -522,6 +546,9 @@ fn the_development_linux_runtime_takes_precedence() {
 
 #[test]
 fn a_player_without_beta_releases_leaves_a_pre_release_for_the_newest_release() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -558,6 +585,9 @@ fn a_player_without_beta_releases_leaves_a_pre_release_for_the_newest_release() 
 
 #[test]
 fn a_player_who_takes_beta_releases_runs_the_newest_release_or_pre_release() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -614,6 +644,9 @@ fn a_player_who_takes_beta_releases_runs_the_newest_release_or_pre_release() {
 
 #[test]
 fn a_pre_release_turned_into_a_release_runs_for_every_player() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-3", r#"{"version": "v1.0.0-3"}"#);
@@ -628,6 +661,9 @@ fn a_pre_release_turned_into_a_release_runs_for_every_player() {
 
 #[test]
 fn a_player_who_takes_beta_releases_runs_the_newest_beta_until_its_release() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -660,6 +696,9 @@ fn a_player_who_takes_beta_releases_runs_the_newest_beta_until_its_release() {
 
 #[test]
 fn a_beta_the_feed_no_longer_lists_is_still_left_without_beta_releases() {
+    if !feed::FOLLOW_UPSTREAM_FEED {
+        return;
+    }
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     lay(root, "v1.0.0-2", r#"{"version": "v1.0.0-2"}"#);
@@ -701,4 +740,49 @@ fn mach9_follows_the_selected_release_and_never_uses_a_stale_engine() {
     remove_replaced(root);
     assert!(!root.join("v1.0.0-1").exists());
     assert!(root.join("current/arm64/bin/wine").exists());
+}
+
+#[tokio::test]
+async fn base_voile_stays_pinned_and_ignores_upstream_feed_and_newer_releases() {
+    assert!(!feed::FOLLOW_UPSTREAM_FEED);
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let pinned = &release().version;
+    assert_eq!(pinned, "v26.3.0-28");
+
+    // Stale upstream feed.json offering v26.3.0-29 and betas must be ignored and cleaned up.
+    feed_with_prereleases(
+        root,
+        &offered("v26.3.0-29", 1, None),
+        &offered("v26.3.0-29.beta2", 1, None),
+    );
+    take_prereleases(root, true).unwrap();
+    assert_eq!(Offer::read(root).wanted().version, *pinned);
+
+    // Unpinned newer release or beta on disk is left in favor of the pinned release.
+    lay(root, "v26.3.0-29.beta2", r#"{"version":"v26.3.0-29.beta2"}"#);
+    lay(root, "v26.3.0-29", r#"{"version":"v26.3.0-29"}"#);
+    assert_eq!(runtime(root), None);
+    assert_eq!(standing(root, None), Standing::Missing);
+
+    // Once the pinned release is installed, it is selected and newer/stale folders + feed.json go away.
+    lay(root, pinned, &format!(r#"{{"version":"{pinned}"}}"#));
+    fs::write(root.join(fx_overlay::MANIFEST_FILE), b"{}").unwrap();
+    fs::write(root.join(fx_overlay::MANIFEST_SIG_FILE), b"sig").unwrap();
+    assert_eq!(runtime(root), Some(root.join(pinned)));
+    assert_eq!(standing(root, None), Standing::Current);
+
+    remove_replaced(root);
+    assert!(!root.join("v26.3.0-29.beta2").exists());
+    assert!(!root.join("v26.3.0-29").exists());
+    assert!(!root.join(feed::KEPT).exists());
+    assert!(root.join(pinned).is_dir());
+    assert!(root.join(fx_overlay::MANIFEST_FILE).is_file());
+    assert!(root.join(fx_overlay::MANIFEST_SIG_FILE).is_file());
+
+    // feed::refresh removes any stale feed.json without contacting upstream.
+    feed(root, &offered("v26.3.0-30", 1, None));
+    assert!(root.join(feed::KEPT).is_file());
+    feed::refresh(root).await;
+    assert!(!root.join(feed::KEPT).exists());
 }

@@ -41,8 +41,10 @@ struct SettingsView: View {
                             autoUpdateVRmin
                             ObeliskCardDivider()
                             rootedVRminWiFiInstall
-                            ObeliskCardDivider()
-                            betaReleases
+                            if AppUpdates.betaReleasesUIEnabled {
+                                ObeliskCardDivider()
+                                betaReleases
+                            }
                             switch model.updates.returnStanding {
                             case .ready(let release):
                                 ObeliskCardDivider()

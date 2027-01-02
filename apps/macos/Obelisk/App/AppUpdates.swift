@@ -49,6 +49,11 @@ final class AppUpdates {
         }
     }
     static let betaReleasesKey = "obelisk.updates.betaReleases"
+    /// Controls whether the Beta versions toggle is shown in Settings. While
+    /// `false`, live builds keep players on stable Voile and Obelisk releases
+    /// (clearing any prior beta opt-in on launch) while leaving the beta channel
+    /// plumbing intact to re-enable later.
+    static let betaReleasesUIEnabled = false
     /// The newest release a feed ever listed, below which Obelisk never goes
     /// back.
     static let newestReleaseKey = "obelisk.updates.newestRelease"
@@ -74,13 +79,20 @@ final class AppUpdates {
         self.starts = starts
         self.defaults = defaults
         self.keepVoileChoice = keepVoileChoice
-        // A beta the player installed without ever choosing is their choice
-        // of beta versions: Obelisk keeps it rather than going back.
         let running = Self.runningVersion
-        if defaults.object(forKey: Self.betaReleasesKey) == nil && ReleaseReturn.isBeta(running) {
-            defaults.set(true, forKey: Self.betaReleasesKey)
+        if !Self.betaReleasesUIEnabled && !AppIdentity.isTestHost {
+            if defaults.bool(forKey: Self.betaReleasesKey) {
+                defaults.set(false, forKey: Self.betaReleasesKey)
+            }
+            takesBetaReleases = false
+        } else {
+            // A beta the player installed without ever choosing is their choice
+            // of beta versions: Obelisk keeps it rather than going back.
+            if defaults.object(forKey: Self.betaReleasesKey) == nil && ReleaseReturn.isBeta(running) {
+                defaults.set(true, forKey: Self.betaReleasesKey)
+            }
+            takesBetaReleases = defaults.bool(forKey: Self.betaReleasesKey)
         }
-        takesBetaReleases = defaults.bool(forKey: Self.betaReleasesKey)
         controller = SPUStandardUpdaterController(startingUpdater: starts, updaterDelegate: delegate,
                                                   userDriverDelegate: nil)
         delegate.takesBetaReleases = { [weak self] in self?.takesBetaReleases ?? false }
