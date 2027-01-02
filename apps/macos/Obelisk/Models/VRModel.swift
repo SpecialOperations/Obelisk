@@ -1587,6 +1587,7 @@ final class VRModel {
     private(set) var officialVDStreamerRunning = false
     @ObservationIgnored private var vdPendingPair = false
     @ObservationIgnored private var reportedUnpairedWake = false
+    @ObservationIgnored private var didResetSessionLog = false
     @ObservationIgnored private var vdCommandRev = 0
     @ObservationIgnored private var alvrCommandRev = 0
 
@@ -2533,6 +2534,13 @@ final class VRModel {
     func openDataFolder() {
         try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(dataDirectory)
+    }
+
+    func copyLogsToPasteboard() {
+        let content = logs.joined(separator: "\n")
+        guard !content.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(content, forType: .string)
     }
 
     func chooseSteamVRFolder() {
@@ -4250,6 +4258,22 @@ final class VRModel {
         logs.append(line)
         if logs.count > 400 {
             logs.removeFirst(logs.count - 400)
+        }
+        guard !AppIdentity.isTestHost else { return }
+        let file = dataDirectory.appendingPathComponent("renderer.log")
+        let entry = Data("\(line)\n".utf8)
+        try? FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true)
+        let shouldReset = !didResetSessionLog
+            || ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.intValue ?? 0) > 512 * 1024
+        if shouldReset {
+            didResetSessionLog = true
+            try? entry.write(to: file, options: .atomic)
+        } else if let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: entry)
+        } else {
+            try? entry.write(to: file, options: .atomic)
         }
     }
 }

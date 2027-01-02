@@ -8,6 +8,7 @@ struct VRView: View {
     @Bindable var model: AppModel
     @State private var showAllInstalled = false
     @State private var showLogs = false
+    @State private var copiedLogs = false
     @State private var showBannerReleaseNotes = false
     @State private var showingReleaseNotesSheet = false
     @State private var showingInstallWizard = false
@@ -1910,19 +1911,36 @@ struct VRView: View {
                 ObeliskCardDivider()
 
                 DisclosureGroup(L10n.string("ui.vr.runtime.live_log"), isExpanded: $showLogs) {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(vr.logs.enumerated()), id: \.offset) { _, line in
-                                Text(line)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .trailing, spacing: 8) {
+                        HStack {
+                            Spacer()
+                            GlassCapsuleButton(
+                                title: copiedLogs
+                                    ? L10n.string("ui.vr.runtime.copied_log")
+                                    : L10n.string("ui.vr.runtime.copy_log"),
+                                systemImage: copiedLogs ? "checkmark" : "doc.on.doc",
+                                identifier: "vr-copy-logs"
+                            ) {
+                                vr.copyLogsToPasteboard()
+                                copiedLogs = true
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    copiedLogs = false
+                                }
                             }
+                            .disabled(vr.logs.isEmpty)
                         }
-                        .padding(10)
+                        ScrollView {
+                            Text(vr.logs.joined(separator: "\n"))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                        }
+                        .frame(height: 180)
+                        .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    .frame(height: 180)
-                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
                     .padding(.top, 8)
                 }
                 .padding(.horizontal, 18)
