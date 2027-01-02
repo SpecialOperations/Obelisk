@@ -92,9 +92,22 @@ struct Fovea {
 let FOVEA = Fovea(env["VR_FOV"] ?? "0")
 /// (de a 64 píxeles: los tamaños «redondos» son los que el codificador por hardware acepta siempre)
 func round16(_ v: Double) -> Int { max(256, Int((v / 64).rounded()) * 64) }
+/// Códec del video de los juegos: HEVC (H.265, por defecto) o H.264 (VR_CODEC=h264). Si la Mac no puede HEVC, se usa H.264.
+var CODEC_HEVC = (env["VR_CODEC"] ?? "hevc").lowercased() != "h264"
+/// VideoToolbox low-latency H.264 hardware encoder and Quest H.264 decoders cap
+/// side-by-side frame width at 4096 px (2048 px per eye). Preserve aspect ratio
+/// (divisible by 16) while keeping game render size SW×SH unchanged.
+let H264_MAX_SBS_W = 4096
+func clampForH264(_ w: Int, _ h: Int) -> (Int, Int) {
+    guard w > H264_MAX_SBS_W else { return (w, h) }
+    let scale = Double(H264_MAX_SBS_W) / Double(w)
+    let ch = max(256, (Int((Double(h) * scale).rounded()) / 16) * 16)
+    return (H264_MAX_SBS_W, ch)
+}
 let SW = EYE * 2, SH = EYE_H                          // lo que dibuja el juego (los dos ojos, lado a lado)
-let W = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(0.5)) * 2 : SW   // lo que se codifica y se manda
-let H = FOVEA.on ? round16(Double(EYE_H) * FOVEA.ratio(FOVEA.cy)) : SH
+let rawW = FOVEA.on ? round16(Double(EYE) * FOVEA.ratio(0.5)) * 2 : SW   // lo que se codifica y se manda
+let rawH = FOVEA.on ? round16(Double(EYE_H) * FOVEA.ratio(FOVEA.cy)) : SH
+let (W, H) = (!CODEC_HEVC && rawW > H264_MAX_SBS_W) ? clampForH264(rawW, rawH) : (rawW, rawH)
 
 /// Watches a config file and its parent directory via kqueue vnode events to eliminate 1 Hz lstat polling.
 final class VnodeWatcher: @unchecked Sendable {
@@ -2891,8 +2904,6 @@ var DISPLAY_LOCK_ENABLED = env["VR_DISPLAY_LOCK"] != "0"
 var HEADSET_UPSCALE = env["VR_HEADSET_UPSCALE"] == "1"
 /// Dedicated UDP media port (dual-stack IPv4 Wi-Fi + IPv6 USB-C NCM)
 let UDP_MEDIA_PORT: UInt16 = 9104
-/// Códec del video de los juegos: HEVC (H.265, por defecto) o H.264 (VR_CODEC=h264). Si la Mac no puede HEVC, se usa H.264.
-var CODEC_HEVC = (env["VR_CODEC"] ?? "hevc") != "h264"
 /// Los ajustes generales de los juegos (los de «Todos los juegos»). Los que corren ahora (VR_EYE…) pueden ser los de un juego.
 let GEN_EYE = Int(env["VR_GEN_EYE"] ?? "") ?? Int(env["VR_EYE"] ?? "") ?? 1832
 let GEN_EYE_H = Int(env["VR_GEN_EYE_H"] ?? "") ?? Int(env["VR_EYE_H"] ?? "") ?? GEN_EYE
@@ -3621,43 +3632,44 @@ final class Encoder {
     init?(link: Link, shared: Shared) {
         self.link = link
         self.shared = shared
+        if !CODEC_HEVC && rawW > H264_MAX_SBS_W {
+            print("[mac] H.264 max width is \(H264_MAX_SBS_W) px: encoding \(W)x\(H) (game renders \(SW)x\(SH))")
+        }
         if !makeSession(lowLatency: true) { print("ERROR: no se pudo crear el codificador de video"); return nil }
     }
 
     /// Si el codificador descarta todos los cuadros (le pasa a algunos tamaños en el modo de baja latencia), se arma de
-    /// nuevo sin ese modo. Cuenta lo que sale para el registro.
+    /// nuevo en encodeQueue: primero sin modo baja latencia y, si sigue fallando, cambiando al códec alternativo (HEVC).
     private let statLock = NSLock()
-    private var outs = 0, drops = 0, errs = 0, inARow = 0, rebuilt = 0, statAt = DispatchTime.now().uptimeNanoseconds
+    private var outs = 0, drops = 0, errs = 0, inARow = 0, rebuilt = 0, pendingRebuild = 0
+    private var statAt = DispatchTime.now().uptimeNanoseconds
     private func note(ok: Bool, dropped: Bool) {
         statLock.lock()
         if ok { outs += 1; inARow = 0 } else { if dropped { drops += 1 } else { errs += 1 }; inARow += 1 }
-        let bad = inARow >= 20 && rebuilt < 2
+        let bad = inARow >= 20 && rebuilt < 2 && pendingRebuild == 0
         let now = DispatchTime.now().uptimeNanoseconds
         let report = now - statAt > 5_000_000_000 && (drops + errs > 0)
         let o = outs, d = drops, e = errs
         if report { statAt = now; outs = 0; drops = 0; errs = 0 }
-        if bad { inARow = 0; rebuilt += 1 }
+        if bad { inARow = 0; rebuilt += 1; pendingRebuild = rebuilt }
         let r = rebuilt
         statLock.unlock()
         if report { print("[mac] Codificador \(encW)x\(encH): \(o) cuadros codificados, \(d) descartados, \(e) con error (últimos 5 s)") }
         if bad {
-            print("[mac] ERROR: el codificador descartó 20 cuadros seguidos a \(encW)x\(encH). Lo armo de nuevo\(r == 1 ? " sin el modo de baja latencia" : "")…")
-            DispatchQueue.global().async { [self] in
-                if let s = session { VTCompressionSessionInvalidate(s) }
-                session = nil
-                _ = makeSession(lowLatency: false)
-                shared.requestKey()
-            }
+            let action = r == 1 ? " sin el modo de baja latencia" : " con \(CODEC_HEVC ? "H.264" : "HEVC")"
+            print("[mac] ERROR: el codificador descartó 20 cuadros seguidos a \(encW)x\(encH). Lo armo de nuevo\(action)…")
         }
     }
 
     @discardableResult
     private func makeSession(lowLatency ll: Bool) -> Bool {
         let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String: true] as CFDictionary
-        // HEVC primero (si se eligió); si la Mac no puede, H.264. Si VideoToolbox elige la CPU (pasa con imágenes
-        // muy grandes: en H.264, más de 4096 de ancho), primero se prueba el otro códec por hardware; la CPU, al final
+        // HEVC primero (si se eligió); si la Mac no puede, H.264. En H.264 > 4096 px de ancho el hardware de
+        // baja latencia falla con -12915 y el decodificador del Quest tampoco lo soporta: usar HEVC directo.
+        let h264TooWide = !CODEC_HEVC && (encW > H264_MAX_SBS_W || encH > H264_MAX_SBS_W)
+        let codecOrder: [Bool] = h264TooWide ? [true] : (CODEC_HEVC ? [true, false] : [false, true])
         var cpu: (VTCompressionSession, Bool, Bool)? = nil
-        search: for hevc in (CODEC_HEVC ? [true, false] : [false, true]) {
+        search: for hevc in codecOrder {
             for spec in (ll ? [lowLatency, nil] : [nil]) as [CFDictionary?] {
                 var s: VTCompressionSession?
                 let st = VTCompressionSessionCreate(
@@ -3710,7 +3722,7 @@ final class Encoder {
         // so UDP packet loss past FEC recovers with a small P-frame instead of a huge IDR spike.
         ltrEnabled = ll && set(kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue, quiet: true)
         ltr.reset()
-        if ltrEnabled { print("[mac] VideoToolbox LTR recovery enabled (\(W)x\(H))") }
+        if ltrEnabled { print("[mac] VideoToolbox LTR recovery enabled (\(encW)x\(encH))") }
         VTCompressionSessionPrepareToEncodeFrames(session)
         return true
     }
@@ -3783,12 +3795,27 @@ final class Encoder {
         }
         let pbW = CVPixelBufferGetWidth(pb), pbH = CVPixelBufferGetHeight(pb)
         var effectiveKey = forceKey
+        statLock.lock()
+        let rebuildAction = pendingRebuild
+        pendingRebuild = 0
+        statLock.unlock()
+        if rebuildAction != 0 {
+            if let s = session { VTCompressionSessionInvalidate(s) }
+            session = nil
+            if rebuildAction >= 2 {
+                CODEC_HEVC = !CODEC_HEVC
+            }
+            _ = makeSession(lowLatency: rebuildAction >= 2)
+            effectiveKey = true
+            onVideoSizeChange?(encW, encH, lastHeadsetSgsr)
+        }
         if pbW != encW || pbH != encH || headsetSgsr != lastHeadsetSgsr {
             let resized = (pbW != encW || pbH != encH)
             lastHeadsetSgsr = headsetSgsr
             if resized {
                 if let s = session { VTCompressionSessionInvalidate(s) }
                 session = nil
+                statLock.lock(); inARow = 0; rebuilt = 0; pendingRebuild = 0; statLock.unlock()
                 encW = pbW; encH = pbH
                 _ = makeSession(lowLatency: true)
                 effectiveKey = true
@@ -5488,10 +5515,11 @@ final class GameLink {
             vigiaSkip += 1
             if vigiaSkip % 20 != 0 { shared.endFrame(); return }
         }
-        if let fv = Foveator.shared, FOVEA.on || Foveator.vdFoveationActive || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
-            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
-            let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
-            let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
+        if let fv = Foveator.shared, FOVEA.on || Foveator.vdFoveationActive || W != SW || H != SH || ew != EYE || eh != SH || GameProfiles.shared.activeK < 0.999 || !quads.isEmpty || gpu != nil {
+            let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+            let rawOutW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
+            let rawOutH = useHeadsetUpscale ? max(256, eh & ~1) : H
+            let (outW, outH) = (!CODEC_HEVC && rawOutW > H264_MAX_SBS_W) ? clampForH264(rawOutW, rawOutH) : (rawOutW, rawOutH)
             var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
             if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
             guard let pb = po, fv.warpPixels(srcPtr, ew: ew, eh: eh, isRGBA: isRGBA, rects: eyeRects(), into: pb, quads: quads, gpu: gpu, skipMacUpscale: useHeadsetUpscale) else { shared.endFrame(); return }
@@ -5572,9 +5600,10 @@ final class GameLink {
             }   // el codificador está atrasado: descartar
         }
         let start = DispatchTime.now().uptimeNanoseconds
-        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && W == SW && H == SH && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
-        let outW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
-        let outH = useHeadsetUpscale ? max(256, eh & ~1) : H
+        let useHeadsetUpscale = HEADSET_UPSCALE && !FOVEA.on && !Foveator.vdFoveationActive && quads.isEmpty && GameProfiles.shared.activeK >= 0.999 && (ew < EYE - 8 || eh < SH - 8)
+        let rawOutW = useHeadsetUpscale ? max(256, (ew * 2) & ~3) : W
+        let rawOutH = useHeadsetUpscale ? max(256, eh & ~1) : H
+        let (outW, outH) = (!CODEC_HEVC && rawOutW > H264_MAX_SBS_W) ? clampForH264(rawOutW, rawOutH) : (rawOutW, rawOutH)
         var po: CVPixelBuffer? = nv12Buffer(width: outW, height: outH)
         if po == nil { CVPixelBufferPoolCreatePixelBuffer(nil, pool, &po) }
         guard let pb = po else {
