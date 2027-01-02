@@ -101,6 +101,23 @@ EOF
         # Sparkle shows the notes as HTML; a CDATA section cannot hold its own end.
         printf '      <description><![CDATA[%s]]></description>\n' "$(sed 's/]]>/]]]]><![CDATA[>/g' "$folder/notes.html")"
     fi
+    # Optional localized Sparkle release notes stored in packaging/macos/release-notes/<tag>/<lang>.md.
+    local notes_dir="$PROJECT_ROOT/packaging/macos/release-notes/$tag"
+    if [[ -d "$notes_dir" ]]; then
+        local lang_md lang
+        for lang_md in "$notes_dir"/*.md; do
+            [[ -f "$lang_md" ]] || continue
+            lang="$(basename "$lang_md" .md)"
+            [[ "$lang" == "en" ]] && continue
+            if [[ -n "$(tr -d '[:space:]' < "$lang_md")" ]]; then
+                gh api -X POST markdown -f mode=gfm -f context="$REPOSITORY" -F text=@"$lang_md" > "$folder/notes-$lang.html"
+                if [[ -s "$folder/notes-$lang.html" ]]; then
+                    printf '      <description xml:lang="%s"><![CDATA[%s]]></description>\n' \
+                        "$lang" "$(sed 's/]]>/]]]]><![CDATA[>/g' "$folder/notes-$lang.html")"
+                fi
+            fi
+        done
+    fi
     cat <<EOF
       <enclosure url="$url" length="$(stat -f %z "$dmg")" type="application/octet-stream" sparkle:edSignature="$signature"/>
     </item>
@@ -128,6 +145,7 @@ done <<<"$TAGS"
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
   <channel>
     <title>Obelisk FX</title>
+    <language>en</language>
 EOF
     item "$LATEST" ""
     if [[ -n "$PRERELEASE" ]]; then
@@ -138,5 +156,6 @@ EOF
 </rss>
 EOF
 } > "$OUTPUT.partial"
+/usr/bin/xmllint --noout "$OUTPUT.partial"
 mv "$OUTPUT.partial" "$OUTPUT"
 echo "$OUTPUT lists $LATEST${PRERELEASE:+ and the pre-release $PRERELEASE}."
