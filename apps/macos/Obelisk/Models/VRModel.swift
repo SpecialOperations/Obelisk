@@ -3197,6 +3197,26 @@ final class VRModel {
             : tagName
         let title = (root["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = (root["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var resolvedNotes = body
+        if L10n.languageCode != "en",
+           let notesAsset = assets.first(where: { ($0["name"] as? String) == "release-notes.json" }),
+           let notesURLString = notesAsset["browser_download_url"] as? String,
+           let notesURL = URL(string: notesURLString),
+           notesURL.scheme?.lowercased() == "https" {
+            var notesReq = URLRequest(url: notesURL)
+            notesReq.timeoutInterval = 8
+            notesReq.setValue("Obelisk-FX", forHTTPHeaderField: "User-Agent")
+            if let (notesData, notesResp) = try? await URLSession.shared.data(for: notesReq),
+               let notesHTTP = notesResp as? HTTPURLResponse,
+               (200...299).contains(notesHTTP.statusCode),
+               let translations = try? JSONDecoder().decode([String: String].self, from: notesData) {
+                resolvedNotes = Self.localizedReleaseNotes(
+                    fallback: body,
+                    translations: translations,
+                    languageCode: L10n.languageCode
+                )
+            }
+        }
         let size = (apkAsset["size"] as? NSNumber)?.int64Value ?? 0
         let publishedDate: Date? = (root["published_at"] as? String).flatMap {
             ISO8601DateFormatter().date(from: $0)
@@ -3206,13 +3226,31 @@ final class VRModel {
             tagName: tagName,
             versionName: versionName,
             title: (title?.isEmpty == false) ? title! : "Obelisk VR \(versionName)",
-            releaseNotes: body,
+            releaseNotes: resolvedNotes,
             htmlURL: htmlURL,
             apkName: apkName,
             apkURL: apkURL,
             apkSizeBytes: size,
             publishedAt: publishedDate
         )
+    }
+
+    nonisolated static func localizedReleaseNotes(
+        fallback: String,
+        translations: [String: String],
+        languageCode: String = L10n.languageCode
+    ) -> String {
+        if let exact = translations[languageCode]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !exact.isEmpty {
+            return exact
+        }
+        if let base = languageCode.split(separator: "-").first.map(String.init),
+           base != languageCode,
+           let matched = translations[base]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !matched.isEmpty {
+            return matched
+        }
+        return fallback
     }
 
     private func writeRendererPidFile(_ pid: Int32) {

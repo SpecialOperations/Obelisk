@@ -63,6 +63,35 @@ final class VRControlsTests: XCTestCase {
         XCTAssertFalse(VRModel(locations: ObeliskLocations.of(library: library), defaults: defaults).alvrAutoConnect)
     }
 
+    func testLocalizedVRminReleaseNotesSelectionAndFallback() {
+        let translations = [
+            "ja": "## 新機能\n- 日本語対応",
+            "zh-Hans": "## 更新内容\n- 支持中文",
+            "pt": "## Novidades\n- Português",
+            "de": "   "
+        ]
+        XCTAssertEqual(
+            VRModel.localizedReleaseNotes(fallback: "English", translations: translations, languageCode: "ja"),
+            "## 新機能\n- 日本語対応"
+        )
+        XCTAssertEqual(
+            VRModel.localizedReleaseNotes(fallback: "English", translations: translations, languageCode: "zh-Hans"),
+            "## 更新内容\n- 支持中文"
+        )
+        XCTAssertEqual(
+            VRModel.localizedReleaseNotes(fallback: "English", translations: translations, languageCode: "pt-BR"),
+            "## Novidades\n- Português"
+        )
+        XCTAssertEqual(
+            VRModel.localizedReleaseNotes(fallback: "English", translations: translations, languageCode: "de"),
+            "English"
+        )
+        XCTAssertEqual(
+            VRModel.localizedReleaseNotes(fallback: "English", translations: translations, languageCode: "fr"),
+            "English"
+        )
+    }
+
     func testBaseAppleSiliconDetection() {
         XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M1", gpuCores: 8))
         XCTAssertTrue(MacHardware.isBaseAppleSilicon(chip: "Apple M2", gpuCores: 10))
